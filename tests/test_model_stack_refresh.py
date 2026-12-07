@@ -8,22 +8,28 @@ consistency.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from adapters.anthropic import AnthropicAdapter
 from adapters.base import BaseProviderAdapter
 from adapters.google import GoogleGeminiAdapter
+from adapters.mock import MockProviderAdapter
 from adapters.moonshot import MoonshotAdapter
 from adapters.openai import OpenAIAdapter
-from router.config import default_model_catalog
+from adapters.registry import AdapterRegistry
+from router.config import RouterSettings, default_model_catalog
+from router.engine import NexusRouter
 from router.model_ids import GEMINI_PRO_MODEL, OPENAI_BALANCED_MODEL
 from router.schemas import (
     ChatMessage,
     DomainTag,
     LatencyRequirement,
     RouterRequest,
+    RoutingStrategyName,
     TaskSignals,
 )
 from router.strategies import (
@@ -44,7 +50,6 @@ CURRENT_MODELS = {
     "anthropic": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
     "google": (
         "gemini-4-carbon",
-        "gemini-4-argon",
         "gemini-4-neon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
@@ -53,9 +58,12 @@ CURRENT_MODELS = {
     "moonshot": ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
 }
 # Superseded, not deprecated: still served by the provider, so still priced.
+# Gemini 4 Argon is deprecated (2026-12-01) but answered with Gemini 4 Carbon from
+# 2026-12-15 at Carbon's price, so it stays priced for catalogs that still list it.
 SUPERSEDED_MODELS = {
     "openai": ("gpt-6-astra", "gpt-6.1-sol"),
     "anthropic": ("claude-fable-5-1",),
+    "google": ("gemini-4-argon",),
 }
 PRICED_MODELS = [
     (provider, model)
@@ -199,6 +207,75 @@ def test_adapter_price_tables_match_provider_list_prices(provider: str, model: s
     assert cost == pytest.approx((input_price + output_price) * 10_000 / 1_000_000)
 
 
+def test_gemini_4_carbon_replaces_the_deprecated_argon_in_every_default() -> None:
+    """Google deprecated Gemini 4 Argon on 2026-12-01: Carbon, its replacement, is the pro role.
+
+    No catalog role, default failover list, A/B arm, or canary names Argon any more.
+    """
+    settings = RouterSettings(_env_file=None)
+    defaults = {
+        settings.ab_model_a,
+        settings.ab_model_b,
+        settings.canary_stable_model,
+        settings.canary_model,
+        *settings.failover_priority,
+    }
+
+    assert GEMINI_PRO_MODEL == "gemini-4-carbon"
+    assert settings.failover_priority == [
+        "gpt-6.2-astra",
+        "claude-opus-5-5",
+        "gemini-4-carbon",
+        "kimi-k3.1-pro",
+    ]
+    assert "gemini-4-argon" not in default_model_catalog()
+    assert "gemini-4-argon" not in defaults
+    pro = default_model_catalog()["gemini-4-carbon"]
+    assert (pro.provider, pro.quality_score, pro.context_window) == ("google", 0.95, 1_048_576)
+
+
+async def test_settings_that_still_name_gemini_4_argon_route_to_carbon(tmp_path: Path) -> None:
+    """A ``.env`` written for the old default still starts: Argon settings route to Carbon.
+
+    Strategies refuse A/B arms and canaries outside the catalog, so before this
+    mapping a gateway configured with ``NEXUS_CANARY_MODEL=gemini-4-argon`` failed
+    to build its router once Argon left the default catalog.
+    """
+    settings = RouterSettings(
+        _env_file=None,
+        audit_log_path=str(tmp_path / "audit-log.jsonl"),
+        spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
+        feedback_path=str(tmp_path / "feedback.sqlite3"),
+        ab_model_b="gemini-4-argon",
+        canary_model="gemini-4-argon",
+        failover_priority=["gemini-4-argon", "gemini-4-carbon", "kimi-k3.1-pro"],
+    )
+    providers = ("openai", "anthropic", "google", "moonshot")
+    registry = AdapterRegistry({provider: MockProviderAdapter(provider) for provider in providers})
+
+    with capture_logs() as logs:
+        router = NexusRouter(settings, registry)
+    response = await router.complete(
+        RouterRequest(
+            request_id="argon-settings",
+            messages=[ChatMessage(content="Draft a reply.")],
+            strategy=RoutingStrategyName.FAILOVER_PRIORITY,
+        )
+    )
+
+    assert response.model_used == "gemini-4-carbon"
+    substitutions = sorted(
+        (entry["setting"], entry["model"], entry["successor"])
+        for entry in logs
+        if entry["event"] == "former_catalog_model_setting"
+    )
+    assert substitutions == [
+        ("NEXUS_AB_MODEL_B", "gemini-4-argon", "gemini-4-carbon"),
+        ("NEXUS_CANARY_MODEL", "gemini-4-argon", "gemini-4-carbon"),
+        ("NEXUS_FAILOVER_PRIORITY", "gemini-4-argon", "gemini-4-carbon"),
+    ]
+
+
 def test_default_catalog_routes_to_current_models_with_matching_prices() -> None:
     """Catalog cost priors must equal the adapter price tables for every default model."""
     adapters = _adapters()
@@ -210,7 +287,7 @@ def test_default_catalog_routes_to_current_models_with_matching_prices() -> None
         "gpt-6-luna",
         "claude-opus-5-5",
         "claude-haiku-5-5",
-        "gemini-4-argon",
+        "gemini-4-carbon",
         "gemini-4-neon",
         "gemini-3.8-flash",
         "kimi-k3.1-pro",
@@ -254,8 +331,10 @@ def test_name_fallback_recognizes_gpt6_and_kimi_k3_models(
         ("moonshot-v1-128k", "kimi-k3.1-pro"),
         ("gpt-4o", "gpt-6.2-sol"),
         ("gpt-4o-mini", "gpt-6-luna"),
-        ("gemini-1.5-pro", "gemini-4-argon"),
-        ("gemini-2.5-pro", "gemini-4-argon"),
+        ("gemini-1.5-pro", "gemini-4-carbon"),
+        ("gemini-2.5-pro", "gemini-4-carbon"),
+        ("gemini-2.5-flash", "gemini-3.5-flash-lite"),
+        ("gemini-4-argon", "gemini-4-carbon"),
     ],
 )
 def test_deprecation_guard_points_retired_models_at_current_replacements(

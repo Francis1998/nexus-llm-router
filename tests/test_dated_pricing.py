@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 import api.main as main
 import router.config as config
@@ -53,6 +54,15 @@ DEC_1 = datetime(2026, 12, 1, tzinfo=UTC)
 JAN_1 = datetime(2027, 1, 1, tzinfo=UTC)
 LAST_SECOND_OF_NOV_30 = datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC)
 LAST_SECOND_OF_DEC_31 = datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC)
+# Google answers gemini-4-argon requests with gemini-4-carbon from this date on.
+ARGON_ROUTED_TO_CARBON = datetime(2026, 12, 15, tzinfo=UTC)
+LAST_SECOND_OF_DEC_14 = datetime(2026, 12, 14, 23, 59, 59, tzinfo=UTC)
+# A general prompt complex enough that ``rule-based`` honors the requested model.
+FAILOVER_PROMPT = (
+    "Design a multi-region failover strategy for a payments platform: compare "
+    "active-active, active-passive, and pilot-light architectures, analyze cost, "
+    "latency, and consistency trade-offs, and recommend one with a phased rollout plan."
+)
 # Token usage the in-process Gemini endpoint reports for every completion.
 PROMPT_TOKENS = 100_000
 OUTPUT_TOKENS = 20_000
@@ -100,12 +110,12 @@ def _gemini_client(*, timeout: float) -> httpx.AsyncClient:
     return _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(_gemini_answer), timeout=timeout)
 
 
-def _carbon_row() -> ModelCandidate:
-    """Return the catalog row an operator adds to route Gemini 4 Carbon."""
+def _argon_row() -> ModelCandidate:
+    """Return the catalog row an operator keeps to route the deprecated Gemini 4 Argon."""
     return ModelCandidate(
-        model=CARBON,
+        model=ARGON,
         provider="google",
-        quality_score=0.96,
+        quality_score=0.95,
         input_cost_per_1k=0.002,
         output_cost_per_1k=0.010,
         supports_domains={DomainTag.CODE, DomainTag.GENERAL},
@@ -152,13 +162,18 @@ class _Gateway:
 
 @pytest.fixture
 def gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Gateway]:
-    """Build a gateway over the default catalog plus Carbon that routes only ``model``."""
+    """Build a gateway over the default catalog plus Argon that routes only ``model``.
+
+    ``keep_argon=False`` serves the default catalog alone, which no longer lists
+    the deprecated Gemini 4 Argon.
+    """
 
     def build(
         model: str,
         *,
         budget_cap_usd: float = 25.0,
         clock: Callable[[], datetime] | None = None,
+        keep_argon: bool = True,
     ) -> _Gateway:
         settings = RouterSettings(
             audit_log_path=str(tmp_path / "audit-log.jsonl"),
@@ -168,7 +183,7 @@ def gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., _G
             budget_cap_usd=budget_cap_usd,
             failover_priority=[model],
         )
-        catalog = default_model_catalog() | {CARBON: _carbon_row()}
+        catalog = default_model_catalog() | ({ARGON: _argon_row()} if keep_argon else {})
         registry = AdapterRegistry({"google": GoogleGeminiAdapter("test-key", 5.0)})
         router = NexusRouter(settings, registry, model_catalog=catalog, clock=clock)
         guards = GatewayGuardService(
@@ -318,7 +333,7 @@ def test_models_without_a_scheduled_change_keep_their_prices(
 
     listed = gw.listed_prices()
     for model, candidate in default_model_catalog().items():
-        if model in {ARGON, FLASH}:
+        if config.has_scheduled_price(model):
             continue
         static = (candidate.input_cost_per_1k * 1000, candidate.output_cost_per_1k * 1000)
         assert listed[model] == pytest.approx(static), model
@@ -394,23 +409,23 @@ def test_a_naive_clock_is_rejected(gateway: Callable[..., _Gateway]) -> None:
 async def test_a_running_router_ranks_models_at_the_price_in_effect(tmp_path: Path) -> None:
     """Cost-aware routing on a running router follows a change once it takes effect.
 
-    Argon ($2 / $10 per 1M) undercuts Neon ($3 / $15) until 2026-12-01 and costs
+    Carbon ($2 / $10 per 1M) undercuts Neon ($3 / $15) until 2026-12-01 and costs
     more ($4 / $20) from then on, so ``cost-optimal`` switches to Neon.
     """
     now = [LAST_SECOND_OF_NOV_30]
     catalog = {
         model: default_model_catalog()[model].model_copy(update={"supports_realtime": True})
-        for model in (ARGON, NEON)
+        for model in (CARBON, NEON)
     }
     settings = RouterSettings(
         audit_log_path=str(tmp_path / "audit-log.jsonl"),
         spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
         feedback_path=str(tmp_path / "feedback.sqlite3"),
-        ab_model_a=ARGON,
+        ab_model_a=CARBON,
         ab_model_b=NEON,
-        canary_stable_model=ARGON,
+        canary_stable_model=CARBON,
         canary_model=NEON,
-        failover_priority=[ARGON, NEON],
+        failover_priority=[CARBON, NEON],
     )
     registry = AdapterRegistry({"google": MockProviderAdapter("google")})
     router = NexusRouter(settings, registry, model_catalog=catalog, clock=lambda: now[0])
@@ -423,6 +438,79 @@ async def test_a_running_router_ranks_models_at_the_price_in_effect(tmp_path: Pa
         )
         return (await router.complete(request)).model_used
 
-    assert await cost_optimal_pick("before") == ARGON
+    assert await cost_optimal_pick("before") == CARBON
     now[0] = DEC_1
     assert await cost_optimal_pick("after") == NEON
+
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        pytest.param(LAST_SECOND_OF_DEC_14, id="2026-12-14T23:59:59Z"),
+        pytest.param(ARGON_ROUTED_TO_CARBON, id="2026-12-15T00:00:00Z"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("keep_argon", "dispatched", "rationale"),
+    [
+        pytest.param(
+            False,
+            CARBON,
+            "explicit request for gemini-4-argon honored by its catalog successor gemini-4-carbon",
+            id="default-catalog",
+        ),
+        pytest.param(True, ARGON, "explicit compatible model request honored", id="argon-listed"),
+    ],
+)
+def test_a_request_naming_gemini_4_argon_keeps_working_across_its_cutover(
+    gateway: Callable[..., _Gateway],
+    monkeypatch: pytest.MonkeyPatch,
+    at: datetime,
+    keep_argon: bool,
+    dispatched: str,
+    rationale: str,
+) -> None:
+    """Argon requests are served, billed $4 / $20, and warned about on both sides of 2026-12-15.
+
+    The default catalog no longer lists the deprecated Argon, so ``rule-based``
+    honors the request with Carbon, its successor at the same price. A catalog
+    that still lists Argon has it forwarded unchanged: Google answers it with
+    Carbon from 2026-12-15 at the same price, so nexus does not rewrite it on
+    that date. The guard's warning reports Google's routing from that date.
+    """
+    _price_at(monkeypatch, at)
+    gw = gateway(ARGON, clock=lambda: at, keep_argon=keep_argon)
+    sent: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path.rsplit("/", 1)[-1])
+        return _gemini_answer(request)
+
+    def client(*, timeout: float) -> httpx.AsyncClient:
+        return _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(answer), timeout=timeout)
+
+    monkeypatch.setattr("adapters.google.httpx.AsyncClient", client)
+    body = {
+        "model": ARGON,
+        "messages": [{"role": "user", "content": FAILOVER_PROMPT}],
+        "max_tokens": 1_000,
+        "user": "alice",
+    }
+    with capture_logs() as logs:
+        response = gw.client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    assert sent == [f"{dispatched}:generateContent"]
+    assert response.json()["model"] == dispatched
+    assert response.json()["router"]["rationale"] == rationale
+    expected_cost_usd = _cost(4.0, 20.0)
+    assert response.json()["router"]["cost_usd"] == pytest.approx(expected_cost_usd)
+    spend = gw.client.get("/v1/spend").json()
+    assert spend["by_model"] == {dispatched: pytest.approx(expected_cost_usd)}
+    warnings = [
+        (entry["model"], entry["severity"], entry["replacement"], entry["routed_to"])
+        for entry in logs
+        if entry["event"] == "deprecated_model_requested"
+    ]
+    routed_to = CARBON if at >= ARGON_ROUTED_TO_CARBON else None
+    assert warnings == [(ARGON, "warn", CARBON, routed_to)]

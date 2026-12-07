@@ -212,20 +212,22 @@ def default_model_catalog() -> dict[str, ModelCandidate]:
     """Return the built-in model catalog with cost and quality priors.
 
     Costs are provider list prices per 1K tokens (input, output), re-verified
-    on 2026-11-19; context windows come from the provider model pages. Quality
+    on 2026-12-06; context windows come from the provider model pages. Quality
     scores are per-role routing priors. GPT-6.x models accept at most 922K input
     tokens of their 1.05M window and bill the whole request at 2x input / 1.5x
     output above 272K input tokens; Claude Haiku 5.5 bills $0.50 / $2.50 per 1M
     above 100K prompt tokens. These are the static prices: announced changes are
     ``PRICE_SCHEDULE`` entries, which the router applies from their effective
-    instant (``catalog_at``). Gemini 4 Argon rises to $4 / $20 per 1M tokens on
-    2026-12-01 and Gemini 3.8 Flash to $1.50 / $7.50 on 2027-01-01 that way.
-    Update this catalog and the adapter price tables, which bill completions,
-    together when a price changes without a schedule entry. Gemini 4 Neon is
-    served on Google's paid tier only. The
-    adapters also price current models outside the catalog (for example Claude
-    Fable 5.2, Gemini 4 Carbon / Hydrogen, and the superseded GPT-6 Astra and
-    GPT-6.1 Sol) for operators who add them to the catalog.
+    instant (``catalog_at``). Gemini 4 Carbon rose to $4 / $20 per 1M tokens on
+    2026-12-01 and Gemini 3.8 Flash rises to $1.50 / $7.50 on 2027-01-01 that
+    way. Update this catalog and the adapter price tables, which bill
+    completions, together when a price changes without a schedule entry. Gemini
+    4 Carbon and Neon are served on Google's paid tier only. Gemini 4 Carbon
+    took over the Google pro role from Gemini 4 Argon, which Google deprecated
+    on 2026-12-01 (``router.model_ids.CATALOG_SUCCESSORS``). The adapters also
+    price current models outside the catalog (for example Claude Fable 5.2,
+    Gemini 4 Hydrogen, and the superseded GPT-6 Astra and GPT-6.1 Sol), and the
+    deprecated Gemini 4 Argon, for operators who add them to the catalog.
 
     Returns:
         Mapping of model names to model candidates.
@@ -392,8 +394,10 @@ class ScheduledPrice(BaseModel):
 
 # Announced list-price changes: the one source of truth for dated prices, used by
 # adapter billing, the budget estimate, routing, and ``GET /v1/models``. Google's
-# pricing page (verified 2026-11-27) gives dates only, so each change applies
-# from 00:00 UTC on its date.
+# pricing page (verified 2026-11-27, re-checked 2026-12-06) gives dates only, so
+# each change applies from 00:00 UTC on its date. Gemini 4 Argon keeps its entry
+# for custom catalogs that still list it: Google bills its requests at Carbon's
+# rates, and serves them with Carbon from 2026-12-15.
 PRICE_SCHEDULE: tuple[ScheduledPrice, ...] = (
     ScheduledPrice(
         model="gemini-4-carbon",

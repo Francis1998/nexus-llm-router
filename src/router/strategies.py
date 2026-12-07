@@ -15,6 +15,7 @@ from router.feedback import FeedbackScope, ModelFeedback
 from router.model_ids import (
     ANTHROPIC_FAST_MODEL,
     ANTHROPIC_SAFETY_MODEL,
+    GEMINI_DEPRECATED_PRO_ID,
     GEMINI_FLASH_MODEL,
     GEMINI_FRONTIER_MODEL,
     GEMINI_PRO_MODEL,
@@ -23,6 +24,7 @@ from router.model_ids import (
     OPENAI_EVERYDAY_MODEL,
     OPENAI_FRONTIER_MODEL,
     OPENAI_SUPERSEDED_FRONTIER_ID,
+    resolve_catalog_model,
 )
 from router.schemas import (
     DomainTag,
@@ -137,8 +139,16 @@ class RuleBasedStrategy(RoutingStrategy):
         ):
             return self._decision(GEMINI_FLASH_MODEL, "simple realtime prompt favors low latency")
         requested_model = request.requested_model
-        if requested_model and requested_model in self._model_catalog:
-            return self._decision(requested_model, "explicit compatible model request honored")
+        if requested_model:
+            served_model = resolve_catalog_model(requested_model, self._model_catalog)
+            if served_model in self._model_catalog:
+                rationale = "explicit compatible model request honored"
+                if served_model != requested_model:
+                    rationale = (
+                        f"explicit request for {requested_model} honored by its catalog "
+                        f"successor {served_model}"
+                    )
+                return self._decision(served_model, rationale)
         return self._decision(
             OPENAI_BALANCED_MODEL, "general prompt routed to balanced low-cost model"
         )
@@ -10553,6 +10563,11 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
     ),
     ANTHROPIC_FAST_MODEL: frozenset({"tools", "streaming", "long_context"}),
     GEMINI_PRO_MODEL: frozenset({"vision", "tools", "long_context", "json", "streaming", "audio"}),
+    # Gemini 4 Argon: deprecated (Google serves it with Carbon from 2026-12-15), so
+    # operators who still pin it in a custom catalog keep the capabilities it had.
+    GEMINI_DEPRECATED_PRO_ID: frozenset(
+        {"vision", "tools", "long_context", "json", "streaming", "audio"}
+    ),
     GEMINI_FLASH_MODEL: frozenset(
         {"vision", "tools", "json", "streaming", "audio", "long_context"}
     ),
@@ -10583,6 +10598,7 @@ _KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     ANTHROPIC_SAFETY_MODEL: 1_000_000,
     ANTHROPIC_FAST_MODEL: 1_000_000,
     GEMINI_PRO_MODEL: 1_048_576,
+    GEMINI_DEPRECATED_PRO_ID: 1_048_576,
     GEMINI_FLASH_MODEL: 1_048_576,
     GEMINI_FRONTIER_MODEL: 1_048_576,
     MOONSHOT_BALANCED_MODEL: 1_048_576,

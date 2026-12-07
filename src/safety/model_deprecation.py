@@ -1,4 +1,8 @@
-"""Deprecated model ID → replacement guard (warn, or block from a retirement date)."""
+"""Deprecated model ID → replacement guard (warn, or block from a retirement date).
+
+Also records provider-side routing: from ``routed_on`` a provider answers requests
+for some deprecated IDs with another model (``routed_to``), so they keep working.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,12 @@ class DeprecationVerdict:
     ``retires_on`` is the provider's retirement date when the entry has one.
     From that date on (UTC) ``severity`` is ``"block"``, because requests to a
     retired model fail at the provider.
+
+    ``routed_on`` is the date from which the provider answers requests for this
+    ID with another model, when it has announced one. From that date on (UTC)
+    ``routed_to`` names that model; before it, ``routed_to`` is ``None``. Such
+    requests keep working (at the serving model's rates), so ``severity`` stays
+    ``"warn"``.
     """
 
     model_id: str
@@ -26,6 +36,8 @@ class DeprecationVerdict:
     severity: DeprecationSeverity | None
     reason: str | None
     retires_on: date | None = None
+    routed_to: str | None = None
+    routed_on: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +48,8 @@ class _DeprecationEntry:
     severity: DeprecationSeverity
     reason: str
     retires_on: date | None = None
+    routed_to: str | None = None
+    routed_on: date | None = None
 
 
 def _utc_today() -> date:
@@ -59,8 +73,8 @@ def _claude_entry(
     )
 
 
-# Small curated seed of legacy aliases → current SKUs (November 2026 line-ups,
-# lifecycle verified 2026-11-24). Distinct from ``router.model_ids`` catalog
+# Small curated seed of legacy aliases → current SKUs (December 2026 line-ups,
+# lifecycle verified 2026-12-06). Distinct from ``router.model_ids`` catalog
 # sync — this is a safety guard for callers still sending retired IDs, not a
 # capability catalog refresh. Superseded models that their provider still serves
 # (gpt-6-astra → gpt-6.2-astra, gpt-6.1-sol → gpt-6.2-sol, claude-fable-5-1 →
@@ -88,6 +102,20 @@ _CLAUDE_OPUS_4_5 = _claude_entry(
     retires_on=date(2027, 1, 22),
     replacement="claude-opus-5-5",
 )
+# Google deprecations whose requests the Gemini API answers with another model
+# from a date on, at that model's rates. Source:
+# https://aistudio.google.com/docs/changelog (2026-12-01 entries)
+_GEMINI_4_ARGON = _DeprecationEntry(
+    replacement="gemini-4-carbon",
+    severity="warn",
+    reason=(
+        "Google deprecated gemini-4-argon on 2026-12-01; from 2026-12-15 the Gemini API "
+        "answers its requests with gemini-4-carbon at Carbon rates (same API and rate "
+        "limits); migrate to gemini-4-carbon, or gemini-4-neon for faster, lower-cost turns"
+    ),
+    routed_to="gemini-4-carbon",
+    routed_on=date(2026, 12, 15),
+)
 _KIMI_K2_RETIREMENT = (
     "Kimi K2 series is closed to new users since 2026-10-31 and retires by the end of December 2026"
 )
@@ -109,18 +137,31 @@ _DEFAULT_DEPRECATIONS: dict[str, _DeprecationEntry] = {
     "claude-opus-4-5": _CLAUDE_OPUS_4_5,
     "claude-opus-4-5-20251101": _CLAUDE_OPUS_4_5,
     "gemini-1.5-pro": _DeprecationEntry(
-        replacement="gemini-4-argon",
+        replacement="gemini-4-carbon",
         severity="warn",
-        reason="gemini-1.5-pro is deprecated; prefer gemini-4-argon",
+        reason="gemini-1.5-pro is deprecated; prefer gemini-4-carbon",
     ),
     "gemini-2.5-pro": _DeprecationEntry(
-        replacement="gemini-4-argon",
+        replacement="gemini-4-carbon",
         severity="warn",
         reason=(
             "gemini-2.5-pro is deprecated and from 2026-12-01 is served by gemini-3.8-flash "
-            "at 3.8 Flash rates; prefer gemini-4-argon"
+            "at 3.8 Flash rates; prefer gemini-4-carbon"
         ),
+        routed_to="gemini-3.8-flash",
+        routed_on=date(2026, 12, 1),
     ),
+    "gemini-2.5-flash": _DeprecationEntry(
+        replacement="gemini-3.5-flash-lite",
+        severity="warn",
+        reason=(
+            "gemini-2.5-flash is deprecated and from 2026-12-01 is served by "
+            "gemini-3.5-flash-lite at Flash-Lite rates; prefer gemini-3.5-flash-lite"
+        ),
+        routed_to="gemini-3.5-flash-lite",
+        routed_on=date(2026, 12, 1),
+    ),
+    "gemini-4-argon": _GEMINI_4_ARGON,
     "moonshot-v1-128k": _DeprecationEntry(
         replacement="kimi-k3.1-pro",
         severity="warn",
@@ -158,7 +199,9 @@ class ModelDeprecationGuard:
     rewrite to ``replacement``, or reject when ``severity == "block"``.
     Entries with a retirement date (``retires_on``) block on and after that
     date whatever their own severity, read from an injectable UTC-date clock;
-    before it they keep their own severity.
+    before it they keep their own severity. Entries the provider reroutes
+    (``routed_on``) report the serving model (``routed_to``) from that date and
+    keep their severity: Gemini 4 Argon warns before and after 2026-12-15.
 
     Distinct from ``router.model_ids`` / ``ProviderModelListSync`` catalog
     refresh — those keep known-good IDs in sync; this guard handles *retired*
@@ -220,12 +263,10 @@ class ModelDeprecationGuard:
             raise ValueError("reason must be non-empty")
 
     @staticmethod
-    def _validate_retires_on(retires_on: object) -> None:
+    def _validate_date(name: str, value: object) -> None:
         # ``datetime`` subclasses ``date`` but cannot be compared with one.
-        if retires_on is not None and (
-            isinstance(retires_on, datetime) or not isinstance(retires_on, date)
-        ):
-            raise ValueError("retires_on must be a datetime.date, not a datetime")
+        if value is not None and (isinstance(value, datetime) or not isinstance(value, date)):
+            raise ValueError(f"{name} must be a datetime.date, not a datetime")
 
     def _current_date(self) -> date:
         current = self._today()
@@ -262,8 +303,13 @@ class ModelDeprecationGuard:
                 reason=None,
             )
         severity = entry.severity
-        if entry.retires_on is not None and self._current_date() >= entry.retires_on:
-            severity = "block"
+        routed_to = None
+        if entry.retires_on is not None or entry.routed_on is not None:
+            today = self._current_date()
+            if entry.retires_on is not None and today >= entry.retires_on:
+                severity = "block"
+            if entry.routed_on is not None and today >= entry.routed_on:
+                routed_to = entry.routed_to
         return DeprecationVerdict(
             model_id=model_id,
             is_deprecated=True,
@@ -271,6 +317,8 @@ class ModelDeprecationGuard:
             severity=severity,
             reason=entry.reason,
             retires_on=entry.retires_on,
+            routed_to=routed_to,
+            routed_on=entry.routed_on,
         )
 
     def register(
@@ -281,6 +329,8 @@ class ModelDeprecationGuard:
         severity: DeprecationSeverity = "warn",
         reason: str | None = None,
         retires_on: date | None = None,
+        routed_to: str | None = None,
+        routed_on: date | None = None,
     ) -> None:
         """Register or overwrite a deprecation mapping.
 
@@ -291,11 +341,19 @@ class ModelDeprecationGuard:
             reason: Human-readable explanation (auto-generated when omitted).
             retires_on: Optional provider retirement date; from that date on
                 (UTC) the entry blocks even when ``severity`` is ``warn``.
+            routed_to: Optional model the provider answers this ID's requests
+                with from ``routed_on`` on; give both or neither.
+            routed_on: Date (UTC) from which the provider routes to ``routed_to``.
 
         Raises:
             ValueError: If inputs are invalid.
         """
-        self._validate_retires_on(retires_on)
+        self._validate_date("retires_on", retires_on)
+        self._validate_date("routed_on", routed_on)
+        if (routed_to is None) != (routed_on is None):
+            raise ValueError("routed_to and routed_on must be given together")
+        if routed_to is not None and not routed_to:
+            raise ValueError("routed_to must be non-empty")
         if reason:
             detail = reason
         elif retires_on is not None:
@@ -312,6 +370,8 @@ class ModelDeprecationGuard:
                 severity=severity,
                 reason=detail,
                 retires_on=retires_on,
+                routed_to=routed_to,
+                routed_on=routed_on,
             )
 
     def unregister(self, model_id: str) -> bool:
