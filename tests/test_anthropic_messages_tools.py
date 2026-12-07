@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1355,3 +1356,30 @@ def test_calls_cut_off_at_max_tokens_keep_an_empty_input(gateway: GatewayFactory
 
     assert message["stop_reason"] == "max_tokens"
     assert [(b["type"], b["input"]) for b in message["content"][1:]] == [("tool_use", {})]
+
+
+def test_tools_with_a_null_type_are_client_tools(gateway: GatewayFactory) -> None:
+    """The Anthropic SDK's ``ToolParam.type`` is nullable: ``null`` means a client tool."""
+    gw = gateway()
+
+    response = gw.create(_body(tools=[WEATHER_TOOL | {"type": None}]))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["stop_reason"] == "tool_use"
+
+
+def test_long_runs_of_system_messages_are_checked_in_linear_time(gateway: GatewayFactory) -> None:
+    """Placement checks run before authentication, so a long run of ``system`` messages must
+    not cost quadratic time (40,000 took about 8 s with per-message rescans)."""
+    gw = gateway()
+    run = [{"role": "system", "content": "Be brief."}] * 40_000
+    body = _body(tools=None, messages=[QUESTION, *run, {"role": "assistant", "content": "Sure"}])
+
+    started = time.perf_counter()
+    response = gw.create(body)
+    elapsed = time.perf_counter() - started
+
+    assert "the final message must have role 'user'" in _error(
+        response, 400, "invalid_request_error"
+    )
+    assert elapsed < 2.0, f"validation took {elapsed:.2f}s"
