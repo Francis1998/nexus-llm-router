@@ -1,7 +1,7 @@
 """FastAPI application for Nexus LLM Router."""
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -516,9 +516,17 @@ def _claim_idempotency(
 
 
 async def _complete_cached(
-    router_request: RouterRequest, *, temperature: float, tenant: str
+    router_request: RouterRequest,
+    *,
+    temperature: float,
+    tenant: str,
+    cacheable: Callable[[RouterResponse], bool] | None = None,
 ) -> RouterResponse:
-    """Serve from the exact-match response cache or route and cache the result."""
+    """Serve from the exact-match response cache or route and cache the result.
+
+    ``cacheable`` keeps answers the endpoint refuses to render out of the cache,
+    so a retry routes again instead of replaying the refusal.
+    """
     cache = get_response_cache()
     cache_key = ResponseCache.make_key(
         model=router_request.requested_model,
@@ -544,7 +552,8 @@ async def _complete_cached(
         router_response = await get_router().complete(router_request)
     except ROUTING_ERRORS as exception:
         raise routing_error(exception) from exception
-    cache.set(cache_key, router_response)
+    if cacheable is None or cacheable(router_response):
+        cache.set(cache_key, router_response)
     return router_response
 
 
@@ -1122,6 +1131,7 @@ async def _route_message(
         router_request,
         temperature=1.0 if payload.temperature is None else payload.temperature,
         tenant=caller.cache_namespace,
+        cacheable=anthropic_messages.decodable_tool_calls,
     )
     message = anthropic_messages.complete_message(message_id, router_response, stop_sequences)
     body = message.model_dump(mode="json")

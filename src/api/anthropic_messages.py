@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -145,8 +146,10 @@ def to_router_messages(
     """Translate ``system`` + ``messages`` into router chat messages.
 
     ``system`` becomes a leading system message and a mid-conversation
-    ``role: "system"`` message a system message at its position. Text blocks of
-    one message (or of a block-list ``system``) are joined with newlines;
+    ``role: "system"`` message a system message at its position. Consecutive
+    ``user`` (or ``assistant``) entries form one turn, as the Anthropic API
+    combines them. Text blocks of one turn (or of a block-list ``system``) are
+    joined with newlines;
     ``cache_control`` and ``citations`` are accepted and ignored. Assistant
     ``tool_use`` blocks become ``tool_calls`` and user ``tool_result`` blocks
     become ``tool`` messages (followed by a ``user`` message for any text), so
@@ -176,11 +179,18 @@ def to_router_messages(
     if not payload.messages:
         raise _invalid("messages: at least one message is required")
     roles = [message.role for message in payload.messages]
-    conversation = _Conversation(tools_defined=tools is not None)
+    turns: list[_Turn] = []
     for index, message in enumerate(payload.messages):
         if message.role == "system":
             _check_system_placement(roles, index)
-        messages.extend(conversation.translate(index, message.role, message.content))
+        entries = _content_entries(message.content, f"messages.{index}.content")
+        if message.role != "system" and turns and turns[-1].role == message.role:
+            turns[-1].entries.extend(entries)
+        else:
+            turns.append(_Turn(role=message.role, index=index, entries=entries))
+    conversation = _Conversation(tools_defined=tools is not None)
+    for turn in turns:
+        messages.extend(conversation.translate(turn))
     last = max(index for index, role in enumerate(roles) if role != "system")
     if roles[last] != "user":
         raise _invalid(
@@ -213,59 +223,89 @@ def _check_system_placement(roles: Sequence[str], index: int) -> None:
         )
 
 
+@dataclass
+class _Turn:
+    """``messages`` entries of one turn: one entry, or consecutive entries of one role.
+
+    ``entries`` holds ``(location, block)`` pairs; a string ``content`` is one
+    pre-validated text entry. ``index`` is the turn's first ``messages`` index.
+    """
+
+    role: str
+    index: int
+    entries: list[tuple[str, object]]
+
+
+def _content_entries(content: object, location: str) -> list[tuple[str, object]]:
+    """Return the ``(location, block)`` entries of one message's ``content``."""
+    if isinstance(content, str):
+        if not content.strip():
+            raise _invalid(f"{location}: all messages must have non-empty content")
+        return [(location, content)]
+    if not isinstance(content, list):
+        raise _invalid(f"{location}: Input should be a valid string or a list of content blocks")
+    if not content:
+        raise _invalid(f"{location}: all messages must have non-empty content")
+    return [(f"{location}.{position}", block) for position, block in enumerate(content)]
+
+
+def _entry_text(location: str, block: object) -> str:
+    """Return the text of an entry: a string ``content`` or a ``text`` block."""
+    return block if isinstance(block, str) else _block_text(block, location)
+
+
 class _Conversation:
     """Translate turns in order while checking that ``tool_use`` and ``tool_result`` pair up.
 
     As in the Anthropic API, every ``tool_use`` of an assistant turn needs a
-    ``tool_result`` in the very next (``user``) message, results come before
-    any other content of that message and answer only calls of the previous
-    message, and ``tool_use`` ids are unique in the conversation. Error
-    messages name indices, ids, and tool names, never inputs or results.
+    ``tool_result`` in the very next (``user``) turn, results come before any
+    other content of that turn and answer only calls of the previous turn, and
+    ``tool_use`` ids are unique within their turn (Kimi numbers calls per
+    answer, so ids may repeat in later turns). Error messages name indices,
+    ids, and tool names, never inputs or results.
     """
 
     def __init__(self, *, tools_defined: bool) -> None:
         self._tools_defined = tools_defined
         self._pending: dict[str, None] = {}
         self._pending_index = 0
-        self._seen: set[str] = set()
 
-    def translate(self, index: int, role: str, content: object) -> list[ChatMessage]:
-        """Return the router messages of ``messages[index]``."""
-        location = f"messages.{index}.content"
-        if self._pending and role != "user":
+    def translate(self, turn: _Turn) -> list[ChatMessage]:
+        """Return the router messages of one turn."""
+        if self._pending and turn.role != "user":
             raise self._unanswered(list(self._pending))
-        if role == "system":
-            return [ChatMessage(role="system", content=_content_text(content, location))]
-        if isinstance(content, str) or not isinstance(content, list) or not content:
-            text = _content_text(content, location)
-            if self._pending:
-                raise self._unanswered(list(self._pending))
-            return [ChatMessage(role="assistant" if role == "assistant" else "user", content=text)]
-        if role == "assistant":
-            return [self._assistant(index, content, location)]
-        return self._user(content, location)
+        if turn.role == "system":
+            text = "\n".join(_entry_text(location, block) for location, block in turn.entries)
+            return [ChatMessage(role="system", content=text)]
+        if turn.role == "assistant":
+            return [self._assistant(turn)]
+        return self._user(turn)
 
-    def _assistant(self, index: int, blocks: list[object], location: str) -> ChatMessage:
+    def _assistant(self, turn: _Turn) -> ChatMessage:
         texts: list[str] = []
         calls: list[ToolCall] = []
-        for position, block in enumerate(blocks):
-            block_location = f"{location}.{position}"
-            if isinstance(block, Mapping) and block.get("type") == "tool_use":
-                calls.append(self._tool_use(block, block_location))
-            else:
-                texts.append(_block_text(block, block_location))
+        for location, block in turn.entries:
+            if not (isinstance(block, Mapping) and block.get("type") == "tool_use"):
+                texts.append(_entry_text(location, block))
+                continue
+            call = self._tool_use(block, location)
+            if any(call.id == earlier.id for earlier in calls):
+                raise _invalid(
+                    f"{location}.id: `tool_use` ids must be unique within an assistant turn; "
+                    f"'{call.id}' repeats."
+                )
+            calls.append(call)
         self._pending = dict.fromkeys(call.id for call in calls)
-        self._pending_index = index
+        self._pending_index = turn.index
         return ChatMessage(role="assistant", content="\n".join(texts), tool_calls=calls or None)
 
-    def _user(self, blocks: list[object], location: str) -> list[ChatMessage]:
+    def _user(self, turn: _Turn) -> list[ChatMessage]:
         results: list[ChatMessage] = []
         texts: list[str] = []
         answered: set[str] = set()
-        for position, block in enumerate(blocks):
-            block_location = f"{location}.{position}"
+        for block_location, block in turn.entries:
             if not (isinstance(block, Mapping) and block.get("type") == "tool_result"):
-                texts.append(_block_text(block, block_location))
+                texts.append(_entry_text(block_location, block))
                 continue
             if texts:
                 raise _invalid(
@@ -293,11 +333,8 @@ class _Conversation:
         _check_fields(block, _TOOL_USE_FIELDS, location)
         _check_tool_origin(block, location)
         call_id = _required_string(block, "id", location)
-        if call_id in self._seen:
-            raise _invalid(f"{location}.id: `tool_use` ids must be unique; '{call_id}' repeats.")
-        self._seen.add(call_id)
         name = _required_string(block, "name", location)
-        if not _TOOL_NAME.match(name):
+        if not _TOOL_NAME.fullmatch(name):
             raise _invalid(f"{location}.name: String should match pattern '{TOOL_NAME_PATTERN}'")
         if "input" not in block:
             raise _invalid(f"{location}.input: Field required")
@@ -414,20 +451,6 @@ def _system_text(system: object) -> str:
     if not isinstance(system, list):
         raise _invalid("system: Input should be a valid string or a list of text blocks")
     return "\n".join(_block_text(block, f"system.{index}") for index, block in enumerate(system))
-
-
-def _content_text(content: object, location: str) -> str:
-    if isinstance(content, str):
-        if not content.strip():
-            raise _invalid(f"{location}: all messages must have non-empty content")
-        return content
-    if not isinstance(content, list):
-        raise _invalid(f"{location}: Input should be a valid string or a list of content blocks")
-    if not content:
-        raise _invalid(f"{location}: all messages must have non-empty content")
-    return "\n".join(
-        _block_text(block, f"{location}.{index}") for index, block in enumerate(content)
-    )
 
 
 def _block_text(block: object, location: str) -> str:
@@ -608,10 +631,11 @@ def complete_message(
     """Render a routed completion as an Anthropic ``message``.
 
     Text comes first, as one ``text`` block (kept even when empty if the model
-    called no tool), then one ``tool_use`` block per tool call with the
-    provider's id. A stop sequence in the text ends the answer there, so the
-    calls the model wrote after it are dropped, as a provider stopping at the
-    sequence would never have written them.
+    called no tool; omitted when only whitespace stands beside calls, so the
+    turn replays unchanged), then one ``tool_use`` block per tool call with
+    the provider's id. A stop sequence in the text ends the answer there, so
+    the calls the model wrote after it are dropped, as a provider stopping at
+    the sequence would never have written them.
 
     Args:
         message_id: ``msg_`` identifier.
@@ -621,11 +645,25 @@ def complete_message(
     Returns:
         Message with text and ``tool_use`` blocks, provider-reported usage, and
         the ``nexus`` routing block.
+
+    Raises:
+        GatewayError: 502 when a call the model finished has arguments that
+            are not a JSON object (see :func:`decodable_tool_calls`).
     """
     text, matched = apply_stop_sequences(router_response.content, stop_sequences)
     calls = [] if matched is not None else router_response.tool_calls
+    if not decodable_tool_calls(router_response.model_copy(update={"tool_calls": calls})):
+        broken = next(call for call in calls if not _is_json_object(call.function.arguments))
+        raise GatewayError(
+            502,
+            f"the routed model returned tool call '{broken.id}' ({broken.function.name}) whose "
+            "arguments are not a JSON object; nexus does not turn it into a tool_use block. "
+            "Retry the request.",
+            error_type="server_error",
+            code="invalid_tool_arguments",
+        )
     content: list[AnthropicTextBlock | AnthropicToolUseBlock] = []
-    if text or not calls:
+    if text.strip() or not calls:
         content.append(AnthropicTextBlock(text=text))
     content.extend(tool_use_block(call) for call in calls)
     return AnthropicMessage(
@@ -640,6 +678,32 @@ def complete_message(
         ),
         nexus=NexusRoutingMetadata.from_router_response(router_response),
     )
+
+
+def decodable_tool_calls(router_response: RouterResponse) -> bool:
+    """Return whether every tool call of a routed answer can become a ``tool_use`` block.
+
+    ``input`` must be an object, so a call the model finished with arguments
+    that are not a JSON object is undecodable (forwarding ``{}`` would run the
+    tool with other input). A call cut off at ``max_tokens`` keeps an empty
+    ``input`` next to ``stop_reason: "max_tokens"``.
+
+    Args:
+        router_response: Routed completion.
+
+    Returns:
+        ``False`` when an undecodable call would reach the client.
+    """
+    if router_response.finish_reason == "length":
+        return True
+    return all(_is_json_object(call.function.arguments) for call in router_response.tool_calls)
+
+
+def _is_json_object(arguments: str) -> bool:
+    try:
+        return isinstance(json.loads(arguments), dict)
+    except ValueError:
+        return False
 
 
 def tool_message_events(

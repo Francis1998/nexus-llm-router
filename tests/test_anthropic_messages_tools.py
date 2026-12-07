@@ -355,10 +355,18 @@ def test_invalid_tools_and_tool_choice_are_anthropic_400s(
     ("messages", "prefix"),
     [
         (
-            [QUESTION, {"role": "user", "content": [_tool_result("toolu_9")]}],
-            "messages.1.content.0: unexpected `tool_use_id` found in `tool_result` blocks: "
+            [
+                QUESTION,
+                {"role": "assistant", "content": "Sure."},
+                {"role": "user", "content": [_tool_result("toolu_9")]},
+            ],
+            "messages.2.content.0: unexpected `tool_use_id` found in `tool_result` blocks: "
             "toolu_9. Each `tool_result` block must have a corresponding `tool_use` block in the "
             "previous message.",
+        ),
+        (
+            [QUESTION, {"role": "user", "content": [_tool_result("toolu_9")]}],
+            "messages.1.content.0: `tool_result` blocks must come before any other content",
         ),
         (
             [
@@ -395,7 +403,8 @@ def test_invalid_tools_and_tool_choice_are_anthropic_400s(
         ),
         (
             _loop(calls=("toolu_1", "toolu_1")),
-            "messages.1.content.1.id: `tool_use` ids must be unique; 'toolu_1' repeats.",
+            "messages.1.content.1.id: `tool_use` ids must be unique within an assistant turn; "
+            "'toolu_1' repeats.",
         ),
         (
             _loop({"type": "text", "text": "Here you go."}, _tool_result("toolu_1")),

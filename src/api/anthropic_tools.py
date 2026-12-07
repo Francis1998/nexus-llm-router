@@ -144,7 +144,7 @@ def _tool_definition(tool: Mapping[str, Any], index: int) -> ToolDefinition:
     name = tool.get("name")
     if name is None:
         raise _invalid(f"{location}.name: Field required")
-    if not isinstance(name, str) or not _TOOL_NAME.match(name):
+    if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
         raise _invalid(f"{location}.name: String should match pattern '{TOOL_NAME_PATTERN}'")
     description = tool.get("description")
     if description is not None and not isinstance(description, str):
