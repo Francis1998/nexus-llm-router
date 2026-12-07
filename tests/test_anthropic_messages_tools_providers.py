@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -143,10 +143,15 @@ TOOL_CHOICES = {
 
 
 @contextmanager
-def _fake_provider(family: str) -> Iterator[list[dict[str, Any]]]:
-    """Patch ``adapters.<family>.httpx.AsyncClient``: answer turn 1, then turn 2; yield posts."""
+def _fake_provider(
+    family: str, script: Callable[[int], dict[str, Any]] | None = None
+) -> Iterator[list[dict[str, Any]]]:
+    """Patch ``adapters.<family>.httpx.AsyncClient``: answer turn 1, then turn 2; yield posts.
+
+    ``script`` replaces the family's two-turn answers (it receives the 1-based turn).
+    """
     posts: list[dict[str, Any]] = []
-    body = FAMILIES[family][2]
+    body = script or FAMILIES[family][2]
 
     async def fake_post(url: str, **kwargs: object) -> MagicMock:
         posts.append({"url": url, "json": kwargs["json"]})
@@ -341,3 +346,35 @@ def test_kimi_round_trip_passes_ids_through_unchanged(client: TestClient) -> Non
     ]
     assert isinstance(final, dict)
     assert final["content"] == [{"type": "text", "text": FINAL}]
+
+
+@pytest.mark.parametrize("client", ["moonshot"], indirect=True)
+def test_kimi_loop_survives_turn_local_ids_repeating(client: TestClient) -> None:
+    """Kimi numbers calls per answer, so a later tool turn reuses ``get_weather:0``."""
+    body: dict[str, Any] = {
+        "model": MOONSHOT_BALANCED_MODEL,
+        "max_tokens": 512,
+        "tools": [TOOL],
+        "messages": [{"role": "user", "content": QUESTION}],
+    }
+    with _fake_provider("moonshot", lambda turn: _kimi(1 if turn < 3 else 2)) as posts:
+        for _ in range(2):
+            message = client.post("/v1/messages", json=body).json()
+            assert message["stop_reason"] == "tool_use", message
+            body["messages"] += [
+                {"role": "assistant", "content": message["content"]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": block["id"], "content": "18C"}
+                        for block in message["content"]
+                        if block["type"] == "tool_use"
+                    ],
+                },
+            ]
+        final = client.post("/v1/messages", json=body)
+
+    assert final.status_code == 200, final.text
+    assert len(posts) == 3
+    tool_ids = [m["tool_call_id"] for m in posts[2]["json"]["messages"] if m["role"] == "tool"]
+    assert tool_ids == ["get_weather:0", "get_weather:1", "get_weather:0", "get_weather:1"]

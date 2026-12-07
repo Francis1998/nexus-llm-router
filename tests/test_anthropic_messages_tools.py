@@ -98,6 +98,9 @@ class ToolAdapter(MockProviderAdapter):
         self.calls = 0
         self.seen: list[tuple[list[ChatMessage], ToolConfig | None]] = []
         self._call_count = calls
+        self.text = "Let me check."
+        self.arguments: str | None = None
+        self.finish: str | None = None
 
     async def complete(
         self,
@@ -116,12 +119,16 @@ class ToolAdapter(MockProviderAdapter):
             ToolCall(
                 id=f"call_{model}_{index}",
                 function=ToolCallFunction(
-                    name="get_weather", arguments=json.dumps({"city": city, "unit": "celsius"})
+                    name="get_weather",
+                    arguments=self.arguments or json.dumps({"city": city, "unit": "celsius"}),
                 ),
             )
             for index, city in enumerate(cities)
         ]
-        return response.model_copy(update={"content": "Let me check.", "tool_calls": calls})
+        update: dict[str, object] = {"content": self.text, "tool_calls": calls}
+        if self.finish is not None:
+            update["finish_reason"] = self.finish
+        return response.model_copy(update=update)
 
 
 @dataclass
@@ -265,6 +272,10 @@ def _sse_events(text: str) -> list[tuple[str, dict[str, Any]]]:
             {"tools": [{"name": "get weather", "input_schema": {"type": "object"}}]},
             "tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,64}$'",
         ),
+        (
+            {"tools": [{"name": "get_weather\n", "input_schema": {"type": "object"}}]},
+            "tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,64}$'",
+        ),
         ({"tools": [{"name": "get_weather"}]}, "tools.0.input_schema: Field required"),
         (
             {"tools": [{"name": "w", "input_schema": {"type": "array"}}]},
@@ -387,14 +398,6 @@ def test_invalid_tools_and_tool_choice_are_anthropic_400s(
             "messages.1.content.1.id: `tool_use` ids must be unique; 'toolu_1' repeats.",
         ),
         (
-            [
-                *_loop(),
-                {"role": "assistant", "content": [_tool_use("toolu_1")]},
-                {"role": "user", "content": [_tool_result("toolu_1")]},
-            ],
-            "messages.3.content.0.id: `tool_use` ids must be unique; 'toolu_1' repeats.",
-        ),
-        (
             _loop({"type": "text", "text": "Here you go."}, _tool_result("toolu_1")),
             "messages.2.content.1: `tool_result` blocks must come before any other content in a "
             "user message.",
@@ -409,6 +412,10 @@ def test_invalid_tools_and_tool_choice_are_anthropic_400s(
         ),
         (
             [QUESTION, {"role": "assistant", "content": [_tool_use("t1", name="get weather")]}],
+            "messages.1.content.0.name: String should match pattern",
+        ),
+        (
+            [QUESTION, {"role": "assistant", "content": [_tool_use("t1", name="get_weather\n")]}],
             "messages.1.content.0.name: String should match pattern",
         ),
         (
@@ -751,6 +758,8 @@ def test_mid_conversation_system_messages_are_routed_in_place(gateway: GatewayFa
     ]
     assert routed[-1].role == "system"
     assert [m.role for m in routed] == ["system", "user", "assistant", "tool", "system"]
+    assert response.json()["stop_reason"] == "end_turn"
+    assert response.json()["content"][0]["text"].endswith('get_weather returned {"temp_c": 18}')
 
 
 def test_stop_sequences_cut_the_text_and_drop_later_tool_calls(gateway: GatewayFactory) -> None:
@@ -1009,12 +1018,12 @@ def test_budgets_refuse_tool_requests_with_402(gateway: GatewayFactory, stream: 
         cost_usd=0.01,
         api_key_id=key["id"],
     )
-    capped = gateway(budget_cap_usd=0.0)
 
     exhausted = gw.create(_body(stream=stream), **{"x-api-key": key["key"]})
+    capped = gateway(budget_cap_usd=0.0)
     over_cap = capped.create(_body(stream=stream, metadata={"user_id": "user-1"}))
 
-    assert "budget" in _error(exhausted, 402, "billing_error")
+    assert "API key budget" in _error(exhausted, 402, "billing_error")
     assert "budget" in _error(over_cap, 402, "billing_error").lower()
     assert gw.provider_calls == 0
     assert capped.provider_calls == 0
@@ -1223,3 +1232,117 @@ def test_model_map_setting_is_parsed_from_json_and_validated(
     ):
         with pytest.raises(ValueError, match="NEXUS_MESSAGES_MODEL_MAP"):
             RouterSettings(messages_model_map=invalid)
+
+
+# --- Review round: consecutive turns, turn-local ids, whitespace text, bad arguments ----------
+
+
+def test_consecutive_same_role_turns_are_combined_like_the_anthropic_api(
+    gateway: GatewayFactory,
+) -> None:
+    """Calls split over consecutive assistant entries and results over consecutive user
+    entries pair up, because the Anthropic API combines consecutive turns of one role."""
+    gw = gateway()
+    split = [
+        QUESTION,
+        {"role": "assistant", "content": [_tool_use("toolu_1")]},
+        {"role": "assistant", "content": [_tool_use("toolu_2", city="Tokyo")]},
+        {"role": "user", "content": [_tool_result("toolu_1")]},
+        {"role": "user", "content": [_tool_result("toolu_2", content="Rain.")]},
+    ]
+
+    response = gw.create(_body(messages=split))
+
+    assert response.status_code == 200, response.text
+    routed = gw.dispatched[0].messages
+    assert [m.role for m in routed] == ["user", "assistant", "tool", "tool"]
+    assert [call.id for call in routed[1].tool_calls or ()] == ["toolu_1", "toolu_2"]
+    assert [m.tool_call_id for m in routed[2:]] == ["toolu_1", "toolu_2"]
+    late = _loop(_tool_result("toolu_1"), calls=("toolu_1", "toolu_2"))
+    late.append({"role": "user", "content": [{"type": "text", "text": "Done?"}]})
+    message = _error(gw.create(_body(messages=late)), 400, "invalid_request_error")
+    assert message.startswith("messages.1: `tool_use` ids were found without `tool_result` blocks")
+
+
+def test_tool_use_ids_may_repeat_in_later_turns(gateway: GatewayFactory) -> None:
+    """Ids are unique per turn, not per conversation: Kimi numbers calls per answer."""
+    gw = gateway()
+    again = [
+        *_loop(calls=("get_weather:0",)),
+        {"role": "assistant", "content": [_tool_use("get_weather:0", city="Tokyo")]},
+        {"role": "user", "content": [_tool_result("get_weather:0", content="Rain.")]},
+    ]
+
+    response = gw.create(_body(messages=again))
+
+    assert response.status_code == 200, response.text
+    routed = gw.dispatched[0].messages
+    assert [(m.role, m.tool_call_id) for m in routed[1:]] == [
+        ("assistant", None),
+        ("tool", "get_weather:0"),
+        ("assistant", None),
+        ("tool", "get_weather:0"),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_whitespace_text_beside_calls_is_omitted_so_replays_validate(
+    gateway: GatewayFactory, stream: bool
+) -> None:
+    """A whitespace-only text next to tool calls is dropped; the answer replays unchanged."""
+    gw = gateway(calls=1)
+    for adapter in gw.adapters.values():
+        adapter.text = "\n\n"
+
+    response = gw.create(_body(stream=stream))
+
+    if stream:
+        starts = [
+            d["content_block"] for n, d in _sse_events(response.text) if n == "content_block_start"
+        ]
+        content = [{**block, "input": {"city": "Paris", "unit": "celsius"}} for block in starts]
+    else:
+        content = response.json()["content"]
+    assert [block["type"] for block in content] == ["tool_use"]
+    replay = gw.create(
+        _body(
+            messages=[
+                QUESTION,
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": [_tool_result(content[0]["id"])]},
+            ]
+        )
+    )
+    assert replay.status_code == 200, replay.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_completed_calls_with_undecodable_arguments_are_a_502(
+    gateway: GatewayFactory, stream: bool
+) -> None:
+    """A finished call whose arguments are not a JSON object never becomes ``input: {}``."""
+    gw = gateway(calls=1, cache=True)
+    for adapter in gw.adapters.values():
+        adapter.arguments = '{"city": "Pa' + CANARY_CITY
+
+    first = gw.create(_body(stream=stream))
+    second = gw.create(_body(stream=stream))
+
+    message = _error(first, 502, "api_error")
+    assert "arguments are not a JSON object" in message
+    assert CANARY_CITY not in first.text
+    assert second.status_code == 502
+    assert gw.provider_calls == 2
+
+
+def test_calls_cut_off_at_max_tokens_keep_an_empty_input(gateway: GatewayFactory) -> None:
+    """Only a call truncated by ``max_tokens`` falls back to ``input: {}``."""
+    gw = gateway(calls=1)
+    for adapter in gw.adapters.values():
+        adapter.arguments = '{"city": "Pa'
+        adapter.finish = "length"
+
+    message = gw.create(_body()).json()
+
+    assert message["stop_reason"] == "max_tokens"
+    assert [(b["type"], b["input"]) for b in message["content"][1:]] == [("tool_use", {})]
