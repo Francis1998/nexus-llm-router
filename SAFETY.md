@@ -126,23 +126,31 @@ webhooks about virtual keys' spend (see
 - **SSRF guard.** Webhook URLs must be `https`, without credentials, and must
   not name `localhost` or a loopback, private, link-local (including the
   `169.254.169.254` metadata service), shared, reserved, or multicast
-  address; IPv4-mapped IPv6 addresses are judged by their IPv4 address, and
-  host names must be valid DNS names. The host is resolved before every
-  attempt, within the attempt timeout, and the attempt is refused (a final
-  `failed`, no request) if any address is non-public; otherwise it connects
-  to the checked address itself, keeping the `Host` header and TLS SNI (the
-  name the certificate is verified against), so a DNS answer that changes
-  after the check cannot redirect it. Environment proxies are ignored (a
-  proxy would resolve the name on its own), redirects are never followed, and
-  response bodies are never read. `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP`
+  address (IPv6 site-local `fec0::/10` and reserved space included, which
+  Python's `is_global` accepts); IPv4-mapped and NAT64 (`64:ff9b::/96`) IPv6
+  addresses are judged by the IPv4 address they carry, and host names must be
+  valid DNS names. The host is resolved before every attempt, within the
+  attempt timeout, and the attempt is refused (a final `failed`, no request)
+  if any address is non-public; otherwise it connects to a checked address
+  itself (the next one when connecting fails), keeping the `Host` header and
+  TLS SNI in ASCII (IDNA) form (the name the certificate is verified against),
+  so a DNS answer that changes after the check cannot redirect it.
+  Environment proxies are ignored (a proxy would resolve the name on its
+  own), redirects are never followed, response bodies are never read, and an
+  attempt is abandoned at an overall deadline (twice the timeout after DNS),
+  so a receiver that trickles its answer cannot hold the dispatcher; at most
+  eight DNS lookups or abandoned attempts may be outstanding. `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP`
   and `NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS` lift these checks for local
   development only.
 - **Never in the request's way.** A settled request or a 402 only queues an
   evaluation; a worker thread evaluates it and another thread delivers from a
   durable outbox. Their errors are logged (`budget_alert_evaluation_failed`,
   delivery warnings) and never fail, delay, or alter the request that
-  triggered them. Only the current lease holder can record a delivery's
-  outcome, so a stalled attempt cannot overwrite a newer result.
+  triggered them (a thread that cannot start is logged too). Only the current
+  lease holder can record a delivery's outcome, so a stalled attempt cannot
+  overwrite a newer result, and a dispatcher only claims deliveries to its
+  own URLs, so a worker with an older configuration cannot fail a newly
+  added destination.
 - **Stored URLs.** The outbox keeps destination URLs in the key database:
   prefer URLs without embedded tokens (the signature authenticates nexus).
 
