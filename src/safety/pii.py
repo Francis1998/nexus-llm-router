@@ -6,13 +6,36 @@ from typing import Protocol
 
 from router.schemas import TOOL_ERROR_PREFIX, ChatMessage, ToolCall
 
-EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+# ``\u0040`` is the JSON escape of ``@``: text that embeds JSON (tool-result blocks
+# joined into one string) can carry an address written that way.
+EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+(?:@|\\u0040)[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 # A leading ``\b`` cannot match before a ``(`` or ``+`` (non-word characters), so
 # numbers written as ``(415) 555-1234`` or ``+1 415 555 1234`` had their leading
 # ``(``/``+`` left dangling outside the redaction. Use non-consuming
 # ``(?<!\w)``/``(?!\w)`` boundaries that hold whether the number starts with a
 # digit, a ``(``, or a ``+`` so the whole number is replaced.
 PHONE_PATTERN = re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\w)")
+
+
+class _NumberLiteral(str):
+    """A JSON number kept as its source text, so re-encoding never changes its value."""
+
+
+def _encode_json(value: object) -> str:
+    """Serialize scrubbed JSON like ``json.dumps(ensure_ascii=False)``, numbers kept verbatim."""
+    if isinstance(value, _NumberLiteral):
+        return str.__str__(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, dict):
+        items = (
+            f"{json.dumps(str(key), ensure_ascii=False)}: {_encode_json(item)}"
+            for key, item in value.items()
+        )
+        return "{" + ", ".join(items) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_encode_json(item) for item in value) + "]"
+    return json.dumps(value)
 
 
 class PresidioAnalyzerProtocol(Protocol):
@@ -87,8 +110,12 @@ class PiiScrubber:
         would become a bare ``[REDACTED_PHONE]``), so every string, object key,
         and number is scrubbed on its own; a number that would be redacted is
         replaced by the redaction string, and keys that redact alike get distinct
-        suffixed names so no entry is lost. Documents without PII are returned
-        verbatim.
+        suffixed names so no entry is lost. Numbers keep their source text, so
+        ``1e999`` or a 30-digit decimal survive re-encoding unchanged. Documents
+        without PII are returned verbatim, unless an object repeats a key: the
+        document is then re-encoded with the last value of each key (as
+        ``json.loads`` reads it), so an earlier, unscrubbed value is never
+        forwarded.
 
         Args:
             text: Tool-call arguments or a tool result.
@@ -96,14 +123,28 @@ class PiiScrubber:
         Returns:
             Redacted text (valid JSON whenever ``text`` was).
         """
+        repeated_keys: list[str] = []
+
+        def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            decoded_object = dict(pairs)
+            if len(decoded_object) != len(pairs):
+                repeated_keys.append("repeated")
+            return decoded_object
+
         try:
-            decoded = json.loads(text)
+            decoded = json.loads(
+                text,
+                object_pairs_hook=unique_keys,
+                parse_float=_NumberLiteral,
+                parse_int=_NumberLiteral,
+                parse_constant=_NumberLiteral,
+            )
         except ValueError:
             return self.scrub_text(text)
         scrubbed = self._scrub_json(decoded)
-        if scrubbed == decoded:
+        if scrubbed == decoded and not repeated_keys:
             return text
-        return json.dumps(scrubbed, ensure_ascii=False)
+        return _encode_json(scrubbed)
 
     def _scrub_tool_result(self, content: str) -> str:
         """Scrub a tool result; a failed result's prefix is kept and the rest scrubbed as JSON."""
@@ -120,6 +161,9 @@ class PiiScrubber:
 
     def _scrub_json(self, value: object) -> object:
         """Return a decoded JSON ``value`` with every string, key, and number scrubbed."""
+        if isinstance(value, _NumberLiteral):
+            redacted = self.scrub_text(value)
+            return value if redacted == value else redacted
         if isinstance(value, str):
             return self.scrub_text(value)
         if isinstance(value, bool) or value is None:
