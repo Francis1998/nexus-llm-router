@@ -120,7 +120,10 @@ def tool_config(payload: MessageCountTokensRequest) -> ToolConfig | None:
 def _tool_definition(tool: Mapping[str, Any], index: int) -> ToolDefinition:
     """Validate one ``tools`` entry and return it as a router function tool."""
     location = f"tools.{index}"
-    tool_type = tool.get("type", "custom")
+    # The Anthropic SDK's ToolParam.type is nullable: null means a client tool.
+    tool_type = tool.get("type")
+    if tool_type is None:
+        tool_type = "custom"
     if not isinstance(tool_type, str):
         raise _invalid(f"{location}.type: Input should be a valid string")
     if tool_type != "custom":

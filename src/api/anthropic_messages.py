@@ -179,10 +179,11 @@ def to_router_messages(
     if not payload.messages:
         raise _invalid("messages: at least one message is required")
     roles = [message.role for message in payload.messages]
+    before, after = _neighbor_roles(roles)
     turns: list[_Turn] = []
     for index, message in enumerate(payload.messages):
         if message.role == "system":
-            _check_system_placement(roles, index)
+            _check_system_placement(index, before[index], after[index])
         entries = _content_entries(message.content, f"messages.{index}.content")
         if message.role != "system" and turns and turns[-1].role == message.role:
             turns[-1].entries.extend(entries)
@@ -201,12 +202,34 @@ def to_router_messages(
     return messages
 
 
-def _check_system_placement(roles: Sequence[str], index: int) -> None:
+def _neighbor_roles(roles: Sequence[str]) -> tuple[list[str | None], list[str | None]]:
+    """Return, per entry, the nearest non-``system`` role before it and after it.
+
+    Two linear passes, so long runs of ``system`` messages never cost quadratic
+    time (these checks run before authentication).
+    """
+    before: list[str | None] = []
+    latest: str | None = None
+    for role in roles:
+        before.append(latest)
+        if role != "system":
+            latest = role
+    after: list[str | None] = [None] * len(roles)
+    upcoming: str | None = None
+    for index in range(len(roles) - 1, -1, -1):
+        after[index] = upcoming
+        if roles[index] != "system":
+            upcoming = roles[index]
+    return before, after
+
+
+def _check_system_placement(index: int, before: str | None, after: str | None) -> None:
     """Apply the Anthropic placement rules of a mid-conversation ``system`` message.
 
     It cannot open ``messages``, must follow a ``user`` turn (a ``tool_result``
     turn counts), and must end ``messages`` or precede an ``assistant`` turn;
-    consecutive ``system`` messages are judged together.
+    consecutive ``system`` messages are judged together (``before`` and
+    ``after`` are the nearest non-``system`` roles around ``messages[index]``).
     """
     location = f"messages.{index}.role"
     if index == 0:
@@ -214,8 +237,6 @@ def _check_system_placement(roles: Sequence[str], index: int) -> None:
             f"{location}: a `system` message cannot be the first entry in `messages`; send "
             "instructions that apply from the start in the top-level `system` field."
         )
-    before = next((role for role in reversed(roles[:index]) if role != "system"), None)
-    after = next((role for role in roles[index + 1 :] if role != "system"), None)
     if before != "user" or after not in (None, "assistant"):
         raise _invalid(
             f"{location}: a mid-conversation `system` message must immediately follow a `user` "
