@@ -106,9 +106,8 @@ served it and why.
    export ANTHROPIC_AUTH_TOKEN=<nexus virtual key>        # sent as Authorization: Bearer
    export CLAUDE_CODE_DISABLE_THINKING=1                   # nexus does not route extended thinking
    export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1         # strips beta-only fields nexus rejects
-   # Optional: choose the provider model for each Claude Code role (see the next sections).
-   export ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-6.2-sol
-   export ANTHROPIC_DEFAULT_SONNET_MODEL=gpt-6.2-sol
+   # Name models the key allows (or map Claude Code's ids on the gateway instead):
+   export ANTHROPIC_MODEL=gpt-6.2-sol                      # main turns and subagents
    export ANTHROPIC_DEFAULT_HAIKU_MODEL=gemini-3.8-flash   # background requests
    claude
    ```
@@ -252,8 +251,21 @@ pick by cost, latency, quality, and so on. Three ways to choose providers:
 | Approach | Where | Example | Effect |
 | --- | --- | --- | --- |
 | Claude Code model variables | each developer machine (or managed settings) | `ANTHROPIC_MODEL=gpt-6.2-sol`, `ANTHROPIC_DEFAULT_HAIKU_MODEL=gemini-3.8-flash` | Claude Code sends nexus catalog ids directly. Claude Code then treats them as unrecognized ids (assumes a 1M context and current-model features). |
-| `NEXUS_MESSAGES_MODEL_MAP` | the gateway | `{"claude-opus-5-5": "gpt-6.2-sol", "claude-haiku-5-5": "gemini-3.8-flash"}` | Developers keep Claude Code's defaults; the gateway rewrites the ids. Switch providers for everyone without touching any laptop. |
-| Virtual-key allowlists | per key | `"models": ["gpt-6.2-sol", "gemini-3.8-flash"]` | Strategy picks outside the list are rerouted to an allowed model. A request that names a catalog model outside the list is a 403, so combine it with one of the rows above. |
+| `NEXUS_MESSAGES_MODEL_MAP` | the gateway | `{"claude-opus-5-5": "gpt-6.2-sol", "claude-haiku-5-5": "gemini-3.8-flash"}` | Developers keep Claude Code's defaults; the gateway rewrites the ids for everyone, without touching any laptop. |
+| Virtual-key allowlists | per key | `"models": ["gpt-6.2-sol", "gemini-3.8-flash"]` | Strategy picks outside the list are rerouted to an allowed model (best quality prior first), so a one-model list pins every turn. A request that names a catalog model outside the list is a 403, so combine it with one of the rows above. |
+
+**Which model actually serves a turn.** The model id is a hint, and with
+`rule-based` the domain and complexity rules run first. On mock providers, a
+Claude Code-style request (its system prompt, `Bash` and `Read` tools, and a
+one-line task such as "Fix the failing unit test ...") was claimed by the
+"simple realtime prompt favors low latency" rule and served by Gemini 3.8 Flash
+although it named `claude-opus-5-5`, mapped or not; long design-style prompts
+honored the (mapped) id. For a deterministic provider per developer, issue the
+developer's key with a model allowlist: every pick outside it is rerouted inside
+it, and a one-model allowlist pins every turn. Map Claude Code's ids to allowed
+models (or set the Claude Code model variables) so that its explicit ids are not
+refused with a 403. `nexus.rationale` on each answer, and the audit log, show
+which rule or reroute decided.
 
 `NEXUS_MESSAGES_MODEL_MAP` (JSON object, up to 64 entries) applies to
 `/v1/messages` and `/v1/messages/count_tokens` only. A mapped request is handled
@@ -556,6 +568,7 @@ See [SAFETY.md](../../SAFETY.md#tool-calling) for the gateway-wide policy.
 | `thinking: extended thinking is not supported by nexus /v1/messages` | Set `CLAUDE_CODE_DISABLE_THINKING=1`. |
 | `context_management: Extra inputs are not permitted`, `output_config.format: ...`, `tools.N.defer_loading: ...` | Set `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`. |
 | 403 `This API key may not use model 'claude-opus-5-5'` | The key's allowlist lacks Claude Code's default model. Map it (`NEXUS_MESSAGES_MODEL_MAP`) or set `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_*_MODEL` to allowed models. |
+| Turns are served by another model than the one mapped or requested | The routing strategy decided (see `nexus.rationale`; `rule-based` sends short realtime prompts to Gemini 3.8 Flash and complex code prompts to GPT-6.2 Astra first). Restrict the key's allowlist to pin models. |
 | 400 `no model in the routing decision supports tool calling` | No candidate lists the `tools` capability; check `nexus.capabilities` in `GET /v1/models` or use another strategy. |
 | 400 `tool_use ids were found without tool_result blocks immediately after` | Answer every `tool_use` of a turn in the very next user message. |
 | 400 `unexpected tool_use_id found in tool_result blocks` | Echo the ids of the **previous** assistant turn exactly; do not rewrite them. |
