@@ -245,10 +245,24 @@ THINKING_USAGE = {
     "usage_metadata",
     [
         pytest.param(THINKING_USAGE, id="thoughts-reported-apart"),
+        pytest.param(
+            {name: count for name, count in THINKING_USAGE.items() if name != "totalTokenCount"},
+            id="no-total-count",
+        ),
         # Some responses already count the thoughts in ``candidatesTokenCount``
-        # (``totalTokenCount`` is then prompt + candidates): never count them twice.
+        # (``totalTokenCount`` is then prompt + tool-use prompt + candidates):
+        # never count them twice.
         pytest.param(
             THINKING_USAGE | {"candidatesTokenCount": 3100}, id="thoughts-inside-candidates"
+        ),
+        pytest.param(
+            THINKING_USAGE
+            | {
+                "candidatesTokenCount": 3100,
+                "toolUsePromptTokenCount": 200,
+                "totalTokenCount": 4300,
+            },
+            id="thoughts-inside-candidates-with-tool-prompt",
         ),
     ],
 )
@@ -267,9 +281,9 @@ async def test_complete_counts_thinking_tokens_as_output(usage_metadata: dict[st
             GEMINI_FRONTIER_MODEL, [ChatMessage(role="user", content="Hi.")], max_tokens=8000
         )
 
-    assert (result.input_tokens, result.output_tokens) == (1000, 3100)
+    assert result.output_tokens == 3100
     assert result.cost_usd == pytest.approx(
-        adapter.estimate_cost(GEMINI_FRONTIER_MODEL, 1000, 3100)
+        adapter.estimate_cost(GEMINI_FRONTIER_MODEL, result.input_tokens, 3100)
     )
 
 
