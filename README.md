@@ -64,8 +64,10 @@ curl --fail --silent --show-error http://127.0.0.1:8000/v1/chat/completions \
 
 Point the SDK's `base_url` at `http://127.0.0.1:8000/v1` to use
 [`client.responses.create` and streaming](docs/guides/RESPONSES_API_GUIDE.md#official-openai-python-sdk).
-For other clients, see the [Anthropic Messages API](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md)
-and [tool-calling guide](docs/guides/TOOL_CALLING_GUIDE.md).
+For [Anthropic Messages](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md), see
+[Claude Code's tool loop](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md): the gateway
+relays `tool_use` and `tool_result`; the client executes the tool. OpenAI clients
+can use [Chat Completions tool calling](docs/guides/TOOL_CALLING_GUIDE.md).
 
 ## Where to go next
 
@@ -74,7 +76,8 @@ and [tool-calling guide](docs/guides/TOOL_CALLING_GUIDE.md).
 - **Choose a policy:** [Per-request strategies](CONFIGURATION.md#per-request-strategy-selection)
   and [end-to-end use cases](docs/guides/USE_CASES.md).
 - **Operate the gateway:** [Request lifecycle](ARCHITECTURE.md#request-lifecycle),
-  [budget and safety controls](SAFETY.md), [virtual keys](docs/guides/VIRTUAL_KEYS_GUIDE.md).
+  [budget and safety controls](SAFETY.md), [virtual keys](docs/guides/VIRTUAL_KEYS_GUIDE.md)
+  and opt-in [signed budget alerts](docs/guides/BUDGET_ALERTS_GUIDE.md) for spending thresholds.
 - **Explore the implementation:** [API surface](ARCHITECTURE.md#api-surface),
   [feature guides](docs/guides/) and the [offline advisor catalog](docs/ADVISOR_CATALOG.md).
 

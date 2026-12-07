@@ -103,6 +103,57 @@ reach a model endpoint (see
   cost; RPM buckets are per process; `/health` and `/metrics` stay
   unauthenticated.
 
+## Budget alert webhooks
+
+Budget alerts (`NEXUS_BUDGET_ALERTS_ENABLED`, off by default) send signed
+webhooks about virtual keys' spend (see
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md)):
+
+- **Signing secret.** `NEXUS_BUDGET_ALERT_WEBHOOK_SECRET` (`whsec_` plus the
+  base64 of 24-64 random bytes, required when a URL is set) is a secret
+  setting: masked in reprs, kept out of validation errors, never logged or
+  returned, and used only as the HMAC-SHA256 key of the Standard Webhooks
+  `webhook-signature` (`v1,<base64>` over `id.timestamp.body`); the decoded
+  key is left out of `WebhookConfig`'s repr. Receivers
+  verify the raw body in constant time, reject stale timestamps, and
+  de-duplicate by `webhook-id`.
+- **No key secrets in alerts.** Payloads, alert history, logs, and the audit
+  log carry the key id, alias, tenant, and `sk-nexus-XXXX` display prefix
+  only. Delivery history and logs show a destination's origin
+  (`scheme://host:port`) and a SHA-256-derived `dst_` id, never its path or
+  query; httpx's INFO request line (which prints full URLs) is dropped for
+  webhook attempts only, so provider request logs are unchanged.
+- **SSRF guard.** Webhook URLs must be `https`, without credentials, and must
+  not name `localhost` or a loopback, private, link-local (including the
+  `169.254.169.254` metadata service), shared, reserved, or multicast
+  address (IPv6 site-local `fec0::/10` and reserved space included, which
+  Python's `is_global` accepts); IPv4-mapped and NAT64 (`64:ff9b::/96`) IPv6
+  addresses are judged by the IPv4 address they carry, and host names must be
+  valid DNS names. The host is resolved before every attempt, within the
+  attempt timeout, and the attempt is refused (a final `failed`, no request)
+  if any address is non-public; otherwise it connects to a checked address
+  itself (the next one when connecting fails), keeping the `Host` header and
+  TLS SNI in ASCII (IDNA) form (the name the certificate is verified against),
+  so a DNS answer that changes after the check cannot redirect it.
+  Environment proxies are ignored (a proxy would resolve the name on its
+  own), redirects are never followed, response bodies are never read, and an
+  attempt is abandoned at an overall deadline (twice the timeout after DNS),
+  so a receiver that trickles its answer cannot hold the dispatcher; at most
+  eight DNS lookups or abandoned attempts may be outstanding. `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP`
+  and `NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS` lift these checks for local
+  development only.
+- **Never in the request's way.** A settled request or a 402 only queues an
+  evaluation; a worker thread evaluates it and another thread delivers from a
+  durable outbox. Their errors are logged (`budget_alert_evaluation_failed`,
+  delivery warnings) and never fail, delay, or alter the request that
+  triggered them (a thread that cannot start is logged too). Only the current
+  lease holder can record a delivery's outcome, so a stalled attempt cannot
+  overwrite a newer result, and a dispatcher only claims deliveries to its
+  own URLs, so a worker with an older configuration cannot fail a newly
+  added destination.
+- **Stored URLs.** The outbox keeps destination URLs in the key database:
+  prefer URLs without embedded tokens (the signature authenticates nexus).
+
 ## Failure Semantics
 
 Provider failures do not immediately fail the request. Nexus records the failure, updates provider metrics, opens circuits when needed, and attempts the configured fallback chain. The request fails only when every eligible attempt fails.
@@ -225,8 +276,10 @@ fingerprints, and client-chosen metric names beyond 32 per process share the
 
 ## Tool calling
 
-`POST /v1/chat/completions` routes OpenAI-style tool (function) calling. The
-controls:
+`POST /v1/chat/completions` routes OpenAI-style tool (function) calling, and
+`POST /v1/messages` routes Anthropic client tool use (`tools`, `tool_use` /
+`tool_result` blocks, as Claude Code sends them) through the same internal
+request, adapters, and gate. The controls:
 
 - **Nexus never executes tools.** There is no tool registry, code execution, or
   call to any tool endpoint: nexus forwards the model's `tool_calls` to the
@@ -256,7 +309,28 @@ controls:
   or another tool result, and cached or idempotent replays stay in the caller's
   namespace.
 
-See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md#safety).
+On `/v1/messages` in particular:
+
+- **Tool inputs and results stay out of nexus's records** exactly as on the
+  chat endpoint: file contents a coding agent returns in `tool_result` blocks
+  and shell commands in `tool_use` inputs are forwarded to the routed provider
+  but never logged, audited, or echoed in error messages (which name indices,
+  ids, and tool names only). Steer which providers see them with virtual-key
+  model allowlists and `NEXUS_MESSAGES_MODEL_MAP`.
+- **Validated like the Anthropic API before routing:** tool definitions,
+  `tool_choice`, `tool_use` / `tool_result` pairing, unique ids, and the
+  placement of mid-conversation `system` messages; violations are Anthropic
+  400s and never reach a provider.
+- **No server-side execution.** Server tools (web search, code execution,
+  computer use, bash and text editor server tools, MCP toolsets), programmatic
+  tool calls, and tool search are refused with a 400, so no request makes nexus
+  or a provider run code or browse on the caller's behalf.
+- **Mid-conversation `system` messages carry operator authority**; they are
+  forwarded as system instructions, so clients should keep tool output and
+  documents in `tool_result` blocks.
+
+See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md#safety) and
+[docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md#safety).
 
 ## Prompt injection gateway
 

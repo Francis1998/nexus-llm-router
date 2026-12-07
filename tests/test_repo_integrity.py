@@ -39,6 +39,8 @@ def test_readme_points_to_the_demo_and_operational_guidance() -> None:
             "RoutingStrategyName",
         ),
         "CONTRIBUTING.md#quality-gates": ("## Quality Gates", "ruff check", "mypy src/", "pytest"),
+        "docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md": ("`tool_use`", "`tool_result`"),
+        "docs/guides/BUDGET_ALERTS_GUIDE.md": ("`budget.threshold_crossed`", "Standard Webhooks"),
     }
     for target, markers in references.items():
         assert f"]({target})" in readme

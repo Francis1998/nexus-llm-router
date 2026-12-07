@@ -23,7 +23,7 @@ mypy src/
 pytest tests/ -v
 ```
 
-The suite has **2,279 test functions** before parametrization. See the
+The suite has **2,401 test functions** before parametrization. See the
 [CI workflow](.github/workflows/ci.yml) for the supported Python matrix.
 
 ## Coding Standards

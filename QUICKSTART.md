@@ -58,13 +58,33 @@ curl -s http://localhost:8000/v1/responses \
   -d '{"instructions":"Be terse.","input":"Summarize our refund policy.","max_output_tokens":128}'
 ```
 
-Anthropic Messages API (works with `anthropic.Anthropic(base_url="http://localhost:8000")`; text only):
+Anthropic Messages API (works with `anthropic.Anthropic(base_url="http://localhost:8000")`; text and client tool use):
 
 ```bash
 curl -s http://localhost:8000/v1/messages \
   -H "Content-Type: application/json" \
   -H "x-api-key: <your-nexus-key>" \
   -d '{"model":"claude-haiku-5-5","max_tokens":128,"system":"Be terse.","messages":[{"role":"user","content":"Summarize our refund policy."}]}'
+```
+
+Anthropic tool use, the request shape Claude Code sends (the answer carries a
+`tool_use` block and `stop_reason: "tool_use"`; reply with a `tool_result`):
+
+```bash
+curl -s http://localhost:8000/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: <your-nexus-key>" \
+  -d '{"model":"claude-opus-5-5","max_tokens":256,"tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],"messages":[{"role":"user","content":"What is the weather in Paris?"}]}'
+```
+
+Run Claude Code through nexus on any provider (see
+[docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md)
+for model mapping and virtual keys):
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:8000 ANTHROPIC_AUTH_TOKEN=<your-nexus-key> \
+  CLAUDE_CODE_DISABLE_THINKING=1 CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 \
+  ANTHROPIC_MODEL=gpt-6.2-sol claude
 ```
 
 For SDK calls, streaming and supported fields, see the [OpenAI SDK
@@ -102,6 +122,26 @@ curl -s http://localhost:8000/v1/key/info -H "Authorization: Bearer <key>"
 Requests without an issued key now get 401, models outside the key's list 403,
 an exhausted daily budget 402, and a revoked key (`DELETE /v1/keys/<id>`) 401;
 see [docs/guides/VIRTUAL_KEYS_GUIDE.md](docs/guides/VIRTUAL_KEYS_GUIDE.md).
+
+Get warned before a key's budget runs out (budget alerts, off by default). Run
+the signature-verifying receiver from
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md#quickstart-with-a-local-receiver)
+on port 8787, restart nexus with alerts pointed at it, and send a signed test
+event (the two `ALLOW_*` opt-ins are for a local `http` receiver only):
+
+```bash
+export NEXUS_BUDGET_ALERT_WEBHOOK_SECRET=whsec_$(python -c "import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())")
+NEXUS_AUTH_MODE=virtual_keys NEXUS_BUDGET_ALERTS_ENABLED=true \
+NEXUS_BUDGET_ALERT_WEBHOOK_URLS='["http://127.0.0.1:8787/hooks/budget"]' \
+NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP=true NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS=true \
+PYTHONPATH=src python scripts/serve_mock.py --port 8000 &
+curl -s -X POST http://localhost:8000/v1/alerts/test -H "Authorization: Bearer $NEXUS_MASTER_KEY"
+```
+
+Keys created with `"soft_budget_usd"` and `"alert_thresholds": [50, 80]` then
+send `budget.threshold_crossed`, `budget.soft_limit_crossed`, and (on the
+first 402) `budget.exhausted` once per budget window;
+`GET /v1/keys/<id>/alerts` shows each alert's delivery status.
 
 Tool calling: offer a function, get `choices[0].message.tool_calls` back
 (`finish_reason: "tool_calls"`), run the function yourself, and send its result

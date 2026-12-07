@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
+from typing import Protocol
 
 from adapters.base import BaseProviderAdapter, ProviderError
 from adapters.registry import AdapterRegistry
@@ -78,7 +79,7 @@ from safety.circuit_breaker import CircuitBreakerRegistry, CircuitOpenError
 from safety.model_deprecation import ModelDeprecationGuard
 from safety.pii import PiiScrubber
 from safety.rate_limiter import TokenBucketRateLimiter
-from safety.spend_ledger import SpendLedger
+from safety.spend_ledger import SpendLedger, SpendRecord
 
 # Provider HTTP statuses that reject the request itself (malformed input, a
 # prompt too large for the model). They are the caller's fault, unlike 401/403/404
@@ -139,6 +140,28 @@ class BudgetRefusedError(RoutingFailedError, BudgetExceededError):
     """
 
 
+class KeyBudgetExceededError(BudgetExceededError):
+    """Raised when a candidate's estimated cost exceeds the API key's remaining budget."""
+
+
+class KeySpendListener(Protocol):
+    """Observer of virtual-key spend, such as the budget alert service.
+
+    Both calls happen after the fact on the request's path, so they must
+    return at once (queue any work) and must not raise: a listener's failure
+    never changes the request's outcome.
+    """
+
+    def key_spend_settled(self, api_key_id: str, request_id: str, settled_at: float) -> None:
+        """Handle a virtual-key request whose real cost was written to the spend ledger.
+
+        ``settled_at`` is the ledger record's own timestamp.
+        """
+
+    def key_budget_refused(self, api_key_id: str, request_id: str, refused_at: float) -> None:
+        """Handle a request refused (HTTP 402) because no candidate fit the key's budget."""
+
+
 class NoEligibleModelError(RoutingFailedError):
     """Raised when none of the request's API-key models is in the routable catalog."""
 
@@ -165,6 +188,7 @@ class NexusRouter:
         feedback_store: FeedbackStore | None = None,
         clock: Clock | None = None,
         capability_catalog: ModelCapabilityCatalog | None = None,
+        key_spend_listener: KeySpendListener | None = None,
     ) -> None:
         """Initialize router dependencies.
 
@@ -182,9 +206,12 @@ class NexusRouter:
                 which models may serve tool-calling requests; defaults to the
                 built-in capabilities (``GET /v1/models`` ``nexus.capabilities``)
                 of every catalog model.
+            key_spend_listener: Optional observer told when a virtual key's
+                spend settles or its budget refuses a request (budget alerts).
         """
         self._settings = settings
         self._adapter_registry = adapter_registry
+        self._key_spend_listener = key_spend_listener
         self._analyzer = analyzer or RequestAnalyzer()
         self._clock = clock or utc_now
         self._list_catalog = dict(model_catalog or default_model_catalog())
@@ -672,7 +699,7 @@ class NexusRouter:
                 except Exception as error:
                     raise self._recording_failure(request, candidate.provider, error) from error
 
-        raise self._routing_failure(attempt_errors)
+        raise self._request_failure(request, attempt_errors)
 
     async def complete_stream(
         self,
@@ -881,7 +908,7 @@ class NexusRouter:
                     on_complete(router_response)
                 return
 
-        raise self._routing_failure(attempt_errors)
+        raise self._request_failure(request, attempt_errors)
 
     def _classify_model_prices(self) -> tuple[frozenset[str], frozenset[str]]:
         """Find catalog models that their provider adapter cannot price.
@@ -1019,6 +1046,32 @@ class NexusRouter:
             return UnpricedModelError(str(last_error))
         return RoutingFailedError(f"all provider attempts failed: {last_error}")
 
+    def _request_failure(
+        self, request: RouterRequest, attempt_errors: Sequence[Exception]
+    ) -> RoutingFailedError:
+        """Return the request's routing failure and report a key-budget refusal.
+
+        When the request fails with HTTP 402 and the API key's remaining budget
+        refused at least one candidate, the key spend listener hears about it
+        (``budget.exhausted``).
+        """
+        failure = self._routing_failure(attempt_errors)
+        if (
+            self._key_spend_listener is not None
+            and request.key_limits is not None
+            and isinstance(failure, BudgetRefusedError)
+            and any(isinstance(error, KeyBudgetExceededError) for error in attempt_errors)
+        ):
+            try:
+                self._key_spend_listener.key_budget_refused(
+                    request.api_key_id, request.request_id, time.time()
+                )
+            except Exception as error:  # a listener never changes the outcome
+                self._logger.warning(
+                    "key_spend_listener_failed", request_id=request.request_id, error=str(error)
+                )
+        return failure
+
     def _respond(
         self,
         request: RouterRequest,
@@ -1051,7 +1104,8 @@ class NexusRouter:
         self._latency_stats.observe(provider, latency_ms)
         self._latency_slope_stats.observe(provider, latency_ms)
         self._budget_guardrail.record_spend(request.user_id, provider_response.cost_usd)
-        self._record_ledger_spend(request, provider, provider_response)
+        ledger_record = self._record_ledger_spend(request, provider, provider_response)
+        self._notify_key_spend(request, ledger_record)
         self._tenant_budget_cascade_stats.record_spend(
             TenantBudgetCascadeStrategy._tenant_key(request),
             provider_response.cost_usd,
@@ -1128,7 +1182,7 @@ class NexusRouter:
 
     def _record_ledger_spend(
         self, request: RouterRequest, provider: str, provider_response: ProviderResponse
-    ) -> None:
+    ) -> SpendRecord | None:
         """Persist a completion's spend in the durable spend ledger.
 
         A failing ledger (SQLite ``database is locked``, a full or read-only
@@ -1136,9 +1190,12 @@ class NexusRouter:
         it, and the budget guardrail has counted the spend. Failing the request
         would only make the client retry, and pay, again. The warning carries
         the fields needed to reconcile the ledger.
+
+        Returns:
+            The written record, or ``None`` when the write failed.
         """
         try:
-            self._spend_ledger.record(
+            return self._spend_ledger.record(
                 request_id=request.request_id,
                 tenant=request.user_id,
                 provider=provider,
@@ -1162,6 +1219,27 @@ class NexusRouter:
                 input_tokens=provider_response.input_tokens,
                 output_tokens=provider_response.output_tokens,
                 error=str(error),
+            )
+            return None
+
+    def _notify_key_spend(self, request: RouterRequest, record: SpendRecord | None) -> None:
+        """Tell the key spend listener that a virtual key's spend settled.
+
+        Only requests admitted with a virtual key (``key_limits``) whose ledger
+        row was written are reported, with that row's timestamp; a row whose
+        write failed is evaluated once it lands (by the key's next settlement or
+        the alert reconciliation). A failing listener is logged and never fails
+        the answered request.
+        """
+        if self._key_spend_listener is None or request.key_limits is None or record is None:
+            return
+        try:
+            self._key_spend_listener.key_spend_settled(
+                request.api_key_id, request.request_id, record.recorded_at
+            )
+        except Exception as error:  # a listener never changes the outcome
+            self._logger.warning(
+                "key_spend_listener_failed", request_id=request.request_id, error=str(error)
             )
 
     def _append_audit(self, record: AuditRecord) -> None:
@@ -1328,7 +1406,7 @@ class NexusRouter:
             return
         remaining = limits.remaining_budget_usd
         if estimated_cost > remaining + _KEY_BUDGET_EPSILON_USD:
-            raise BudgetExceededError(
+            raise KeyBudgetExceededError(
                 f"API key budget exceeded for {request.api_key_id}: {model_name} is estimated "
                 f"at ${estimated_cost:.6f} and ${max(remaining, 0.0):.6f} is left in the "
                 "budget window"

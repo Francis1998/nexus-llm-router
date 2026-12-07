@@ -1,7 +1,7 @@
 """FastAPI application for Nexus LLM Router."""
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,9 +20,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from adapters.registry import AdapterRegistry, build_adapter_registry
-from api import anthropic_messages
+from api import anthropic_messages, anthropic_tools
 from api import feedback as feedback_api
 from api import keys as keys_api
+from api.alerts import ALERTS_TEST_PATH, KEY_ALERTS_PATH, AlertAdmin, AlertEventType
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
 from api.errors import (
     ROUTING_ERRORS,
@@ -88,6 +89,7 @@ from observability.metrics import (
 )
 from observability.tracing import configure_tracing
 from router.analyzer import estimate_prompt_tokens
+from router.audit import AuditLog
 from router.config import RouterSettings, load_settings
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
@@ -97,8 +99,11 @@ from router.schemas import (
     RouterRequest,
     RouterResponse,
     RoutingStrategyName,
+    ToolConfig,
 )
+from safety.alert_webhooks import WebhookConfig, parse_webhook_secret
 from safety.budget import BudgetExceededError
+from safety.budget_alerts import BudgetAlertService, BudgetAlertStore, WebhookDispatcher
 from safety.gateway_guards import GatewayGuardService
 from safety.idempotency import (
     IdempotencyKeyInUseError,
@@ -119,7 +124,12 @@ from safety.virtual_keys import KeyRateLimiter, VirtualKeyStore
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Validate settings at startup so a misconfigured gateway fails before serving."""
+    """Validate settings at startup so a misconfigured gateway fails before serving.
+
+    With budget alerts on, the alert evaluator and the webhook dispatcher start
+    here (delivering what an earlier process left in the outbox) and stop at
+    shutdown; undelivered alerts stay queued for the next start.
+    """
     settings = get_settings()
     if settings.auth_mode == "virtual_keys":
         get_virtual_key_store()
@@ -128,7 +138,24 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
                 "virtual_keys_unpeppered",
                 hint="set NEXUS_KEY_HASH_PEPPER so a copy of the key store cannot verify keys",
             )
-    yield
+    alerts = get_budget_alerts()
+    if alerts is not None:
+        if settings.auth_mode != "virtual_keys":
+            _logger.warning(
+                "budget_alerts_without_virtual_keys",
+                hint="budget alerts watch virtual keys: set NEXUS_AUTH_MODE=virtual_keys",
+            )
+        alerts.start()
+    elif settings.budget_alert_webhook_urls:
+        _logger.warning(
+            "budget_alert_webhooks_unused",
+            hint="set NEXUS_BUDGET_ALERTS_ENABLED=true to send budget alerts",
+        )
+    try:
+        yield
+    finally:
+        if alerts is not None:
+            alerts.close()
 
 
 configure_logging()
@@ -166,7 +193,9 @@ def get_router() -> NexusRouter:
     Returns:
         Nexus router.
     """
-    return NexusRouter(get_settings(), get_adapter_registry())
+    return NexusRouter(
+        get_settings(), get_adapter_registry(), key_spend_listener=get_budget_alerts()
+    )
 
 
 @lru_cache(maxsize=1)
@@ -245,6 +274,75 @@ def get_virtual_key_store() -> VirtualKeyStore:
     )
 
 
+def budget_alert_webhook_config(settings: RouterSettings) -> WebhookConfig:
+    """Return the webhook delivery configuration of the settings.
+
+    Args:
+        settings: Router settings (validated, so URLs and the secret are well formed).
+
+    Returns:
+        Webhook destinations, signing key, timeout, and retry policy.
+    """
+    secret = settings.budget_alert_webhook_secret
+    return WebhookConfig(
+        urls=tuple(settings.budget_alert_webhook_urls),
+        secret=None if secret is None else parse_webhook_secret(secret.get_secret_value()),
+        timeout_seconds=settings.budget_alert_timeout_seconds,
+        max_attempts=settings.budget_alert_max_attempts,
+        retry_base_seconds=settings.budget_alert_retry_base_seconds,
+        retry_max_seconds=settings.budget_alert_retry_max_seconds,
+        allow_insecure_http=settings.budget_alert_allow_insecure_http,
+        allow_private_targets=settings.budget_alert_allow_private_targets,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_budget_alert_store() -> BudgetAlertStore:
+    """Return the budget alert store, kept in the virtual-key database.
+
+    Returns:
+        Alert store at ``NEXUS_VIRTUAL_KEYS_PATH``.
+    """
+    return BudgetAlertStore(get_settings().virtual_keys_path)
+
+
+@lru_cache(maxsize=1)
+def get_budget_alerts() -> BudgetAlertService | None:
+    """Return the budget alert service, or ``None`` while budget alerts are off.
+
+    Returns:
+        The service (with its background webhook dispatcher) when
+        ``NEXUS_BUDGET_ALERTS_ENABLED`` is true.
+    """
+    settings = get_settings()
+    if not settings.budget_alerts_enabled:
+        return None
+    config = budget_alert_webhook_config(settings)
+    store = get_budget_alert_store()
+    return BudgetAlertService(
+        store=store,
+        keys=get_virtual_key_store(),
+        ledger=get_spend_ledger(),
+        config=config,
+        default_thresholds=settings.budget_alert_default_thresholds,
+        dispatcher=WebhookDispatcher(store, config),
+        audit=AuditLog(settings.audit_log_path).append_event,
+    )
+
+
+def get_alert_admin() -> AlertAdmin:
+    """Return the budget alert admin service behind the alert endpoints.
+
+    Returns:
+        Alert admin service.
+    """
+    return AlertAdmin(
+        keys=get_virtual_key_store(),
+        store=get_budget_alert_store(),
+        service=get_budget_alerts(),
+    )
+
+
 @lru_cache(maxsize=1)
 def get_key_rate_limiter() -> KeyRateLimiter:
     """Return the per-virtual-key RPM limiter.
@@ -271,6 +369,7 @@ def get_key_gate() -> KeyGate:
         ledger=router.spend_ledger,
         catalog=router.model_catalog,
         rate_limiter=get_key_rate_limiter(),
+        alerts=get_budget_alerts(),
     )
 
 
@@ -284,6 +383,7 @@ def get_key_admin() -> KeyAdmin:
         store=get_virtual_key_store(),
         ledger=get_spend_ledger(),
         catalog=get_router().model_catalog,
+        default_alert_thresholds=get_settings().budget_alert_default_thresholds,
     )
 
 
@@ -515,9 +615,17 @@ def _claim_idempotency(
 
 
 async def _complete_cached(
-    router_request: RouterRequest, *, temperature: float, tenant: str
+    router_request: RouterRequest,
+    *,
+    temperature: float,
+    tenant: str,
+    cacheable: Callable[[RouterResponse], bool] | None = None,
 ) -> RouterResponse:
-    """Serve from the exact-match response cache or route and cache the result."""
+    """Serve from the exact-match response cache or route and cache the result.
+
+    ``cacheable`` keeps answers the endpoint refuses to render out of the cache,
+    so a retry routes again instead of replaying the refusal.
+    """
     cache = get_response_cache()
     cache_key = ResponseCache.make_key(
         model=router_request.requested_model,
@@ -543,7 +651,8 @@ async def _complete_cached(
         router_response = await get_router().complete(router_request)
     except ROUTING_ERRORS as exception:
         raise routing_error(exception) from exception
-    cache.set(cache_key, router_response)
+    if cacheable is None or cacheable(router_response):
+        cache.set(cache_key, router_response)
     return router_response
 
 
@@ -972,10 +1081,13 @@ async def create_message(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
 ) -> JSONResponse | StreamingResponse:
-    """Route an Anthropic Messages API request (documented text-only subset).
+    """Route an Anthropic Messages API request (documented text and client-tool subset).
 
     Accepts ``x-api-key`` or ``Authorization`` credentials; ``anthropic-version``
-    and ``anthropic-beta`` headers are accepted and ignored.
+    and ``anthropic-beta`` headers are accepted and ignored. Client tools
+    (``tools``, ``tool_choice``, ``tool_use`` / ``tool_result`` blocks) are routed
+    like tool calling on ``/v1/chat/completions``: only to tool-capable models,
+    and a streamed tool request is answered from one non-streaming provider call.
 
     Args:
         payload: Messages API request body.
@@ -1006,11 +1118,14 @@ async def _create_message(
 ) -> JSONResponse | StreamingResponse:
     """Validate, route, and render one ``POST /v1/messages`` request."""
     anthropic_messages.reject_unsupported(payload)
-    messages = anthropic_messages.to_router_messages(payload)
+    tools = anthropic_tools.tool_config(payload)
+    messages = anthropic_messages.to_router_messages(payload, tools)
+    anthropic_messages.check_tool_max_tokens(payload.max_tokens, tools is not None)
     strategy = _parse_strategy(x_router_strategy)
+    model = _messages_model(payload.model)
     end_user = payload.metadata.user_id if payload.metadata else None
     caller = _admit_caller(
-        request, x_tenant_id, end_user, x_api_key=True, model=payload.model, metered=True
+        request, x_tenant_id, end_user, x_api_key=True, model=model, metered=True
     )
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
@@ -1025,44 +1140,83 @@ async def _create_message(
             )
         reservation = claim
     try:
-        return await _route_message(payload, messages, strategy, caller, guards, reservation)
+        return await _route_message(
+            _RoutedMessage(payload, model, messages, tools), strategy, caller, guards, reservation
+        )
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
         raise
 
 
+@dataclass(frozen=True, slots=True)
+class _RoutedMessage:
+    """A validated ``/v1/messages`` request translated for the router."""
+
+    payload: MessageCreateRequest
+    model: str
+    messages: list[ChatMessage]
+    tools: ToolConfig | None
+
+
+def _messages_model(requested: str) -> str:
+    """Apply ``NEXUS_MESSAGES_MODEL_MAP`` to the ``model`` of a ``/v1/messages*`` request.
+
+    A mapped request is handled exactly as if the client had named the target
+    model: the virtual-key allowlist checks it and the routing strategy treats
+    it as the requested model. Ids without an entry are returned unchanged.
+
+    Raises:
+        GatewayError: 500 when the map points at a model outside the catalog.
+    """
+    target = get_settings().messages_model_map.get(requested)
+    if target is None:
+        return requested
+    if target not in get_router().model_catalog:
+        raise GatewayError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            f"NEXUS_MESSAGES_MODEL_MAP maps '{requested}' to '{target}', which is not in the "
+            "model catalog; map it to a model GET /v1/models lists.",
+            error_type="server_error",
+            code="model_map_invalid",
+        )
+    return target
+
+
 async def _route_message(
-    payload: MessageCreateRequest,
-    messages: list[ChatMessage],
+    routed: _RoutedMessage,
     strategy: RoutingStrategyName | None,
     caller: _Caller,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
 ) -> JSONResponse | StreamingResponse:
     """Route an admitted ``/v1/messages`` request and store its idempotent result."""
+    payload = routed.payload
     router_request = RouterRequest(
         request_id=uuid4().hex,
-        messages=messages,
+        messages=routed.messages,
         api_key_id=caller.api_key_id,
         key_limits=caller.key_limits,
         tenant_id=caller.tenant_id,
         user_id=caller.principal,
         session_id=caller.end_user or "default",
-        requested_model=payload.model,
+        requested_model=routed.model,
         strategy=strategy,
         max_tokens=payload.max_tokens,
         stream=payload.stream,
+        tool_config=routed.tools,
     )
     message_id = anthropic_messages.new_message_id()
     stop_sequences = payload.stop_sequences or []
+    if payload.stream and router_request.uses_tools:
+        return await _stream_tool_message(router_request, message_id, stop_sequences)
     if payload.stream:
         stream = await _start_stream(router_request)
         return StreamingResponse(
             anthropic_messages.stream_message_events(
                 message_id=message_id,
-                model=payload.model,
-                input_tokens=estimate_prompt_tokens(router_request.prompt_text),
+                model=routed.model,
+                input_tokens=estimate_prompt_tokens(router_request.token_estimate_text),
                 first_chunk=stream.first_chunk,
                 chunks=stream.chunks,
                 completed=stream.completed,
@@ -1076,12 +1230,31 @@ async def _route_message(
         router_request,
         temperature=1.0 if payload.temperature is None else payload.temperature,
         tenant=caller.cache_namespace,
+        cacheable=anthropic_messages.decodable_tool_calls,
     )
     message = anthropic_messages.complete_message(message_id, router_response, stop_sequences)
     body = message.model_dump(mode="json")
     if reservation is not None:
         guards.complete_idempotency(reservation, json.dumps(body))
     return JSONResponse(content=body)
+
+
+async def _stream_tool_message(
+    router_request: RouterRequest, message_id: str, stop_sequences: list[str]
+) -> StreamingResponse:
+    """Answer a streamed ``/v1/messages`` tool request from one non-streaming provider call.
+
+    As for streamed tool calling on ``/v1/chat/completions``, the routed
+    completion is fetched in full (spend, audit, and fallbacks work exactly as
+    for non-streaming requests) and then sent as Anthropic's event sequence, so
+    routing errors are HTTP errors before any event, never a half-written stream.
+    """
+    try:
+        router_response = await get_router().complete(router_request)
+    except ROUTING_ERRORS as exception:
+        raise routing_error(exception) from exception
+    frames = anthropic_messages.tool_message_events(message_id, router_response, stop_sequences)
+    return StreamingResponse(iter(frames), media_type="text/event-stream")
 
 
 @app.post(COUNT_TOKENS_PATH, response_model=None)
@@ -1091,11 +1264,12 @@ async def count_message_tokens(
     """Return nexus's input-token estimate for an Anthropic Messages payload.
 
     The count is the router's own prompt estimate (about four characters per
-    token), the number routing strategies and the budget guardrail use. No
-    provider is called and no rate limit, budget, or spend is touched.
+    token, tool definitions and earlier tool calls included), the number routing
+    strategies and the budget guardrail use. No provider is called and no rate
+    limit, budget, or spend is touched.
 
     Args:
-        payload: ``count_tokens`` request body (``model``, ``messages``, ``system``).
+        payload: ``count_tokens`` request body (``model``, ``messages``, ``system``, ``tools``).
         request: FastAPI request object.
 
     Returns:
@@ -1103,15 +1277,18 @@ async def count_message_tokens(
     """
     try:
         anthropic_messages.reject_unsupported(payload)
-        messages = anthropic_messages.to_router_messages(payload)
-        if _key_access(request, model=payload.model) is None:
+        tools = anthropic_tools.tool_config(payload)
+        messages = anthropic_messages.to_router_messages(payload, tools)
+        if _key_access(request, model=_messages_model(payload.model)) is None:
             _anthropic_api_key_id(request)
     except GatewayError as exception:
         return JSONResponse(
             status_code=exception.status_code, content=exception.to_anthropic_body()
         )
-    prompt_text = RouterRequest(request_id=uuid4().hex, messages=messages).prompt_text
-    count = AnthropicTokenCount(input_tokens=estimate_prompt_tokens(prompt_text))
+    estimate_text = RouterRequest(
+        request_id=uuid4().hex, messages=messages, tool_config=tools
+    ).token_estimate_text
+    count = AnthropicTokenCount(input_tokens=estimate_prompt_tokens(estimate_text))
     return JSONResponse(content=count.model_dump())
 
 
@@ -1580,3 +1757,52 @@ def key_info(request: Request) -> JSONResponse:
     except GatewayError as error:
         return _openai_error(error)
     return JSONResponse(content=key.model_dump(mode="json"))
+
+
+@app.get(KEY_ALERTS_PATH, response_model=None, dependencies=[Depends(_require_master_key)])
+def list_key_alerts(
+    key_id: str,
+    limit: Annotated[int, Query(ge=1, le=keys_api.MAX_PAGE_SIZE)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    event_type: Annotated[AlertEventType | None, Query(alias="type")] = None,
+) -> JSONResponse:
+    """List a key's budget alerts, newest first, with webhook delivery status (master key only).
+
+    Args:
+        key_id: Virtual key id (revoked keys included).
+        limit: Page size (1-100).
+        offset: Number of alerts to skip.
+        event_type: Only alerts of this type (``type`` query parameter).
+
+    Returns:
+        An OpenAI-style ``list`` page of ``budget_alert`` objects, or an OpenAI-style 404.
+    """
+    try:
+        page = get_alert_admin().history(key_id, limit=limit, offset=offset, event_type=event_type)
+    except GatewayError as error:
+        return _openai_error(error)
+    return JSONResponse(content=page.model_dump(mode="json"))
+
+
+@app.post(ALERTS_TEST_PATH, response_model=None, dependencies=[Depends(_require_master_key)])
+def send_test_alert() -> JSONResponse:
+    """Send one signed ``budget.test`` event to every webhook destination (master key only).
+
+    The attempt is synchronous and never retried or recorded, so a receiver can
+    be checked before real alerts depend on it.
+
+    Returns:
+        The event id, its payload, and each destination's outcome, or an
+        OpenAI-style 400 when budget alerts are off or have no destination.
+    """
+    try:
+        result = get_alert_admin().send_test()
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info(
+        "budget_alert_test",
+        event_id=result.id,
+        delivered=sum(delivery.delivered for delivery in result.deliveries),
+        destinations=len(result.deliveries),
+    )
+    return JSONResponse(content=result.model_dump(mode="json"))

@@ -91,9 +91,7 @@ class SpendLedger:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_spend_provider ON spend_events(provider)"
             )
-            columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(spend_events)")
-            }
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(spend_events)")}
             if "api_key_id" not in columns:
                 # Ledgers created before per-key attribution: their rows keep NULL.
                 try:
@@ -105,6 +103,9 @@ class SpendLedger:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_spend_api_key "
                 "ON spend_events(api_key_id, recorded_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_spend_recorded_at ON spend_events(recorded_at)"
             )
             connection.commit()
 
@@ -305,21 +306,47 @@ class SpendLedger:
             by_model=by_model,
         )
 
-    def key_spend(self, api_key_id: str, *, since: float | None = None) -> tuple[float, int]:
+    def key_spend(
+        self, api_key_id: str, *, since: float | None = None, until: float | None = None
+    ) -> tuple[float, int]:
         """Return ``(total USD, request count)`` recorded for one API key.
 
         Args:
             api_key_id: Gateway API key id (for example a virtual key id).
             since: Optional unix timestamp lower bound (inclusive).
+            until: Optional unix timestamp upper bound (exclusive).
 
         Returns:
-            Spend and number of ledger rows for the key since ``since``.
+            Spend and number of ledger rows for the key in ``[since, until)``.
         """
         # A read on its own connection: budget checks never queue behind writes.
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) FROM spend_events "
-                "WHERE api_key_id = ? AND recorded_at >= ?",
-                (api_key_id, float("-inf") if since is None else float(since)),
+                "WHERE api_key_id = ? AND recorded_at >= ? AND recorded_at < ?",
+                (
+                    api_key_id,
+                    float("-inf") if since is None else float(since),
+                    float("inf") if until is None else float(until),
+                ),
             ).fetchone()
         return float(row[0]), int(row[1])
+
+    def key_activity(self, *, since: float, until: float | None = None) -> list[tuple[str, float]]:
+        """Return every API key with spend in ``[since, until)`` and its latest record time.
+
+        Args:
+            since: Unix timestamp lower bound (inclusive).
+            until: Optional unix timestamp upper bound (exclusive).
+
+        Returns:
+            ``(api_key_id, latest recorded_at)`` pairs.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT api_key_id, MAX(recorded_at) FROM spend_events "
+                "WHERE api_key_id IS NOT NULL AND recorded_at >= ? AND recorded_at < ? "
+                "GROUP BY api_key_id",
+                (float(since), float("inf") if until is None else float(until)),
+            ).fetchall()
+        return [(str(row[0]), float(row[1])) for row in rows]

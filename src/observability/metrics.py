@@ -38,6 +38,16 @@ router_feedback_total = Counter(
     "Request feedback writes (new and updated values) by metric and served model.",
     ["metric", "model"],
 )
+budget_alerts_total = Counter(
+    "budget_alerts_total",
+    "Budget alerts recorded for virtual keys, by event type.",
+    ["type"],
+)
+budget_alert_deliveries_total = Counter(
+    "budget_alert_deliveries_total",
+    "Budget alert webhook delivery attempts by outcome (delivered, retry_scheduled, failed).",
+    ["outcome"],
+)
 
 
 class BoundedLabelValues:

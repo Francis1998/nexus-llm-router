@@ -145,11 +145,12 @@ circuit-breaker failure. Errors are rendered as OpenAI envelopes on
 Messages streams pull the first non-empty chunk before emitting their SSE
 events so failures before any output stay real HTTP errors;
 `NexusRouter.complete_stream`'s `on_complete` callback supplies the final usage
-for `response.completed` and `message_delta`. The Messages translation is
-text-only (tools, thinking, and non-text blocks are rejected with a 400) and
-enforces `stop_sequences` at the gateway because adapters cannot pass them
-upstream; `count_tokens` returns the analyzer's prompt estimate without calling
-a provider.
+for `response.completed` and `message_delta`. The Messages translation routes
+text and client tool use (thinking, server tools, and non-text blocks are
+rejected with a 400; see [Tool Calling](#tool-calling)) and enforces
+`stop_sequences` at the gateway because adapters cannot pass them upstream;
+`count_tokens` returns the analyzer's prompt estimate, tool definitions
+included, without calling a provider.
 `complete_stream` falls back to the next candidate only while no text has been
 streamed; after that a provider failure ends the stream instead of splicing a
 second answer onto the partial one. `GET /v1/models` and `GET /v1/models/{id}`
@@ -197,6 +198,41 @@ settled spend in its UTC window from the shared ledger, so all workers enforce
 the same budget. `/v1/keys*` (`KeyAdmin`) is master-key only; the store keeps
 hashes and limits in `NEXUS_VIRTUAL_KEYS_PATH`. See
 [docs/guides/VIRTUAL_KEYS_GUIDE.md](docs/guides/VIRTUAL_KEYS_GUIDE.md).
+
+### Budget alerts
+
+With `NEXUS_BUDGET_ALERTS_ENABLED=true`, `api.main` builds a
+`BudgetAlertService` (`src/safety/budget_alerts.py`) and hands it to the
+router as its `KeySpendListener` and to `KeyGate`:
+
+```text
+NexusRouter._respond -> spend ledger row -> key_spend_settled(key id, request id, row time)
+NexusRouter (402: no candidate fits the key budget) -> key_budget_refused(..., refused at)
+KeyGate (402: window spend reached the budget) -> key_budget_reached(key, spend, at)
+  -> read the key (budget in force) and queue an evaluation stamped with that moment
+evaluator thread: window at that moment -> spend from the window start through it
+  (skipped when every possible alert of the window is recorded)
+  + every minute: reconcile keys with recent ledger spend (recovers lost evaluations)
+  -> crossed_levels vs alert_thresholds / soft_budget_usd
+  -> BudgetAlertStore.record: INSERT ... ON CONFLICT(dedupe_key) DO NOTHING
+     + one outbox row per webhook URL, in one BEGIN IMMEDIATE transaction
+  -> audit line (record_type=budget_alert), budget_alerts_total, log
+  -> WebhookDispatcher.notify()
+dispatcher thread: claim_due (own URLs, one lease + token) -> bounded DNS + SSRF check
+  -> signed POST to a checked IP (next one on connect failure; IDNA Host / SNI kept;
+     no proxies, no redirects; abandoned at the attempt deadline)
+  -> record_attempt (lease holder only): delivered | pending (backoff) | failed
+```
+
+The dedupe key (key id, window start and end, event type, level (the
+exhausted reason for `budget.exhausted`), and the revision of the budget the
+level is measured against: `virtual_keys.budget_revision` /
+`soft_budget_revision`, bumped on every change) makes each alert exist once
+across workers and restarts; the tables (`budget_alert_events`, `budget_alert_deliveries`) live in
+the virtual-key database. Listener and evaluation errors are logged and never
+change a request's outcome. `GET /v1/keys/{key_id}/alerts` and
+`POST /v1/alerts/test` (`src/api/alerts.py`) are master-key only. See
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md).
 
 ## Audit Log
 
@@ -253,6 +289,39 @@ POST /v1/chat/completions {tools, tool_choice, messages with tool_calls / role: 
 
 See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md).
 
+### Anthropic tool use on `/v1/messages`
+
+Claude Code and other Anthropic-format agent loops reach the same pipeline
+through a translation layer:
+
+```text
+POST /v1/messages {tools, tool_choice, tool_use / tool_result blocks, role: system}
+  -> api/anthropic_tools.py: client tools + tool_choice -> ToolConfig (server tools: 400)
+  -> api/anthropic_messages.py: blocks -> ChatMessage list (tool_calls, role "tool"),
+     Anthropic pairing / placement checks (Anthropic 400s)
+  -> NEXUS_MESSAGES_MODEL_MAP (api/main.py) -> admission (virtual key allowlist, budget, RPM)
+  -> RouterRequest(tool_config=...) -> the tool pipeline above (gate, adapters, audit)
+  -> complete_message: text + tool_use blocks, stop_reason "tool_use"
+     (stream: one NexusRouter.complete() call -> tool_message_events SSE)
+```
+
+1. `api/anthropic_tools.tool_config` validates client tools (`name`,
+   `description`, `input_schema`) and maps `tool_choice` (`auto` -> `auto`,
+   `any` -> `required`, `tool` -> a named choice, `none` -> `none`,
+   `disable_parallel_tool_use` -> `parallel_tool_calls: false`).
+2. `to_router_messages` turns assistant `tool_use` blocks into `tool_calls`
+   (ids verbatim, so Gemini signatures embedded in ids survive), user
+   `tool_result` blocks into `tool` messages (`is_error` as an `Error: ` text
+   prefix), and mid-conversation `system` messages into system messages in
+   place, after Anthropic's checks: results answer the previous turn's calls,
+   come first in their message, ids are unique, and tool blocks need `tools`.
+3. Answers become `tool_use` blocks after any text; streamed tool requests are
+   answered from one `complete()` call and rendered as Anthropic events
+   (`content_block_start` with an empty `input`, `input_json_delta`
+   fragments, `message_delta` with `stop_reason: "tool_use"`).
+
+See [docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md).
+
 ## Feedback Loop
 
 Feedback sits after `RESPONDED` and feeds the next requests' `Decide` phase:
@@ -284,7 +353,7 @@ next request with X-Router-Strategy: feedback-aware -> Decide reads the totals
 Nexus emits:
 
 - Structured JSON logs through `structlog`
-- Prometheus metrics from `/metrics`, including `router_feedback_total{metric, model}` for feedback writes
+- Prometheus metrics from `/metrics`, including `router_feedback_total{metric, model}` for feedback writes and `budget_alerts_total{type}` / `budget_alert_deliveries_total{outcome}` for budget alerts
 - OpenTelemetry traces via FastAPI instrumentation
 - Grafana dashboard from `dashboards/grafana.json`
 
