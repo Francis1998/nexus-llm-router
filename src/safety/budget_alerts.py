@@ -933,7 +933,9 @@ class BudgetAlertService:
     ) -> AlertCandidate:
         budget = key.max_budget_usd if key.has_budget else None
         if level is None:
-            level_id, amount, identity = "exhausted", budget, budget
+            # Once per reason: an early refusal of one oversized request
+            # (insufficient_budget) must not hide the budget running out later.
+            level_id, amount, identity = f"exhausted:{reason}", budget, budget
         elif level.threshold_percent is not None:
             level_id, amount, identity = str(level.threshold_percent), level.amount_usd, budget
         else:

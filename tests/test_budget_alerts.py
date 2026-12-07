@@ -308,6 +308,27 @@ def test_exhausted_is_recorded_once_per_window_and_a_new_window_re_arms_alerts(
     assert windows == {midnight, midnight + DAY}
 
 
+def test_an_early_oversized_refusal_does_not_hide_the_budget_running_out(
+    tmp_path: Path,
+) -> None:
+    """budget.exhausted is recorded once per window and reason, not once per window."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[])
+    harness.spend(key, 0.2)
+    early = harness.service.evaluate(harness.keys.get(key.key_id), refused="insufficient_budget")
+    data = json.loads(early[0].payload)["data"]
+    assert (data["reason"], data["remaining_usd"]) == ("insufficient_budget", 0.8)
+    assert (
+        harness.service.evaluate(harness.keys.get(key.key_id), refused="insufficient_budget") == []
+    )
+    harness.spend(key, 0.8)
+    late = harness.service.evaluate(harness.keys.get(key.key_id), refused="budget_reached")
+    assert [json.loads(candidate.payload)["data"]["reason"] for candidate in late] == [
+        "budget_reached"
+    ]
+    assert harness.service.evaluate(harness.keys.get(key.key_id), refused="budget_reached") == []
+
+
 def test_lifetime_budgets_and_budget_changes(tmp_path: Path) -> None:
     """A lifetime budget alerts once; raising the budget re-arms its thresholds."""
     harness = Harness(tmp_path)

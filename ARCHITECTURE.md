@@ -207,8 +207,8 @@ WebhookDispatcher thread: claim_due (lease) -> SSRF check -> signed POST
   (Standard Webhooks headers) -> record_attempt: delivered | pending (backoff) | failed
 ```
 
-The dedupe key (key id, window start, event type, level, and the budget the
-level is measured against) makes each alert exist once across workers and
+The dedupe key (key id, window start, event type, level (the exhausted
+reason for `budget.exhausted`), and the budget the level is measured against) makes each alert exist once across workers and
 restarts; the tables (`budget_alert_events`, `budget_alert_deliveries`) live in
 the virtual-key database. Listener and evaluation errors are logged and never
 change a request's outcome. `GET /v1/keys/{key_id}/alerts` and

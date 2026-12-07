@@ -19,7 +19,7 @@ cliff and report when a key goes over it:
 2. When a request's real cost settles in the spend ledger, nexus checks the
    key's window spend and records **`budget.threshold_crossed`** and
    **`budget.soft_limit_crossed`**; the first request the hard budget refuses
-   in a window records **`budget.exhausted`**.
+   in a window (per refusal reason) records **`budget.exhausted`**.
 3. Every alert is recorded **exactly once per key, budget window, and level**
    in SQLite next to the key store, audit-logged, counted in Prometheus, and
    delivered to your **webhooks** as a **Standard Webhooks signed POST** with
@@ -237,7 +237,7 @@ Webhooks payload shape (`type`, `timestamp`, `data`) plus the event `id`:
 | --- | --- | --- | --- |
 | `budget.threshold_crossed` | A settled request brings the key's window spend to or above `threshold_percent` of `max_budget_usd` (one event per threshold; one request can cross several) | The percentage | `max_budget_usd * percent / 100` |
 | `budget.soft_limit_crossed` | A settled request brings window spend to or above `soft_budget_usd` | `null` | The soft budget |
-| `budget.exhausted` | The first request in a window that the key's hard budget refuses with 402: window spend reached the budget (`reason: "budget_reached"`), or no allowed model's estimate fits what is left (`reason: "insufficient_budget"`) | `null` | `max_budget_usd` |
+| `budget.exhausted` | The first request in a window that the key's hard budget refuses with 402, once per `reason`: window spend reached the budget (`budget_reached`, at the key gate), or no allowed model's estimate fits what is left (`insufficient_budget`, in the router; one request with a large `max_tokens` can cause it while `remaining_usd` is still well above zero) | `null` | `max_budget_usd` |
 | `budget.test` | `POST /v1/alerts/test` (never recorded) | - | - |
 
 `data` fields of the three budget events:
@@ -338,7 +338,8 @@ matches the reference vector of the Standard Webhooks libraries
 
 - **Recorded exactly once.** Each alert has a dedupe key made of the key id,
   the budget window start, the event type, the level (threshold percentage,
-  `soft`, or `exhausted`), and the budget it was measured against. It is
+  `soft`, or `exhausted` plus its reason), and the budget it was measured
+  against. It is
   `UNIQUE` in SQLite, and recording an alert and queueing its deliveries is
   one immediate transaction, so concurrent requests, several uvicorn workers
   sharing `NEXUS_VIRTUAL_KEYS_PATH`, and restarts never record an alert twice
@@ -588,6 +589,12 @@ before window spend reaches exactly 100 %. Add `100` to a key's
 
 **What if two workers settle the same key at the same instant?** Both evaluate;
 the `UNIQUE` dedupe key lets exactly one record each alert.
+
+**Why can a window have two `budget.exhausted` alerts?** It is recorded once
+per reason. A single request whose estimate does not fit what is left (for
+example a large `max_tokens`) is refused with `insufficient_budget` while the
+key may still have budget; if the key later spends the rest, the first refusal
+with `budget_reached` is still reported. Check `reason` and `remaining_usd`.
 
 **Can I replay a failed delivery?** Not through the API yet; the history keeps
 the exact payload, so a receiver can reconcile from `GET /v1/keys/{key_id}/alerts`.
