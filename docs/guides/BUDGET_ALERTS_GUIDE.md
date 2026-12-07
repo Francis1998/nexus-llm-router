@@ -337,10 +337,9 @@ matches the reference vector of the Standard Webhooks libraries
 ## Delivery semantics
 
 - **Recorded exactly once.** Each alert has a dedupe key made of the key id,
-  the budget window start, the event type, the level (threshold percentage,
-  `soft`, or `exhausted` plus its reason), and the budget it was measured
-  against. It is
-  `UNIQUE` in SQLite, and recording an alert and queueing its deliveries is
+  the budget window (start and end), the event type, the level (threshold
+  percentage, `soft`, or `exhausted` plus its reason), and the revision of the
+  budget it is measured against. It is `UNIQUE` in SQLite, and recording an alert and queueing its deliveries is
   one immediate transaction, so concurrent requests, several uvicorn workers
   sharing `NEXUS_VIRTUAL_KEYS_PATH`, and restarts never record an alert twice
   or lose one that was recorded.
@@ -349,19 +348,28 @@ matches the reference vector of the Standard Webhooks libraries
   once records both, and a level missed because of a crash or a deferred
   ledger write is recorded by the key's next settled request.
 - **Re-armed by a new window or a new budget.** The next budget window starts
-  every level from zero. Changing `max_budget_usd` (or `soft_budget_usd`)
-  re-arms the levels measured against it, so a top-up of a lifetime budget
-  alerts again at the new amounts; changing metadata, models, or limits does not.
+  every level from zero, and so does a new window length (`1h` to `1d`).
+  Every change of `max_budget_usd` (or `soft_budget_usd`) bumps that budget's
+  revision and re-arms the levels measured against it, even a change back to
+  an earlier amount, so a top-up of a lifetime budget alerts again at the new
+  amounts; changing metadata, models, or limits does not.
+- **Off the request path.** A settled request (or a 402) only queues an
+  evaluation stamped with that moment; a worker thread evaluates it against
+  the spend of that moment's budget window (`[start, end)`), so a window reset
+  in between or spend from a later window never lands in the wrong window, and
+  SQLite lock waits or audit writes never delay a request. Keys that cannot
+  cross any level (no hard-budget threshold and no soft budget) skip the
+  ledger read. Errors are logged (`budget_alert_evaluation_failed`), never
+  raised.
 - **Delivered at least once, in the background.** New alerts go to an outbox
   table (one row per alert and destination) that a background thread in each
-  gateway process drains. The request that triggered an alert never waits for
-  a webhook; the only work on the request path is the evaluation (reading the
-  key and its window spend, plus a lookup and one write transaction when a
-  level is newly crossed), and its errors are logged, never raised.
-- **Leases.** A dispatcher leases a delivery before sending it, so two
-  processes never send the same attempt; if a process dies mid-attempt, the
-  lease expires (`2 x timeout + 30 s`) and another process retries. Receivers
-  should therefore de-duplicate by `webhook-id`.
+  gateway process drains.
+- **Leases.** A dispatcher leases each delivery right before its attempt, so
+  two processes never send the same attempt; the lease (`3 x timeout + 30 s`)
+  carries a token, and only its holder can record the outcome. If a process
+  dies or stalls mid-attempt, the lease expires, another process retries, and
+  the stalled attempt's late result is ignored. Receivers should therefore
+  de-duplicate by `webhook-id`.
 - **Retries with exponential backoff.** A non-2xx answer (redirects
   included), a timeout, or a connection or DNS error schedules the next attempt
   `NEXUS_BUDGET_ALERT_RETRY_BASE_SECONDS * 2^(attempt-1)` later, capped at
@@ -371,9 +379,11 @@ matches the reference vector of the Standard Webhooks libraries
   attempts the delivery is **`failed`** for good and keeps its last status code
   and error in the history.
 - **Failures that are never retried:** a target refused by the SSRF guard
-  (for example a host that now resolves to a private address) and a delivery
-  whose URL was removed from `NEXUS_BUDGET_ALERT_WEBHOOK_URLS` are marked
-  `failed` without a request.
+  (for example a host that now resolves to a private address), a host name
+  that cannot be encoded for DNS, and a delivery whose URL was removed from
+  `NEXUS_BUDGET_ALERT_WEBHOOK_URLS` (also when no URL is left) are marked
+  `failed` without a request. An unexpected error in one attempt is a
+  retryable failure and never blocks the other deliveries.
 - **Restarts.** Pending deliveries survive in SQLite; the dispatcher starts
   with the app and sends what is due. Stopping the app stops the dispatcher;
   nothing is lost.
@@ -464,7 +474,7 @@ sends nothing, and every request behaves as before.
 | `NEXUS_BUDGET_ALERT_WEBHOOK_URLS` | `[]` | JSON list of up to 5 destination URLs. Empty: alerts are recorded (history, audit log, metrics) but not sent. |
 | `NEXUS_BUDGET_ALERT_WEBHOOK_SECRET` | unset | `whsec_` plus the base64 of 24-64 random bytes. Required when a URL is set; never logged or returned. |
 | `NEXUS_BUDGET_ALERT_DEFAULT_THRESHOLDS` | `[50,80,95]` | Thresholds of keys without their own `alert_thresholds`. |
-| `NEXUS_BUDGET_ALERT_TIMEOUT_SECONDS` | `5` | Per-attempt timeout (0-60). |
+| `NEXUS_BUDGET_ALERT_TIMEOUT_SECONDS` | `5` | Per-attempt timeout (0-60): the DNS lookup, connecting, and the response each get at most this. |
 | `NEXUS_BUDGET_ALERT_MAX_ATTEMPTS` | `8` | Attempts per destination before `failed` (1-20). |
 | `NEXUS_BUDGET_ALERT_RETRY_BASE_SECONDS` | `5` | Wait after the first failed attempt; doubles after each further failure. |
 | `NEXUS_BUDGET_ALERT_RETRY_MAX_SECONDS` | `3600` | Longest wait between attempts (at least the base). |
@@ -519,12 +529,15 @@ is false logs `budget_alert_webhooks_unused` at start-up.
 - **SSRF guard:** webhook URLs must be `https`, must not carry credentials,
   and must not name loopback, private (RFC 1918 / unique-local), link-local
   (including `169.254.169.254` cloud metadata), shared, reserved, or multicast
-  addresses or `localhost`. Before every attempt the host is resolved and
-  refused if *any* address is non-public, and redirects are never followed, so
-  a public name that later points inside your network gets no request. The two
-  development opt-ins lift these checks and must stay off in production. The
-  DNS check and the connection resolve separately, so for strict isolation
-  also restrict the gateway's egress at the network layer.
+  addresses or `localhost`, and host names must be valid DNS names. Before
+  every attempt the host is resolved (within the attempt timeout) and refused
+  if *any* address is non-public; the attempt then connects to the checked
+  address itself, with the `Host` header and TLS SNI (the name the certificate
+  is verified against) kept, so a DNS answer that changes after the check
+  cannot redirect it. Environment proxies (`HTTPS_PROXY`, ...) are ignored,
+  because a proxy would resolve and connect on its own, and redirects are
+  never followed. The two development opt-ins lift these checks (and the
+  address pinning) and must stay off in production.
 - **URLs are stored:** the outbox keeps each destination URL in the key
   database (the API and logs show only its origin). Prefer URLs without
   embedded tokens: the signature already authenticates nexus.
@@ -538,7 +551,8 @@ is false logs `budget_alert_webhooks_unused` at start-up.
   `failed`) on `GET /metrics`. Key ids are deliberately not labels.
 - Structured logs: `budget_alert_emitted`, `budget_alert_delivery` (origin,
   attempt, status, status code, error), `budget_alert_test_sent`,
-  `budget_alert_evaluation_failed`, `budget_alert_dispatch_failed`,
+  `budget_alert_evaluation_failed`, `budget_alert_queue_full`,
+  `budget_alert_dispatch_failed`, `budget_alert_delivery_lease_lost`,
   `budget_alerts_without_virtual_keys`, and `budget_alert_webhooks_unused`.
 - Alert on `budget_alert_deliveries_total{outcome="failed"}`: a receiver has
   been down for the whole retry schedule.
@@ -574,10 +588,10 @@ is false logs `budget_alert_webhooks_unused` at start-up.
 
 ## FAQ
 
-**Does an alert ever block or slow a request?** Delivery never does: it runs in
-a background thread. The evaluation itself is a couple of SQLite reads on the
-request path; if it fails, the request still succeeds and
-`budget_alert_evaluation_failed` is logged.
+**Does an alert ever block or slow a request?** No. The request only queues an
+evaluation; a worker thread evaluates it and another thread delivers the
+webhooks. If either fails, the request has already succeeded and
+`budget_alert_evaluation_failed` or a delivery warning is logged.
 
 **Can a key see its own alerts?** It sees its soft budget, thresholds, and
 next threshold in `GET /v1/key/info`; the alert history is master-key only.
@@ -667,13 +681,18 @@ service = BudgetAlertService(
 )
 _, key = keys.create(max_budget_usd=50.0, budget_duration="1mo",
                      soft_budget_usd=40.0, alert_thresholds=[50, 90])
-recorded = service.evaluate(key)              # after spend settles in the ledger
+service.start()                               # evaluator and dispatcher threads
+service.key_spend_settled(key.key_id, "req")  # what the router calls; returns at once
+service.flush()                               # wait for queued evaluations
+recorded = service.evaluate(key)              # or evaluate synchronously
 alerts, total = service.history(key.key_id)   # newest first, with deliveries
+service.close()
 ```
 
 `NexusRouter(..., key_spend_listener=service)` wires the service into routing
-(`api.main` does this when `NEXUS_BUDGET_ALERTS_ENABLED` is true), and
-`KeyGate(..., alerts=service)` reports the gate's 402s.
+(`api.main` does this when `NEXUS_BUDGET_ALERTS_ENABLED` is true, and starts and
+closes it with the app), and `KeyGate(..., alerts=service)` reports the gate's
+402s.
 
 ## Tests
 
@@ -685,6 +704,14 @@ alerts, total = service.history(key.key_id)   # newest first, with deliveries
   retries with exponential backoff to a final `failed`, transport errors,
   redirects, removed destinations, leases, the SSRF guard (URL and DNS time),
   settings validation, and the background thread.
+- Review-round regression tests (`tests/test_budget_alerts.py`, "Review
+  findings"): settlement never waits for evaluation, connections go to the
+  checked address and ignore environment proxies, malformed hosts and resolver
+  encoding errors, one failing delivery never blocks others, stale attempts
+  cannot overwrite newer results, per-delivery leases, strict default
+  thresholds, bounded DNS lookups, queued deliveries after every URL is
+  removed, refusals and spend attributed to the right window, keys that cannot
+  alert skip the ledger, and window-length and budget changes re-arm alerts.
 - `tests/test_budget_alerts_api.py`: off by default, the key fields through
   `/v1/keys` and `/v1/key/info`, 400s naming the parameter, settlement on
   streamed and non-streamed requests, both 402 paths, the master key and

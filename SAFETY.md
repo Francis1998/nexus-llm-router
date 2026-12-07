@@ -123,17 +123,23 @@ webhooks about virtual keys' spend (see
 - **SSRF guard.** Webhook URLs must be `https`, without credentials, and must
   not name `localhost` or a loopback, private, link-local (including the
   `169.254.169.254` metadata service), shared, reserved, or multicast
-  address; IPv4-mapped IPv6 addresses are judged by their IPv4 address. The
-  host is resolved before every attempt and the attempt is refused (a final
-  `failed`, no request) if any address is non-public; redirects are never
-  followed and response bodies are never read. `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP`
+  address; IPv4-mapped IPv6 addresses are judged by their IPv4 address, and
+  host names must be valid DNS names. The host is resolved before every
+  attempt, within the attempt timeout, and the attempt is refused (a final
+  `failed`, no request) if any address is non-public; otherwise it connects
+  to the checked address itself, keeping the `Host` header and TLS SNI (the
+  name the certificate is verified against), so a DNS answer that changes
+  after the check cannot redirect it. Environment proxies are ignored (a
+  proxy would resolve the name on its own), redirects are never followed, and
+  response bodies are never read. `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP`
   and `NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS` lift these checks for local
-  development only. The check and the connection resolve the name
-  separately, so a DNS answer that changes in between is not caught: restrict
-  the gateway's egress at the network layer where that matters.
-- **Never in the request's way.** Delivery runs in a background thread from a
-  durable outbox; evaluation errors are logged (`budget_alert_evaluation_failed`)
-  and never fail or alter the request that triggered them.
+  development only.
+- **Never in the request's way.** A settled request or a 402 only queues an
+  evaluation; a worker thread evaluates it and another thread delivers from a
+  durable outbox. Their errors are logged (`budget_alert_evaluation_failed`,
+  delivery warnings) and never fail, delay, or alter the request that
+  triggered them. Only the current lease holder can record a delivery's
+  outcome, so a stalled attempt cannot overwrite a newer result.
 - **Stored URLs.** The outbox keeps destination URLs in the key database:
   prefer URLs without embedded tokens (the signature authenticates nexus).
 

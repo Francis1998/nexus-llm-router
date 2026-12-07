@@ -2913,7 +2913,7 @@ NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS=false
 | `NEXUS_BUDGET_ALERT_WEBHOOK_URLS` | `[]` | JSON list of up to 5 unique destination URLs; empty records alerts (history, audit log, metrics) without sending them. |
 | `NEXUS_BUDGET_ALERT_WEBHOOK_SECRET` | unset | Standard Webhooks signing secret: `whsec_` plus the base64 of 24-64 random bytes. Required when a URL is set; never logged or returned. |
 | `NEXUS_BUDGET_ALERT_DEFAULT_THRESHOLDS` | `[50,80,95]` | Thresholds (up to 10 unique whole percentages from 1 to 100) of keys without their own `alert_thresholds`. |
-| `NEXUS_BUDGET_ALERT_TIMEOUT_SECONDS` | `5` | Per-attempt timeout, above 0 and at most 60. |
+| `NEXUS_BUDGET_ALERT_TIMEOUT_SECONDS` | `5` | Per-attempt timeout (the DNS lookup, connecting, and the response each get at most this), above 0 and at most 60. |
 | `NEXUS_BUDGET_ALERT_MAX_ATTEMPTS` | `8` | Attempts per destination before the delivery is `failed` (1-20). |
 | `NEXUS_BUDGET_ALERT_RETRY_BASE_SECONDS` | `5` | Wait after the first failed attempt; it doubles after every further failure. |
 | `NEXUS_BUDGET_ALERT_RETRY_MAX_SECONDS` | `3600` | Longest wait between attempts; must be at least the base. |
@@ -2922,7 +2922,9 @@ NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS=false
 
 URLs must be `https`, must not contain credentials, and must not point at a
 non-public address; hosts are re-resolved before every attempt and refused if
-any address is non-public, and redirects are never followed (see
+any address is non-public, each attempt connects to the checked address
+(keeping the `Host` header and TLS SNI), environment proxies are not used, and
+redirects are never followed (see
 [SAFETY.md](SAFETY.md#budget-alert-webhooks)). nexus refuses to start with a
 URL but no secret, a malformed secret, a refused or repeated URL, invalid
 default thresholds, or a retry maximum below the base; the messages never

@@ -197,19 +197,24 @@ router as its `KeySpendListener` and to `KeyGate`:
 ```text
 NexusRouter._respond -> spend ledger row -> key_spend_settled(key id, request id)
 NexusRouter (402: no candidate fits the key budget) -> key_budget_refused(...)
-KeyGate (402: window spend reached the budget) -> evaluate(refused="budget_reached")
-  -> window spend vs alert_thresholds / soft_budget_usd (crossed_levels)
+KeyGate (402: window spend reached the budget) -> key_budget_reached(key, spend, at)
+  -> queue an evaluation stamped with that moment (the request returns at once)
+evaluator thread: window at that moment -> spend in [start, end)
+  -> crossed_levels vs alert_thresholds / soft_budget_usd
   -> BudgetAlertStore.record: INSERT ... ON CONFLICT(dedupe_key) DO NOTHING
      + one outbox row per webhook URL, in one BEGIN IMMEDIATE transaction
   -> audit line (record_type=budget_alert), budget_alerts_total, log
   -> WebhookDispatcher.notify()
-WebhookDispatcher thread: claim_due (lease) -> SSRF check -> signed POST
-  (Standard Webhooks headers) -> record_attempt: delivered | pending (backoff) | failed
+dispatcher thread: claim_due (one lease + token) -> bounded DNS + SSRF check
+  -> signed POST to the checked IP (Host / SNI kept, no proxies, no redirects)
+  -> record_attempt (lease holder only): delivered | pending (backoff) | failed
 ```
 
-The dedupe key (key id, window start, event type, level (the exhausted
-reason for `budget.exhausted`), and the budget the level is measured against) makes each alert exist once across workers and
-restarts; the tables (`budget_alert_events`, `budget_alert_deliveries`) live in
+The dedupe key (key id, window start and end, event type, level (the
+exhausted reason for `budget.exhausted`), and the revision of the budget the
+level is measured against: `virtual_keys.budget_revision` /
+`soft_budget_revision`, bumped on every change) makes each alert exist once
+across workers and restarts; the tables (`budget_alert_events`, `budget_alert_deliveries`) live in
 the virtual-key database. Listener and evaluation errors are logged and never
 change a request's outcome. `GET /v1/keys/{key_id}/alerts` and
 `POST /v1/alerts/test` (`src/api/alerts.py`) are master-key only. See
