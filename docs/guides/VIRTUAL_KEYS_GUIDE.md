@@ -224,12 +224,14 @@ enforcement on (see [Migrating from open mode](#migrating-from-open-mode)).
 | `models` | list | Allowed catalog model ids; `[]` allows every model. |
 | `max_budget_usd` | number or null | Budget per `budget_duration` window, or for the key's lifetime; `null` is unlimited. |
 | `budget_duration` | string or null | Budget window (`30m`, `1h`, `1d`, `1w`, `1mo`, ...); `null` is a lifetime budget. |
+| `soft_budget_usd` | number or null | Alert-only budget per window, below `max_budget_usd`; crossing it raises a [budget alert](BUDGET_ALERTS_GUIDE.md), never a refusal. |
+| `alert_thresholds` | list | Percentages of `max_budget_usd` that raise [budget alerts](BUDGET_ALERTS_GUIDE.md) (shown effective: `null` on create or update uses `NEXUS_BUDGET_ALERT_DEFAULT_THRESHOLDS`, `[]` turns them off). |
 | `rpm_limit` | integer or null | Requests per minute; `null` is unlimited. |
 | `expires_at` | integer or null | Unix time after which the key is a 401. |
 | `blocked` | boolean | Temporarily disabled (reversible). |
 | `metadata` | object | Your JSON (≤ 4,096 bytes). |
 | `created_at`, `updated_at`, `revoked_at` | integer / null | Unix times. |
-| `spend` | object | `window_start` and `resets_at` (Unix times, `null` for lifetime budgets), `spend_usd` (this window), `remaining_usd` (`null` without a budget), `total_spend_usd` and `request_count` (lifetime). |
+| `spend` | object | `window_start` and `resets_at` (Unix times, `null` for lifetime budgets), `spend_usd` (this window), `remaining_usd` (`null` without a budget), `total_spend_usd` and `request_count` (lifetime), and `next_alert_threshold_percent` / `next_alert_threshold_usd` (the lowest alert threshold not reached in this window). |
 
 ### `POST /v1/keys`
 
@@ -458,6 +460,7 @@ current window. Use `1mo` rather than `30d` for calendar months.
 | Global budget cap (`NEXUS_BUDGET_CAP_USD`) | Unchanged, per end user (`user` / `metadata.user_id`) or per key id when no end user is sent. |
 | `X-Tenant-Id` rate limit | Unchanged; tenant-bound keys use their tenant. |
 | `GET /v1/spend` | Scoped to the calling key; the master key sees everything. |
+| Budget alerts (`NEXUS_BUDGET_ALERTS_ENABLED`) | Thresholds, soft budgets, and the first 402 per window become signed webhooks, recorded once per key and window; history at `GET /v1/keys/{key_id}/alerts`. See the [Budget alerts guide](BUDGET_ALERTS_GUIDE.md). |
 | Open mode | Unchanged: no key is required, any `Authorization` is fingerprinted, `/v1/models` is unfiltered. |
 
 ## Configuration
@@ -528,7 +531,10 @@ back, set `NEXUS_AUTH_MODE=open` again; the key store is kept.
   values); use `GET /v1/keys` and `GET /v1/spend`.
 - **Teams, users, and SSO-backed admin roles** (LiteLLM's `/team/*`,
   `/user/*`) are out of scope: there is one master key.
-- **Budget alerts** (soft limits, webhooks) are not sent.
+- **Budget alerts** are signed webhooks only (soft budgets, thresholds, and
+  the first 402 per window; see the [Budget alerts guide](BUDGET_ALERTS_GUIDE.md)):
+  Slack / email formatting, per-key destinations, and projected-exhaustion
+  alerts are not built in.
 - **Provider credentials per key** (Portkey-style vaults) are not stored: keys
   share the gateway's provider configuration.
 

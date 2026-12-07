@@ -2880,6 +2880,58 @@ issued key. Budget windows (`budget_duration`) are fixed UTC windows: `Nm` /
 first of a month. See
 [docs/guides/VIRTUAL_KEYS_GUIDE.md](docs/guides/VIRTUAL_KEYS_GUIDE.md).
 
+## Budget Alerts
+
+Budget alerts turn each virtual key's `alert_thresholds` (percentages of its
+`max_budget_usd`), its alert-only `soft_budget_usd`, and the first request its
+hard budget refuses in a window (402) into `budget.threshold_crossed`,
+`budget.soft_limit_crossed`, and `budget.exhausted` events. Each is recorded
+once per key, budget window, and level in the virtual-key database
+(`NEXUS_VIRTUAL_KEYS_PATH`), appended to the audit log, counted in Prometheus,
+and delivered from an outbox to every webhook URL as a Standard Webhooks
+signed `POST` (`webhook-id`, `webhook-timestamp`, `webhook-signature:
+v1,<base64 HMAC-SHA256>`), retried with exponential backoff. They are **off by
+default**: nothing is evaluated, recorded, or sent until
+`NEXUS_BUDGET_ALERTS_ENABLED=true`.
+
+```dotenv
+NEXUS_BUDGET_ALERTS_ENABLED=true
+NEXUS_BUDGET_ALERT_WEBHOOK_URLS=["https://alerts.example.com/nexus/budget"]
+NEXUS_BUDGET_ALERT_WEBHOOK_SECRET=whsec_<base64 of 32 random bytes>
+NEXUS_BUDGET_ALERT_DEFAULT_THRESHOLDS=[50,80,95]
+NEXUS_BUDGET_ALERT_TIMEOUT_SECONDS=5
+NEXUS_BUDGET_ALERT_MAX_ATTEMPTS=8
+NEXUS_BUDGET_ALERT_RETRY_BASE_SECONDS=5
+NEXUS_BUDGET_ALERT_RETRY_MAX_SECONDS=3600
+NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP=false
+NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS=false
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NEXUS_BUDGET_ALERTS_ENABLED` | `false` | Evaluate and record budget alerts for virtual keys (`NEXUS_AUTH_MODE=virtual_keys`), and deliver them when URLs are set. |
+| `NEXUS_BUDGET_ALERT_WEBHOOK_URLS` | `[]` | JSON list of up to 5 unique destination URLs; empty records alerts (history, audit log, metrics) without sending them. |
+| `NEXUS_BUDGET_ALERT_WEBHOOK_SECRET` | unset | Standard Webhooks signing secret: `whsec_` plus the base64 of 24-64 random bytes. Required when a URL is set; never logged or returned. |
+| `NEXUS_BUDGET_ALERT_DEFAULT_THRESHOLDS` | `[50,80,95]` | Thresholds (up to 10 unique whole percentages from 1 to 100) of keys without their own `alert_thresholds`. |
+| `NEXUS_BUDGET_ALERT_TIMEOUT_SECONDS` | `5` | Per-attempt timeout (the DNS lookup, connecting, and the response each get at most this), above 0 and at most 60. |
+| `NEXUS_BUDGET_ALERT_MAX_ATTEMPTS` | `8` | Attempts per destination before the delivery is `failed` (1-20). |
+| `NEXUS_BUDGET_ALERT_RETRY_BASE_SECONDS` | `5` | Wait after the first failed attempt; it doubles after every further failure. |
+| `NEXUS_BUDGET_ALERT_RETRY_MAX_SECONDS` | `3600` | Longest wait between attempts; must be at least the base. |
+| `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP` | `false` | Development only: accept `http://` URLs. |
+| `NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS` | `false` | Development only: accept loopback, private, link-local (cloud metadata), and other non-public targets. |
+
+URLs must be `https`, must not contain credentials, and must not point at a
+non-public address; hosts are re-resolved before every attempt and refused if
+any address is non-public, each attempt connects to the checked address
+(keeping the `Host` header and TLS SNI), environment proxies are not used, and
+redirects are never followed (see
+[SAFETY.md](SAFETY.md#budget-alert-webhooks)). nexus refuses to start with a
+URL but no secret, a malformed secret, a refused or repeated URL, invalid
+default thresholds, or a retry maximum below the base; the messages never
+contain the secret. Per key, `soft_budget_usd` must stay below
+`max_budget_usd` and `alert_thresholds: []` turns threshold alerts off. See
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md).
+
 
 ## Prompt injection gateway
 
