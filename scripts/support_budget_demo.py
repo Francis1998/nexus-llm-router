@@ -138,15 +138,16 @@ def main() -> None:
     except FileExistsError:
         parser.exit(2, f"{directory} already exists; omit --output or choose a new directory\n")
 
-    # This CLI owns its process. Ignore operator settings and provider credentials.
+    # Pydantic matches settings case-insensitively; delete each original spelling.
     for name in list(os.environ):
-        if name.startswith("NEXUS_") or name in {
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GOOGLE_API_KEY",
-            "MOONSHOT_API_KEY",
-            "MOONSHOT_BASE_URL",
-            "REQUEST_TIMEOUT_SECONDS",
+        setting = name.lower()
+        if setting.startswith("nexus_") or setting in {
+            "openai_api_key",
+            "anthropic_api_key",
+            "google_api_key",
+            "moonshot_api_key",
+            "moonshot_base_url",
+            "request_timeout_seconds",
         }:
             del os.environ[name]
     os.environ["NEXUS_BUDGET_CAP_USD"] = str(BUDGET_USD)

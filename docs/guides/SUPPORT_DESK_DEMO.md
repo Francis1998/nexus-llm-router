@@ -11,8 +11,9 @@ The script brings up Uvicorn on a private loopback port, sends four
 `POST /v1/chat/completions` requests and one `GET /v1/spend`, then stops the
 server. All four upstream adapters are replaced by `MockProviderAdapter`.
 There are no SDK credentials, external model calls, or handwritten ledger
-entries. Omit `--output` for a fresh run, or name a new directory; an existing
-directory is never overwritten.
+entries. The demo ignores inherited router and provider settings regardless of capitalization,
+so even `nexus_audit_log_path` cannot redirect its records. Omit `--output`
+for a fresh run, or name a new directory; an existing directory is never overwritten.
 
 ## Follow the receipt
 
