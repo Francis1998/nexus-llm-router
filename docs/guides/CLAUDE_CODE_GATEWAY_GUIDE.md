@@ -334,8 +334,8 @@ Everything not listed here (headers, `system`, `stop_sequences`, `metadata`,
 
 | Block | Where | Fields | Becomes (router) |
 | --- | --- | --- | --- |
-| `text` | any message | `text`, `cache_control`, `citations` | message text (blocks joined with newlines) |
-| `tool_use` | `assistant` | `id` (non-empty, unique within its turn), `name`, `input` (object), `cache_control`; `caller` only `{"type": "direct"}` / `null`; `toolset_name` only `null` | an entry of the assistant message's `tool_calls`, id kept verbatim |
+| `text` | any message | `text`, `cache_control`, `citations` | message text (blocks joined with newlines). A `content` list holds block objects only. |
+| `tool_use` | `assistant` | `id` (non-empty, unique within its turn), `name`, `input` (object of JSON values; `NaN` / `Infinity` are a 400), `cache_control`; `caller` only `{"type": "direct"}` / `null`; `toolset_name` only `null` | an entry of the assistant message's `tool_calls`, id kept verbatim |
 | `tool_result` | `user`, before any other block | `tool_use_id`, `content` (string or `text` blocks; may be omitted), `is_error`, `cache_control`; `toolset_name` only `null` | a `tool` message answering that id; `is_error: true` prefixes the text with `Error: ` |
 | `role: "system"` message | between turns | `content` string or `text` blocks | a system message at that position |
 
@@ -364,7 +364,7 @@ earlier turns still name them).
 
 | Field | Value |
 | --- | --- |
-| `content` | A `text` block when the model wrote text (always one when it called no tool, as before; whitespace-only text beside calls is omitted so the turn replays unchanged), then one `tool_use` block per call: `id` (the provider's id, verbatim), `name`, `input` (object; `{}` only if a call cut off at `max_tokens` left it incomplete; a finished call whose arguments are not a JSON object is a 502 instead). |
+| `content` | A `text` block when the model wrote text (always one when it called no tool, as before; whitespace-only text beside calls is omitted so the turn replays unchanged), then one `tool_use` block per call: `id` (the provider's id, verbatim), `name`, `input` (object; `{}` only if a call cut off at `max_tokens` left it incomplete; a finished call whose arguments are not a JSON object, including `NaN` / `Infinity` numbers, is a 502 instead). |
 | `stop_reason` | `tool_use` when the model stopped to call tools, `max_tokens` when it hit the cap (even mid-call), `stop_sequence` when one of your `stop_sequences` cut the text (calls written after it are dropped), otherwise `end_turn`. |
 | `usage` | Provider-reported `input_tokens` / `output_tokens`. |
 | `nexus` | Routing strategy, rationale (including skipped non-tool-capable models), cost, latency, request id. |
@@ -455,7 +455,7 @@ names, never tool inputs or results.
 | 403 `permission_error` | The virtual key may not use the requested (or mapped) model. |
 | 429 `rate_limit_error` | Per-key router rate limit, virtual-key RPM, or `X-Tenant-Id` bucket. |
 | 500 `api_error` | Gateway errors, including a `NEXUS_MESSAGES_MODEL_MAP` target outside the catalog. |
-| 502 `api_error` | The model finished a tool call whose arguments are not a JSON object (`the routed model returned tool call '<id>' (<name>) whose arguments are not a JSON object ...`); nexus never turns it into a `tool_use` with other input, does not cache it, and a retry routes again. |
+| 502 `api_error` | The model finished a tool call whose arguments are not a JSON object, `NaN` and `Infinity` included (`the routed model returned tool call '<id>' (<name>) whose arguments are not a JSON object ...`); nexus never turns it into a `tool_use` with other input, does not cache it, ignores such an entry that `/v1/chat/completions` cached under the same key, and a retry routes again. |
 | 503 `overloaded_error` | Every provider attempt failed. |
 
 Real error bodies (mock providers):
@@ -490,11 +490,11 @@ max_tokens: requests that use tools need at least 16 output tokens (the OpenAI R
 | Virtual keys | Model allowlist (checked against the requested or mapped model), budget window (402), RPM limit (429), expiry and revocation (401), exactly as on the other endpoints. |
 | Per-user budgets, spend ledger | `metadata.user_id` is the budget subject, as before (Claude Code sends a per-session id there, so per-user budgets apply per session; use virtual-key budgets for per-developer limits). The pre-dispatch estimate counts tool definitions and earlier calls. |
 | `Idempotency-Key` | Replays the stored `message`, `tool_use` blocks included; ignored for streams. |
-| Response cache | Keys include tools, `tool_choice`, `disable_parallel_tool_use`, `tool_use` blocks, and `tool_result` contents, so a turn is never replayed for another tool set or result. |
+| Response cache | Keys include tools, `tool_choice`, `disable_parallel_tool_use`, `tool_use` blocks, and `tool_result` contents, so a turn is never replayed for another tool set or result. The cache is shared with `/v1/chat/completions`; an entry Messages cannot render (a call with undecodable arguments) is a miss. |
 | Audit log | `tool_count` (tools offered) and `tool_call_names` (tools the model called), never inputs or results. Lines of tool-free requests are unchanged. |
 | Logs | `routing_response` adds `tools_offered` and `tool_calls` (names). |
 | Feedback loop | `nexus.request_id` of a tool turn can be rated on `POST /v1/feedback` like any request. |
-| PII scrubbing (`NEXUS_ENABLE_PII_SCRUBBING`) | Scrubs replayed tool inputs and tool results leaf by leaf before dispatch. |
+| PII scrubbing (`NEXUS_ENABLE_PII_SCRUBBING`) | Scrubs replayed tool inputs and tool results leaf by leaf before dispatch, `is_error` results included (the `Error: ` prefix is kept, the rest is scrubbed as JSON). |
 | `POST /v1/messages/count_tokens` | Validates tools like `/v1/messages`, applies `NEXUS_MESSAGES_MODEL_MAP` for the key check, and counts tool definitions and replayed calls. |
 
 Real audit line of the streamed quickstart turn (mock providers):
