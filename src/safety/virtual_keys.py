@@ -30,6 +30,8 @@ from typing import Literal
 from safety.tenant_rate_limiter import TenantRateLimiter
 
 KEY_PREFIX = "sk-nexus-"
+# Key ids are ``vk_`` plus 24 hex characters.
+VIRTUAL_KEY_ID_PREFIX = "vk_"
 # Random characters shown after ``sk-nexus-`` in listings (24 of the key's 256 bits).
 DISPLAY_RANDOM_CHARS = 4
 MAX_ALLOWED_MODELS = 256
@@ -655,7 +657,7 @@ class VirtualKeyStore:
         values["soft_budget_usd"] = soft_budget
         raw_key = _new_secret()
         now = self._clock()
-        key_id = "vk_" + secrets.token_hex(12)
+        key_id = VIRTUAL_KEY_ID_PREFIX + secrets.token_hex(12)
         with self._session(write=True) as connection:
             connection.execute(
                 """

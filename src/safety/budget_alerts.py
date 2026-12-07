@@ -41,6 +41,7 @@ from safety.alert_webhooks import (
 from safety.spend_ledger import SpendLedger
 from safety.virtual_keys import (
     DEFAULT_ALERT_THRESHOLDS,
+    VIRTUAL_KEY_ID_PREFIX,
     VirtualKey,
     VirtualKeyNotFoundError,
     VirtualKeyStore,
@@ -62,6 +63,13 @@ _MAX_QUEUED_EVALUATIONS = 10_000
 # A pending delivery to a URL this worker does not have is left to the workers that
 # do (a rolling configuration change) for this long, then failed as removed.
 ORPHAN_GRACE_SECONDS = 3_600.0
+# Reconciliation re-evaluates keys from the durable ledger, so an evaluation that was
+# dropped (full queue) or lost (crash) is recovered: every interval it looks at keys
+# with spend since the previous pass (two days back after a start), skipping spend
+# younger than the delay, which its own queued evaluation handles.
+RECONCILE_INTERVAL_SECONDS = 60.0
+RECONCILE_DELAY_SECONDS = 30.0
+RECONCILE_STARTUP_LOOKBACK_SECONDS = 2 * 86_400.0
 
 ExhaustedReason = Literal["budget_reached", "insufficient_budget"]
 DeliveryStatus = Literal["pending", "delivered", "failed"]
@@ -672,6 +680,30 @@ def _row_to_alert(row: sqlite3.Row, deliveries: tuple[AlertDelivery, ...]) -> Bu
     )
 
 
+def dedupe_key(
+    key: VirtualKey,
+    window: tuple[float, float] | None,
+    event_type: str,
+    level_id: str,
+) -> str:
+    """Return an alert's identity: key, window (both bounds), type, level, budget revision.
+
+    Args:
+        key: Virtual key.
+        window: Budget window, or ``None`` for a lifetime budget.
+        event_type: Alert type.
+        level_id: Threshold percentage, ``soft``, or ``exhausted:<reason>``.
+
+    Returns:
+        The ``UNIQUE`` dedupe key of the alert.
+    """
+    revision = key.soft_budget_revision if level_id == "soft" else key.budget_revision
+    # Both bounds: 1h and 1d windows can start at the same instant.
+    window_id = "lifetime" if window is None else f"{window[0]!r}-{window[1]!r}"
+    # The budget's revision is part of the identity: every change re-arms its alerts.
+    return f"{key.key_id}|{window_id}|{event_type}|{level_id}|r{revision}"
+
+
 def encode_payload(payload: Mapping[str, object]) -> bytes:
     """Serialize a webhook body: compact JSON, the exact bytes that are signed and sent."""
     return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -928,6 +960,7 @@ class BudgetAlertService:
         )
         self._worker: threading.Thread | None = None
         self._worker_lock = threading.Lock()
+        self._reconciled_until: float | None = None
         self._logger = get_logger(__name__)
 
     @property
@@ -951,25 +984,52 @@ class BudgetAlertService:
             key.alert_thresholds if key.alert_thresholds is not None else self._default_thresholds
         )
 
-    def key_spend_settled(self, api_key_id: str, request_id: str) -> None:
+    def key_spend_settled(
+        self, api_key_id: str, request_id: str, settled_at: float | None = None
+    ) -> None:
         """Queue an evaluation of a key whose request's real cost was just written.
+
+        The key is read now (one primary-key lookup), so the budget in force at
+        settlement applies even if it changes before the worker runs.
 
         Args:
             api_key_id: Virtual key id of the request.
             request_id: Request whose spend settled.
+            settled_at: The ledger record's timestamp (default: now).
         """
-        self._submit(_Evaluation(api_key_id, request_id, self._clock()))
+        at = self._clock() if settled_at is None else settled_at
+        key = self._snapshot(api_key_id)
+        if key is not None:
+            self._submit(_Evaluation(api_key_id, request_id, at, key=key))
 
-    def key_budget_refused(self, api_key_id: str, request_id: str) -> None:
+    def key_budget_refused(
+        self, api_key_id: str, request_id: str, refused_at: float | None = None
+    ) -> None:
         """Queue ``budget.exhausted`` for a request no allowed model's estimate fit.
 
         Args:
             api_key_id: Virtual key id of the request.
             request_id: The refused request.
+            refused_at: When the router refused it (default: now).
         """
-        self._submit(
-            _Evaluation(api_key_id, request_id, self._clock(), refused="insufficient_budget")
-        )
+        at = self._clock() if refused_at is None else refused_at
+        key = self._snapshot(api_key_id)
+        if key is not None:
+            self._submit(
+                _Evaluation(api_key_id, request_id, at, refused="insufficient_budget", key=key)
+            )
+
+    def _snapshot(self, api_key_id: str) -> VirtualKey | None:
+        """Return the key's current record, or ``None`` (logged) when it cannot be read."""
+        try:
+            return self._keys.get(api_key_id)
+        except VirtualKeyNotFoundError:
+            return None
+        except Exception as error:  # alerting never fails a request
+            self._logger.warning(
+                "budget_alert_evaluation_failed", api_key_id=api_key_id, error=str(error)
+            )
+            return None
 
     def key_budget_reached(self, key: VirtualKey, *, spend_usd: float, at: float) -> None:
         """Queue ``budget.exhausted`` for a request refused because spend reached the budget.
@@ -986,14 +1046,21 @@ class BudgetAlertService:
         )
 
     def _submit(self, evaluation: _Evaluation) -> None:
+        """Queue an evaluation; failures are logged and recovered by reconciliation."""
         if not self._background:
             self._run(evaluation)
             return
-        self._ensure_worker()
         try:
+            self._ensure_worker()
             self._evaluations.put_nowait(evaluation)
         except queue.Full:
             self._logger.warning("budget_alert_queue_full", api_key_id=evaluation.api_key_id)
+        except Exception as error:  # e.g. no thread could start: never fail the caller
+            self._logger.warning(
+                "budget_alert_queue_unavailable",
+                api_key_id=evaluation.api_key_id,
+                error=str(error),
+            )
 
     def _ensure_worker(self) -> None:
         with self._worker_lock:
@@ -1005,14 +1072,73 @@ class BudgetAlertService:
             self._worker.start()
 
     def _work(self) -> None:
+        next_reconcile = time.monotonic()
         while True:
-            evaluation = self._evaluations.get()
+            if time.monotonic() >= next_reconcile:
+                self._reconcile_safely()
+                next_reconcile = time.monotonic() + RECONCILE_INTERVAL_SECONDS
+            try:
+                evaluation = self._evaluations.get(
+                    timeout=max(next_reconcile - time.monotonic(), 0.01)
+                )
+            except queue.Empty:
+                continue
             try:
                 if evaluation is None:
                     return
                 self._run(evaluation)
             finally:
                 self._evaluations.task_done()
+
+    def reconcile(self, now: float | None = None) -> int:
+        """Re-evaluate keys with recent spend from the durable ledger.
+
+        Recovers evaluations that were dropped (a full queue) or lost (a crash
+        before the worker ran them), including in windows that have ended:
+        each key with spend since the previous pass is evaluated at its last
+        settlement, and at the end of its previous window when that ended
+        since the previous pass. Spend younger than ``RECONCILE_DELAY_SECONDS``
+        is left to its own queued evaluation. Refusals are not in the ledger,
+        so a lost ``budget.exhausted`` waits for the key's next refusal.
+
+        Args:
+            now: Unix timestamp (default: the clock).
+
+        Returns:
+            The number of alerts recorded.
+        """
+        now = self._clock() if now is None else now
+        since = (
+            now - RECONCILE_STARTUP_LOOKBACK_SECONDS
+            if self._reconciled_until is None
+            else self._reconciled_until - RECONCILE_DELAY_SECONDS
+        )
+        until = now - RECONCILE_DELAY_SECONDS
+        recorded = 0
+        for api_key_id, last_at in self._ledger.key_activity(since=since, until=until):
+            if not api_key_id.startswith(VIRTUAL_KEY_ID_PREFIX):
+                continue  # key fingerprints (open mode) and the master key have no budget
+            try:
+                key = self._keys.get(api_key_id)
+            except VirtualKeyNotFoundError:
+                continue
+            moments = [last_at]
+            window = budget_window(key.budget_duration, last_at)
+            if window is not None and window[0] > since:
+                moments.insert(0, math.nextafter(window[0], -math.inf))
+            for moment in moments:
+                recorded += len(self.evaluate_safely(key, at=moment))
+        self._reconciled_until = until
+        return recorded
+
+    def _reconcile_safely(self) -> None:
+        try:
+            recorded = self.reconcile()
+        except Exception as error:  # the worker must survive a broken store
+            self._logger.warning("budget_alert_reconcile_failed", error=str(error))
+            return
+        if recorded:
+            self._logger.info("budget_alert_reconciled", alerts=recorded)
 
     def _run(self, evaluation: _Evaluation) -> None:
         key = evaluation.key
@@ -1110,10 +1236,13 @@ class BudgetAlertService:
         """Record every alert the key's window spend has newly reached.
 
         Args:
-            key: Virtual key (its current record).
+            key: Virtual key as it was when the spend settled or the request was
+                refused (its budget, thresholds, and revisions apply).
             spend_usd: Window spend if the caller already read it from the ledger.
             at: When the spend settled or the request was refused (default: now);
-                the alert belongs to the budget window containing it.
+                the alert belongs to the budget window containing it, and only
+                spend recorded up to ``at`` counts, so a later settlement's
+                crossing is never attributed to this one.
             request_id: Request that settled spend or was refused.
             refused: Set when the key's hard budget refused a request; adds
                 ``budget.exhausted``.
@@ -1125,16 +1254,15 @@ class BudgetAlertService:
         now = self._clock() if at is None else at
         window = budget_window(key.budget_duration, now)
         thresholds = self.thresholds_for(key)
-        can_cross = key.soft_budget_usd is not None or (
-            bool(thresholds) and key.has_budget and key.max_budget_usd > 0
-        )
-        if not can_cross and (refused is None or not key.has_budget):
+        possible = self._possible_levels(key, window, thresholds, refused)
+        if not possible or self._all_recorded(possible):
             return []
         if spend_usd is None:
+            through = math.nextafter(now, math.inf)
             spend_usd = self._ledger.key_spend(
                 key.key_id,
                 since=window[0] if window else None,
-                until=window[1] if window else None,
+                until=min(window[1], through) if window else through,
             )[0]
         levels = crossed_levels(
             spend_usd,
@@ -1169,6 +1297,39 @@ class BudgetAlertService:
             self._dispatcher.notify()
         return recorded
 
+    def _possible_levels(
+        self,
+        key: VirtualKey,
+        window: tuple[float, float] | None,
+        thresholds: Sequence[int],
+        refused: ExhaustedReason | None,
+    ) -> list[str]:
+        """Return the dedupe keys of every alert this evaluation could record."""
+        possible: list[str] = []
+        if key.has_budget and key.max_budget_usd > 0:
+            possible += [
+                dedupe_key(key, window, THRESHOLD_CROSSED, str(percent))
+                for percent in sorted(set(thresholds))
+            ]
+        if key.soft_budget_usd is not None:
+            possible.append(dedupe_key(key, window, SOFT_LIMIT_CROSSED, "soft"))
+        if refused is not None and key.has_budget:
+            possible.append(dedupe_key(key, window, EXHAUSTED, f"exhausted:{refused}"))
+        return possible
+
+    def _all_recorded(self, possible: Sequence[str]) -> bool:
+        """Return whether every possible alert is recorded already (no ledger read needed)."""
+        with self._known_lock:
+            unknown = [identity for identity in possible if identity not in self._known]
+        if not unknown:
+            return True
+        existing = self._store.existing_dedupe_keys(unknown)
+        with self._known_lock:
+            if len(self._known) > _KNOWN_DEDUPE_KEYS_CAP:
+                self._known.clear()
+            self._known.update(existing)
+        return len(existing) == len(unknown)
+
     def _candidate(
         self,
         key: VirtualKey,
@@ -1184,16 +1345,12 @@ class BudgetAlertService:
         if level is None:
             # Once per reason: an early refusal of one oversized request
             # (insufficient_budget) must not hide the budget running out later.
-            level_id, amount, revision = f"exhausted:{reason}", budget, key.budget_revision
+            level_id, amount = f"exhausted:{reason}", budget
         elif level.threshold_percent is not None:
             level_id, amount = str(level.threshold_percent), level.amount_usd
-            revision = key.budget_revision
         else:
-            level_id, amount, revision = "soft", level.amount_usd, key.soft_budget_revision
-        # Both bounds: 1h and 1d windows can start at the same instant.
-        window_id = "lifetime" if window is None else f"{window[0]!r}-{window[1]!r}"
-        # The budget's revision is part of the identity: every change re-arms its alerts.
-        dedupe_key = f"{key.key_id}|{window_id}|{event_type}|{level_id}|r{revision}"
+            level_id, amount = "soft", level.amount_usd
+        identity = dedupe_key(key, window, event_type, level_id)
         event_id = new_event_id()
         data: dict[str, object] = {
             "key": {
@@ -1225,7 +1382,7 @@ class BudgetAlertService:
         }
         return AlertCandidate(
             event_id=event_id,
-            dedupe_key=dedupe_key,
+            dedupe_key=identity,
             key_id=key.key_id,
             event_type=event_type,
             threshold_percent=None if level is None else level.threshold_percent,
