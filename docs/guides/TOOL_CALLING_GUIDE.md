@@ -462,7 +462,9 @@ round trip offline:
   `minimum` or 1, `true`, `[]`, or a nested object);
 - with `tool_choice` `"auto"` (or omitted), a conversation that ends with tool
   results gets a text answer quoting them
-  (`[<model>] answer from tool results: get_weather returned {...}`);
+  (`[<model>] answer from tool results: get_weather returned {...}`), also when
+  system messages or one user message (text sent in the same Anthropic turn)
+  follow the results;
   `"required"` and a named choice keep calling.
 
 ### Cross-provider conversations

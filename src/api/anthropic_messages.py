@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from api.anthropic_tools import input_json_chunks, tool_use_block
+from api.anthropic_tools import input_json_chunks, json_object, tool_use_block
 from api.errors import ROUTING_ERRORS, GatewayError, routing_error
 from api.schemas import (
     AnthropicMessage,
@@ -37,6 +37,7 @@ from api.schemas import (
 from router.engine import RoutingFailedError
 from router.schemas import (
     MIN_TOOL_OUTPUT_TOKENS,
+    TOOL_ERROR_PREFIX,
     TOOL_NAME_PATTERN,
     ChatMessage,
     FinishReason,
@@ -63,8 +64,6 @@ _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
 _TOOL_CHANGE_BLOCK_TYPES = ("tool_addition", "tool_removal")
 _TOOL_NAME = re.compile(TOOL_NAME_PATTERN)
-TOOL_ERROR_PREFIX = "Error: "
-"""Prefix marking a ``tool_result`` sent with ``is_error: true`` (the router format has no flag)."""
 
 
 def is_messages_path(path: str) -> bool:
@@ -267,7 +266,13 @@ def _content_entries(content: object, location: str) -> list[tuple[str, object]]
         raise _invalid(f"{location}: Input should be a valid string or a list of content blocks")
     if not content:
         raise _invalid(f"{location}: all messages must have non-empty content")
-    return [(f"{location}.{position}", block) for position, block in enumerate(content)]
+    entries: list[tuple[str, object]] = []
+    for position, block in enumerate(content):
+        # Only a string ``content`` is text as is; list members must be block objects.
+        if not isinstance(block, Mapping):
+            raise _invalid(f"{location}.{position}: Input should be a valid content block object")
+        entries.append((f"{location}.{position}", block))
+    return entries
 
 
 def _entry_text(location: str, block: object) -> str:
@@ -305,16 +310,18 @@ class _Conversation:
     def _assistant(self, turn: _Turn) -> ChatMessage:
         texts: list[str] = []
         calls: list[ToolCall] = []
+        seen: set[str] = set()
         for location, block in turn.entries:
             if not (isinstance(block, Mapping) and block.get("type") == "tool_use"):
                 texts.append(_entry_text(location, block))
                 continue
             call = self._tool_use(block, location)
-            if any(call.id == earlier.id for earlier in calls):
+            if call.id in seen:
                 raise _invalid(
                     f"{location}.id: `tool_use` ids must be unique within an assistant turn; "
                     f"'{call.id}' repeats."
                 )
+            seen.add(call.id)
             calls.append(call)
         self._pending = dict.fromkeys(call.id for call in calls)
         self._pending_index = turn.index
@@ -362,7 +369,13 @@ class _Conversation:
         tool_input = block["input"]
         if not isinstance(tool_input, Mapping):
             raise _invalid(f"{location}.input: Input should be a valid dictionary")
-        arguments = json.dumps(dict(tool_input))
+        try:
+            arguments = json.dumps(dict(tool_input), allow_nan=False)
+        except ValueError as error:
+            raise _invalid(
+                f"{location}.input: Input should be valid JSON; NaN and Infinity are not JSON "
+                "numbers"
+            ) from error
         return ToolCall(id=call_id, function=ToolCallFunction(name=name, arguments=arguments))
 
     def _tool_result(
@@ -674,7 +687,7 @@ def complete_message(
     text, matched = apply_stop_sequences(router_response.content, stop_sequences)
     calls = [] if matched is not None else router_response.tool_calls
     if not decodable_tool_calls(router_response.model_copy(update={"tool_calls": calls})):
-        broken = next(call for call in calls if not _is_json_object(call.function.arguments))
+        broken = next(call for call in calls if json_object(call.function.arguments) is None)
         raise GatewayError(
             502,
             f"the routed model returned tool call '{broken.id}' ({broken.function.name}) whose "
@@ -701,13 +714,32 @@ def complete_message(
     )
 
 
+def renders(router_response: RouterResponse, stop_sequences: Sequence[str]) -> bool:
+    """Return whether :func:`complete_message` can render ``router_response``.
+
+    A stop sequence in the text drops the answer's calls, so an answer whose
+    text matches one renders whatever its calls' arguments are; otherwise every
+    call must be decodable (:func:`decodable_tool_calls`).
+
+    Args:
+        router_response: Routed completion, possibly from the response cache.
+        stop_sequences: The request's ``stop_sequences``.
+
+    Returns:
+        ``True`` when rendering it raises no ``invalid_tool_arguments`` error.
+    """
+    _, matched = apply_stop_sequences(router_response.content, stop_sequences)
+    return matched is not None or decodable_tool_calls(router_response)
+
+
 def decodable_tool_calls(router_response: RouterResponse) -> bool:
     """Return whether every tool call of a routed answer can become a ``tool_use`` block.
 
     ``input`` must be an object, so a call the model finished with arguments
-    that are not a JSON object is undecodable (forwarding ``{}`` would run the
-    tool with other input). A call cut off at ``max_tokens`` keeps an empty
-    ``input`` next to ``stop_reason: "max_tokens"``.
+    that are not a JSON object (including ``NaN`` / ``Infinity`` numbers) is
+    undecodable: forwarding ``{}`` would run the tool with other input. A call
+    cut off at ``max_tokens`` keeps an empty ``input`` next to
+    ``stop_reason: "max_tokens"``.
 
     Args:
         router_response: Routed completion.
@@ -717,14 +749,9 @@ def decodable_tool_calls(router_response: RouterResponse) -> bool:
     """
     if router_response.finish_reason == "length":
         return True
-    return all(_is_json_object(call.function.arguments) for call in router_response.tool_calls)
-
-
-def _is_json_object(arguments: str) -> bool:
-    try:
-        return isinstance(json.loads(arguments), dict)
-    except ValueError:
-        return False
+    return all(
+        json_object(call.function.arguments) is not None for call in router_response.tool_calls
+    )
 
 
 def tool_message_events(

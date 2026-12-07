@@ -623,8 +623,10 @@ async def _complete_cached(
 ) -> RouterResponse:
     """Serve from the exact-match response cache or route and cache the result.
 
-    ``cacheable`` keeps answers the endpoint refuses to render out of the cache,
-    so a retry routes again instead of replaying the refusal.
+    ``cacheable`` names the answers an endpoint can render. They alone are
+    stored, and a cached answer it rejects (another endpoint may have stored
+    it under the same key) is a miss, so a retry routes again instead of
+    replaying the refusal.
     """
     cache = get_response_cache()
     cache_key = ResponseCache.make_key(
@@ -637,14 +639,15 @@ async def _complete_cached(
         tools=router_request.tool_config.canonical() if router_request.tool_config else None,
     )
     cached = cache.get(cache_key)
-    if cached is not None:
+    if cached is not None and not isinstance(cached, RouterResponse):
         response_cache_hits_total.inc()
-        if not isinstance(cached, RouterResponse):
-            raise GatewayError(
-                status.HTTP_500_INTERNAL_SERVER_ERROR,
-                "invalid cached router response type",
-                error_type="server_error",
-            )
+        raise GatewayError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid cached router response type",
+            error_type="server_error",
+        )
+    if cached is not None and (cacheable is None or cacheable(cached)):
+        response_cache_hits_total.inc()
         return cached
     response_cache_misses_total.inc()
     try:
@@ -1230,7 +1233,7 @@ async def _route_message(
         router_request,
         temperature=1.0 if payload.temperature is None else payload.temperature,
         tenant=caller.cache_namespace,
-        cacheable=anthropic_messages.decodable_tool_calls,
+        cacheable=lambda response: anthropic_messages.renders(response, stop_sequences),
     )
     message = anthropic_messages.complete_message(message_id, router_response, stop_sequences)
     body = message.model_dump(mode="json")
