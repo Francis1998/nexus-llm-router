@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from adapters.registry import AdapterRegistry, build_adapter_registry
-from api import anthropic_messages
+from api import anthropic_messages, anthropic_tools
 from api import feedback as feedback_api
 from api import keys as keys_api
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
@@ -97,6 +97,7 @@ from router.schemas import (
     RouterRequest,
     RouterResponse,
     RoutingStrategyName,
+    ToolConfig,
 )
 from safety.budget import BudgetExceededError
 from safety.gateway_guards import GatewayGuardService
@@ -972,10 +973,13 @@ async def create_message(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
 ) -> JSONResponse | StreamingResponse:
-    """Route an Anthropic Messages API request (documented text-only subset).
+    """Route an Anthropic Messages API request (documented text and client-tool subset).
 
     Accepts ``x-api-key`` or ``Authorization`` credentials; ``anthropic-version``
-    and ``anthropic-beta`` headers are accepted and ignored.
+    and ``anthropic-beta`` headers are accepted and ignored. Client tools
+    (``tools``, ``tool_choice``, ``tool_use`` / ``tool_result`` blocks) are routed
+    like tool calling on ``/v1/chat/completions``: only to tool-capable models,
+    and a streamed tool request is answered from one non-streaming provider call.
 
     Args:
         payload: Messages API request body.
@@ -1006,11 +1010,14 @@ async def _create_message(
 ) -> JSONResponse | StreamingResponse:
     """Validate, route, and render one ``POST /v1/messages`` request."""
     anthropic_messages.reject_unsupported(payload)
-    messages = anthropic_messages.to_router_messages(payload)
+    tools = anthropic_tools.tool_config(payload)
+    messages = anthropic_messages.to_router_messages(payload, tools)
+    anthropic_messages.check_tool_max_tokens(payload.max_tokens, tools is not None)
     strategy = _parse_strategy(x_router_strategy)
+    model = _messages_model(payload.model)
     end_user = payload.metadata.user_id if payload.metadata else None
     caller = _admit_caller(
-        request, x_tenant_id, end_user, x_api_key=True, model=payload.model, metered=True
+        request, x_tenant_id, end_user, x_api_key=True, model=model, metered=True
     )
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
@@ -1025,44 +1032,83 @@ async def _create_message(
             )
         reservation = claim
     try:
-        return await _route_message(payload, messages, strategy, caller, guards, reservation)
+        return await _route_message(
+            _RoutedMessage(payload, model, messages, tools), strategy, caller, guards, reservation
+        )
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
         raise
 
 
+@dataclass(frozen=True, slots=True)
+class _RoutedMessage:
+    """A validated ``/v1/messages`` request translated for the router."""
+
+    payload: MessageCreateRequest
+    model: str
+    messages: list[ChatMessage]
+    tools: ToolConfig | None
+
+
+def _messages_model(requested: str) -> str:
+    """Apply ``NEXUS_MESSAGES_MODEL_MAP`` to the ``model`` of a ``/v1/messages*`` request.
+
+    A mapped request is handled exactly as if the client had named the target
+    model: the virtual-key allowlist checks it and the routing strategy treats
+    it as the requested model. Ids without an entry are returned unchanged.
+
+    Raises:
+        GatewayError: 500 when the map points at a model outside the catalog.
+    """
+    target = get_settings().messages_model_map.get(requested)
+    if target is None:
+        return requested
+    if target not in get_router().model_catalog:
+        raise GatewayError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            f"NEXUS_MESSAGES_MODEL_MAP maps '{requested}' to '{target}', which is not in the "
+            "model catalog; map it to a model GET /v1/models lists.",
+            error_type="server_error",
+            code="model_map_invalid",
+        )
+    return target
+
+
 async def _route_message(
-    payload: MessageCreateRequest,
-    messages: list[ChatMessage],
+    routed: _RoutedMessage,
     strategy: RoutingStrategyName | None,
     caller: _Caller,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
 ) -> JSONResponse | StreamingResponse:
     """Route an admitted ``/v1/messages`` request and store its idempotent result."""
+    payload = routed.payload
     router_request = RouterRequest(
         request_id=uuid4().hex,
-        messages=messages,
+        messages=routed.messages,
         api_key_id=caller.api_key_id,
         key_limits=caller.key_limits,
         tenant_id=caller.tenant_id,
         user_id=caller.principal,
         session_id=caller.end_user or "default",
-        requested_model=payload.model,
+        requested_model=routed.model,
         strategy=strategy,
         max_tokens=payload.max_tokens,
         stream=payload.stream,
+        tool_config=routed.tools,
     )
     message_id = anthropic_messages.new_message_id()
     stop_sequences = payload.stop_sequences or []
+    if payload.stream and router_request.uses_tools:
+        return await _stream_tool_message(router_request, message_id, stop_sequences)
     if payload.stream:
         stream = await _start_stream(router_request)
         return StreamingResponse(
             anthropic_messages.stream_message_events(
                 message_id=message_id,
-                model=payload.model,
-                input_tokens=estimate_prompt_tokens(router_request.prompt_text),
+                model=routed.model,
+                input_tokens=estimate_prompt_tokens(router_request.token_estimate_text),
                 first_chunk=stream.first_chunk,
                 chunks=stream.chunks,
                 completed=stream.completed,
@@ -1084,6 +1130,24 @@ async def _route_message(
     return JSONResponse(content=body)
 
 
+async def _stream_tool_message(
+    router_request: RouterRequest, message_id: str, stop_sequences: list[str]
+) -> StreamingResponse:
+    """Answer a streamed ``/v1/messages`` tool request from one non-streaming provider call.
+
+    As for streamed tool calling on ``/v1/chat/completions``, the routed
+    completion is fetched in full (spend, audit, and fallbacks work exactly as
+    for non-streaming requests) and then sent as Anthropic's event sequence, so
+    routing errors are HTTP errors before any event, never a half-written stream.
+    """
+    try:
+        router_response = await get_router().complete(router_request)
+    except ROUTING_ERRORS as exception:
+        raise routing_error(exception) from exception
+    frames = anthropic_messages.tool_message_events(message_id, router_response, stop_sequences)
+    return StreamingResponse(iter(frames), media_type="text/event-stream")
+
+
 @app.post(COUNT_TOKENS_PATH, response_model=None)
 async def count_message_tokens(
     payload: MessageCountTokensRequest, request: Request
@@ -1091,11 +1155,12 @@ async def count_message_tokens(
     """Return nexus's input-token estimate for an Anthropic Messages payload.
 
     The count is the router's own prompt estimate (about four characters per
-    token), the number routing strategies and the budget guardrail use. No
-    provider is called and no rate limit, budget, or spend is touched.
+    token, tool definitions and earlier tool calls included), the number routing
+    strategies and the budget guardrail use. No provider is called and no rate
+    limit, budget, or spend is touched.
 
     Args:
-        payload: ``count_tokens`` request body (``model``, ``messages``, ``system``).
+        payload: ``count_tokens`` request body (``model``, ``messages``, ``system``, ``tools``).
         request: FastAPI request object.
 
     Returns:
@@ -1103,15 +1168,18 @@ async def count_message_tokens(
     """
     try:
         anthropic_messages.reject_unsupported(payload)
-        messages = anthropic_messages.to_router_messages(payload)
-        if _key_access(request, model=payload.model) is None:
+        tools = anthropic_tools.tool_config(payload)
+        messages = anthropic_messages.to_router_messages(payload, tools)
+        if _key_access(request, model=_messages_model(payload.model)) is None:
             _anthropic_api_key_id(request)
     except GatewayError as exception:
         return JSONResponse(
             status_code=exception.status_code, content=exception.to_anthropic_body()
         )
-    prompt_text = RouterRequest(request_id=uuid4().hex, messages=messages).prompt_text
-    count = AnthropicTokenCount(input_tokens=estimate_prompt_tokens(prompt_text))
+    estimate_text = RouterRequest(
+        request_id=uuid4().hex, messages=messages, tool_config=tools
+    ).token_estimate_text
+    count = AnthropicTokenCount(input_tokens=estimate_prompt_tokens(estimate_text))
     return JSONResponse(content=count.model_dump())
 
 

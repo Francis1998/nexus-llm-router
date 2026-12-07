@@ -36,6 +36,7 @@ from router.schemas import DomainTag, LongPromptPricing, ModelCandidate, Routing
 # Admin and hashing secrets shorter than this are refused (``openssl rand -hex 32`` gives 64).
 MASTER_KEY_MIN_LENGTH = 16
 KEY_HASH_PEPPER_MIN_LENGTH = 16
+MESSAGES_MODEL_MAP_MAX_ENTRIES = 64
 
 
 class ProviderSettings(BaseSettings):
@@ -187,6 +188,9 @@ class RouterSettings(BaseSettings):
     idempotency_lease_seconds: Annotated[float, Field(gt=0.0)] = 300.0
     tenant_rate_limit_capacity: Annotated[int, Field(gt=0)] = 60
     tenant_rate_limit_refill_per_second: Annotated[float, Field(gt=0.0)] = 1.0
+    # ``/v1/messages`` model aliases, e.g. the Claude ids Claude Code sends mapped to
+    # catalog models of any provider; JSON object in NEXUS_MESSAGES_MODEL_MAP.
+    messages_model_map: dict[str, str] = Field(default_factory=dict)
     feedback_path: str = "migrations/feedback.sqlite3"
     feedback_metric: Annotated[str, Field(pattern=METRIC_PATTERN)] = "quality"
     feedback_min_samples: Annotated[int, Field(ge=1)] = 20
@@ -199,6 +203,24 @@ class RouterSettings(BaseSettings):
     key_hash_pepper: Annotated[SecretStr | None, Field(min_length=KEY_HASH_PEPPER_MIN_LENGTH)] = (
         None
     )
+
+    @field_validator("messages_model_map")
+    @classmethod
+    def _check_messages_model_map(cls, model_map: dict[str, str]) -> dict[str, str]:
+        """Refuse blank ids and maps whose targets are themselves mapped (no chains)."""
+        if len(model_map) > MESSAGES_MODEL_MAP_MAX_ENTRIES:
+            raise ValueError(
+                f"NEXUS_MESSAGES_MODEL_MAP accepts at most {MESSAGES_MODEL_MAP_MAX_ENTRIES} entries"
+            )
+        for source, target in model_map.items():
+            if not source.strip() or not target.strip():
+                raise ValueError("NEXUS_MESSAGES_MODEL_MAP model ids must be non-empty strings")
+            if target in model_map:
+                raise ValueError(
+                    f"NEXUS_MESSAGES_MODEL_MAP maps '{source}' to '{target}', which is mapped "
+                    "itself; map every id straight to a catalog model"
+                )
+        return model_map
 
     @model_validator(mode="after")
     def _require_master_key_for_virtual_keys(self) -> Self:

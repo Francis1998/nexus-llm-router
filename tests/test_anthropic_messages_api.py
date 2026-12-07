@@ -354,8 +354,11 @@ def test_missing_or_invalid_max_tokens_is_an_anthropic_400(
     [
         ([], "messages: at least one message is required"),
         ("hello", "messages: Input should be a valid list"),
-        ([{"role": "system", "content": "x"}], "messages.0.role: Input should be 'user' or"),
-        ([{"role": "tool", "content": "x"}], "messages.0.role: Input should be 'user' or"),
+        ([{"role": "system", "content": "x"}], "messages.0.role: a `system` message cannot be"),
+        (
+            [{"role": "tool", "content": "x"}],
+            "messages.0.role: Input should be 'user', 'assistant' or 'system'",
+        ),
         ([{"role": "user"}], "messages.0.content: Field required"),
         ([{"role": "user", "content": ""}], "messages.0.content: all messages must have non-"),
         ([{"role": "user", "content": []}], "messages.0.content: all messages must have non-"),
@@ -399,15 +402,18 @@ def test_malformed_messages_are_an_anthropic_400(
     assert gw.dispatched == []
 
 
-WEATHER_TOOL = {"name": "get_weather", "input_schema": {"type": "object"}}
-
-
 @pytest.mark.parametrize(
     ("overrides", "prefix"),
     [
-        ({"tools": [WEATHER_TOOL]}, "tools: tool use is not supported"),
-        ({"tool_choice": {"type": "any"}}, "tool_choice: only"),
-        ({"tool_choice": {"type": "tool", "name": "get_weather"}}, "tool_choice: only"),
+        (
+            {"tools": [{"type": "web_search_20250305", "name": "web_search"}]},
+            "tools.0.type: Input tag 'web_search_20250305' found using 'type'",
+        ),
+        ({"tool_choice": {"type": "any"}}, "tool_choice.type: 'any' requires at least one tool"),
+        (
+            {"tool_choice": {"type": "tool", "name": "get_weather"}},
+            "tool_choice.name: tool 'get_weather' is not defined in `tools`",
+        ),
         ({"thinking": {"type": "enabled", "budget_tokens": 2048}}, "thinking: extended"),
         ({"thinking": {"type": "adaptive"}}, "thinking: extended"),
         (
@@ -474,8 +480,8 @@ WEATHER_TOOL = {"name": "get_weather", "input_schema": {"type": "object"}}
                     },
                 ]
             },
-            "messages.1.content.0.type: 'tool_use' content blocks are not supported by nexus "
-            "/v1/messages (tool use is routed on /v1/chat/completions only)",
+            "messages.1.content.0: requests which include `tool_use` or `tool_result` blocks "
+            "must define tools.",
         ),
         (
             {
@@ -488,7 +494,7 @@ WEATHER_TOOL = {"name": "get_weather", "input_schema": {"type": "object"}}
                     }
                 ]
             },
-            "messages.0.content.0.type: 'tool_result' content blocks are not supported",
+            "messages.0.content.0: requests which include `tool_use` or `tool_result` blocks",
         ),
         (
             {
@@ -511,7 +517,8 @@ WEATHER_TOOL = {"name": "get_weather", "input_schema": {"type": "object"}}
 def test_unsupported_features_are_rejected_naming_the_field(
     gateway: GatewayFactory, overrides: dict[str, Any], prefix: str
 ) -> None:
-    """Tools, thinking, structured output, and non-text blocks are never silently dropped."""
+    """Server tools, tool blocks without tools, thinking, structured output, and non-text
+    blocks are never silently dropped."""
     gw = gateway()
 
     message = _assert_anthropic_error(gw.create(_body(**overrides)), 400, "invalid_request_error")
@@ -864,7 +871,7 @@ def test_count_tokens_returns_the_router_estimate_without_a_provider_call(
             {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "tools": [{}]},
             400,
             "invalid_request_error",
-            "tools: tool use is not supported",
+            "tools.0.name: Field required",
         ),
         (
             {
