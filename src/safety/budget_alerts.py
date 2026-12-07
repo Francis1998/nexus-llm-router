@@ -209,13 +209,18 @@ class BudgetAlert:
 
 @dataclass(frozen=True, slots=True)
 class ClaimedDelivery:
-    """An outbox row leased to one dispatcher for one attempt."""
+    """An outbox row leased to one dispatcher for one attempt.
+
+    ``lease_token`` proves the lease: an attempt whose lease expired and was
+    taken over cannot record its outcome.
+    """
 
     delivery_id: int
     event_id: str
     url: str
     attempts: int
     payload: bytes
+    lease_token: str
 
 
 _CREATE_EVENTS = """
@@ -243,6 +248,7 @@ CREATE TABLE IF NOT EXISTS budget_alert_deliveries (
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at REAL,
     lease_until REAL,
+    lease_token TEXT,
     last_status_code INTEGER,
     last_error TEXT,
     delivered_at REAL,
@@ -436,6 +442,9 @@ class BudgetAlertStore:
     def claim_due(self, now: float, *, limit: int, lease_seconds: float) -> list[ClaimedDelivery]:
         """Lease pending deliveries that are due, so no other dispatcher sends them.
 
+        Each lease gets a fresh token; :meth:`record_attempt` only accepts the
+        outcome of the attempt that holds the current one.
+
         Args:
             now: Unix timestamp.
             limit: Most deliveries to lease.
@@ -457,46 +466,53 @@ class BudgetAlertStore:
                 """,
                 (now, now, max(1, limit)),
             ).fetchall()
+            claims = [
+                ClaimedDelivery(
+                    delivery_id=int(row["delivery_id"]),
+                    event_id=str(row["event_id"]),
+                    url=str(row["url"]),
+                    attempts=int(row["attempts"]),
+                    payload=str(row["payload"]).encode("utf-8"),
+                    lease_token=secrets.token_hex(8),
+                )
+                for row in rows
+            ]
             connection.executemany(
-                "UPDATE budget_alert_deliveries SET lease_until = ? WHERE delivery_id = ?",
-                [(now + lease_seconds, int(row["delivery_id"])) for row in rows],
+                "UPDATE budget_alert_deliveries SET lease_until = ?, lease_token = ? "
+                "WHERE delivery_id = ?",
+                [(now + lease_seconds, claim.lease_token, claim.delivery_id) for claim in claims],
             )
-        return [
-            ClaimedDelivery(
-                delivery_id=int(row["delivery_id"]),
-                event_id=str(row["event_id"]),
-                url=str(row["url"]),
-                attempts=int(row["attempts"]),
-                payload=str(row["payload"]).encode("utf-8"),
-            )
-            for row in rows
-        ]
+        return claims
 
     def record_attempt(
         self,
-        delivery_id: int,
+        claim: ClaimedDelivery,
         result: DeliveryResult,
         now: float,
         config: WebhookConfig,
-    ) -> DeliveryStatus:
+    ) -> DeliveryStatus | None:
         """Store an attempt's outcome and schedule a retry or settle the delivery.
 
         Args:
-            delivery_id: Outbox row id.
+            claim: The lease the attempt was made under.
             result: The attempt's outcome.
             now: Unix timestamp after the attempt.
             config: Retry policy.
 
         Returns:
             The delivery's new status: ``delivered``, ``pending`` (a retry is
-            scheduled with exponential backoff), or ``failed`` (final).
+            scheduled with exponential backoff), or ``failed`` (final); ``None``
+            when the lease was taken over meanwhile, so the outcome is ignored.
         """
         with self._session(write=True) as connection:
             row = connection.execute(
-                "SELECT attempts FROM budget_alert_deliveries WHERE delivery_id = ?",
-                (delivery_id,),
+                "SELECT attempts FROM budget_alert_deliveries "
+                "WHERE delivery_id = ? AND lease_token = ? AND status = 'pending'",
+                (claim.delivery_id, claim.lease_token),
             ).fetchone()
-            attempts = (int(row["attempts"]) if row is not None else 0) + 1
+            if row is None:
+                return None
+            attempts = int(row["attempts"]) + 1
             status: DeliveryStatus
             if result.ok:
                 status, next_attempt = "delivered", None
@@ -508,9 +524,9 @@ class BudgetAlertStore:
                 """
                 UPDATE budget_alert_deliveries
                 SET status = ?, attempts = ?, next_attempt_at = ?, lease_until = NULL,
-                    last_status_code = ?, last_error = ?, updated_at = ?,
+                    lease_token = NULL, last_status_code = ?, last_error = ?, updated_at = ?,
                     delivered_at = CASE WHEN ? THEN ? ELSE delivered_at END
-                WHERE delivery_id = ?
+                WHERE delivery_id = ? AND lease_token = ?
                 """,
                 (
                     status,
@@ -521,7 +537,8 @@ class BudgetAlertStore:
                     now,
                     int(result.ok),
                     now,
-                    delivery_id,
+                    claim.delivery_id,
+                    claim.lease_token,
                 ),
             )
         return status
@@ -592,8 +609,11 @@ def encode_payload(payload: Mapping[str, object]) -> bytes:
 class WebhookDispatcher:
     """Deliver queued alerts from the outbox, in a background thread in production.
 
-    Each delivery is leased before it is sent, so several gateway processes
-    sharing the store never send the same attempt twice. A failed attempt is
+    Each delivery is leased right before its attempt (one at a time, so a
+    slow attempt never lets the lease of a later one expire), and only the
+    current lease holder can record the outcome, so several gateway
+    processes sharing the store never send the same attempt twice or undo
+    each other's results. A failed attempt is
     retried after ``retry_base_seconds * 2 ** (attempts - 1)`` (capped at
     ``retry_max_seconds``) until ``max_attempts``, then the delivery is
     ``failed``. Deliveries to a URL that is no longer configured fail without
@@ -643,22 +663,25 @@ class WebhookDispatcher:
         Returns:
             The number of deliveries attempted.
         """
-        lease = self._config.timeout_seconds * 2 + 30.0
-        claimed = self._store.claim_due(self._clock(), limit=self._batch_size, lease_seconds=lease)
-        for delivery in claimed:
-            if delivery.url in self._config.urls:
-                result = self._sender.send(
-                    delivery.url, delivery.event_id, delivery.payload, int(self._clock())
+        # An attempt spends at most the timeout on DNS, then on connecting and on the
+        # response; the lease outlasts all three.
+        lease = self._config.timeout_seconds * 3 + 30.0
+        attempted = 0
+        while attempted < self._batch_size:
+            claimed = self._store.claim_due(self._clock(), limit=1, lease_seconds=lease)
+            if not claimed:
+                break
+            delivery = claimed[0]
+            attempted += 1
+            result = self._attempt(delivery)
+            status = self._store.record_attempt(delivery, result, self._clock(), self._config)
+            if status is None:
+                self._logger.warning(
+                    "budget_alert_delivery_lease_lost",
+                    event_id=delivery.event_id,
+                    destination=destination_label(delivery.url),
                 )
-            else:
-                result = DeliveryResult(
-                    False,
-                    error="destination is no longer in NEXUS_BUDGET_ALERT_WEBHOOK_URLS",
-                    retryable=False,
-                )
-            status = self._store.record_attempt(
-                delivery.delivery_id, result, self._clock(), self._config
-            )
+                continue
             outcome = "retry_scheduled" if status == "pending" else status
             budget_alert_deliveries_total.labels(outcome).inc()
             log = self._logger.info if status == "delivered" else self._logger.warning
@@ -671,7 +694,22 @@ class WebhookDispatcher:
                 status_code=result.status_code,
                 error=result.error,
             )
-        return len(claimed)
+        return attempted
+
+    def _attempt(self, delivery: ClaimedDelivery) -> DeliveryResult:
+        """Send one leased delivery; an unexpected error is a retryable failure."""
+        if delivery.url not in self._config.urls:
+            return DeliveryResult(
+                False,
+                error="destination is no longer in NEXUS_BUDGET_ALERT_WEBHOOK_URLS",
+                retryable=False,
+            )
+        try:
+            return self._sender.send(
+                delivery.url, delivery.event_id, delivery.payload, int(self._clock())
+            )
+        except Exception as error:  # one broken attempt never blocks the outbox
+            return DeliveryResult(False, error=f"unexpected error: {type(error).__name__}")
 
     def notify(self) -> None:
         """Wake the background thread (starting it on first use) to deliver new alerts."""
@@ -681,8 +719,12 @@ class WebhookDispatcher:
         self._wake.set()
 
     def start(self) -> None:
-        """Start the background delivery thread if it is not running."""
-        if not self._background or not self._config.urls:
+        """Start the background delivery thread if it is not running.
+
+        It also starts without destinations, so deliveries an earlier process
+        queued for URLs that were removed since are settled as ``failed``.
+        """
+        if not self._background:
             return
         with self._thread_lock:
             if self._thread is not None and self._thread.is_alive():

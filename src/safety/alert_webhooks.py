@@ -10,8 +10,11 @@ Standard Webhooks library or a few lines of ``hmac``.
 
 Targets must be ``https`` URLs whose host resolves only to public addresses;
 plain ``http`` and loopback, private, link-local, or other non-global targets
-need explicit opt-ins (for local development). Redirects are never followed and
-response bodies are never read.
+need explicit opt-ins (for local development). Each attempt connects to the
+address that passed the check (the ``Host`` header and TLS SNI keep the host
+name), environment proxies are not used, DNS lookups are bounded by the
+attempt timeout, redirects are never followed, and response bodies are never
+read.
 """
 
 from __future__ import annotations
@@ -22,9 +25,10 @@ import hashlib
 import hmac
 import ipaddress
 import socket
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -203,11 +207,25 @@ def check_webhook_url(
         raise WebhookTargetError("webhook URLs must not contain credentials")
     if port == 0:
         raise WebhookTargetError("webhook URL port must be 1-65535")
+    _check_host_name(parts.hostname)
     host = parts.hostname.lower().rstrip(".")
     refused = host in _LOCAL_HOSTNAMES or (_is_ip_literal(host) and is_refused_address(host))
     if refused and not allow_private_targets:
         raise WebhookTargetError(_PRIVATE_TARGET_MESSAGE)
     return candidate
+
+
+def _check_host_name(host: str) -> None:
+    """Refuse a host that is not an IP literal or a valid DNS name (empty or long labels)."""
+    if _is_ip_literal(host):
+        return
+    try:
+        encoded = host.encode("idna").decode("ascii")
+    except UnicodeError as error:
+        raise WebhookTargetError("webhook URL host is not a valid DNS name") from error
+    labels = encoded.rstrip(".").split(".")
+    if len(encoded) > 253 or any(not label or len(label) > 63 for label in labels):
+        raise WebhookTargetError("webhook URL host is not a valid DNS name")
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -232,28 +250,112 @@ def system_resolver(host: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
-def check_resolved_target(url: str, *, allow_private_targets: bool, resolver: Resolver) -> None:
-    """Refuse a URL whose host resolves to any non-public address (DNS-time SSRF guard).
+def resolve_with_deadline(
+    resolver: Resolver, host: str, port: int, timeout: float | None
+) -> Sequence[str]:
+    """Run ``resolver`` in a daemon thread and give up after ``timeout`` seconds.
+
+    ``getaddrinfo`` cannot be cancelled, so a hung lookup keeps its daemon
+    thread until it returns, but the delivery attempt does not wait for it.
+
+    Args:
+        resolver: Host resolver.
+        host: Host name.
+        port: Destination port.
+        timeout: Seconds to wait, or ``None`` to resolve in the calling thread.
+
+    Returns:
+        The resolved addresses.
+
+    Raises:
+        TimeoutError: When the lookup takes longer than ``timeout``.
+        Exception: Whatever the resolver raised.
+    """
+    if timeout is None:
+        return resolver(host, port)
+    outcome: list[Sequence[str]] = []
+    failure: list[BaseException] = []
+    done = threading.Event()
+
+    def resolve() -> None:
+        try:
+            outcome.append(resolver(host, port))
+        except BaseException as error:  # handed to the waiting caller
+            failure.append(error)
+        finally:
+            done.set()
+
+    threading.Thread(target=resolve, name="nexus-budget-alert-dns", daemon=True).start()
+    if not done.wait(timeout):
+        raise TimeoutError(f"DNS lookup of {host} timed out after {timeout:g} s")
+    if failure:
+        raise failure[0]
+    return outcome[0]
+
+
+def check_resolved_target(
+    url: str,
+    *,
+    allow_private_targets: bool,
+    resolver: Resolver,
+    timeout: float | None = None,
+) -> list[str]:
+    """Resolve a URL's host and refuse it if any address is non-public (DNS-time SSRF guard).
 
     Args:
         url: Validated webhook URL.
         allow_private_targets: Skip the check (local development).
         resolver: Host resolver (``system_resolver`` in production).
+        timeout: Longest time the lookup may take.
+
+    Returns:
+        The checked addresses, IPv4 first (empty when the check is skipped).
 
     Raises:
         WebhookTargetError: When an address is refused.
-        OSError: When the host cannot be resolved (a retryable failure).
+        OSError: When the host cannot be resolved in time (a retryable failure).
+        UnicodeError: When the host cannot be encoded for DNS.
     """
     if allow_private_targets:
-        return
+        return []
     parts = urlsplit(url)
     host = parts.hostname or ""
     port = parts.port or (443 if parts.scheme == "https" else 80)
-    addresses = resolver(host, port)
+    addresses = [str(address) for address in resolve_with_deadline(resolver, host, port, timeout)]
     if not addresses:
         raise OSError(f"{host} did not resolve")
     if any(is_refused_address(address) for address in addresses):
         raise WebhookTargetError(_PRIVATE_TARGET_MESSAGE)
+    return sorted(dict.fromkeys(addresses), key=lambda address: ":" in address)
+
+
+def pinned_request(
+    url: str, addresses: Sequence[str]
+) -> tuple[str, dict[str, str], dict[str, object]]:
+    """Return the URL, extra headers, and extensions that connect to a checked address.
+
+    The URL names the IP, while the ``Host`` header and the TLS SNI (which is
+    also the name the certificate is verified against) keep the original host,
+    so a DNS answer that changes after the check cannot redirect the attempt.
+
+    Args:
+        url: Validated webhook URL.
+        addresses: Checked addresses (none: connect by name).
+
+    Returns:
+        ``(url, headers, extensions)`` for the httpx request.
+    """
+    if not addresses:
+        return url, {}, {}
+    parts = urlsplit(url)
+    ip = ipaddress.ip_address(addresses[0].split("%", 1)[0])
+    host = f"[{ip}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+    netloc = host if parts.port is None else f"{host}:{parts.port}"
+    target = urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    extensions: dict[str, object] = (
+        {"sni_hostname": parts.hostname} if parts.scheme == "https" and parts.hostname else {}
+    )
+    return target, {"host": parts.netloc.rsplit("@", 1)[-1]}, extensions
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,24 +448,35 @@ class WebhookSender:
                 allow_insecure_http=self._config.allow_insecure_http,
                 allow_private_targets=self._config.allow_private_targets,
             )
-            check_resolved_target(
+            addresses = check_resolved_target(
                 url,
                 allow_private_targets=self._config.allow_private_targets,
                 resolver=self._resolver,
+                timeout=self._config.timeout_seconds,
             )
         except WebhookTargetError as error:
             return DeliveryResult(False, error=str(error)[:MAX_ERROR_CHARS], retryable=False)
         except OSError as error:
             return DeliveryResult(False, error=f"DNS lookup failed: {error}"[:MAX_ERROR_CHARS])
+        except ValueError as error:  # UnicodeError: the host cannot be encoded for DNS
+            message = f"webhook host cannot be resolved: {error}"
+            return DeliveryResult(False, error=message[:MAX_ERROR_CHARS], retryable=False)
+        target, host_header, extensions = pinned_request(url, addresses)
         headers = webhook_headers(self._config.secret, message_id, timestamp, payload)
+        headers.update(host_header)
         try:
+            # trust_env=False: a proxy from the environment would resolve and
+            # connect to the host itself, around the address check.
             with (
                 httpx.Client(
                     transport=self._transport,
                     timeout=self._config.timeout_seconds,
                     follow_redirects=False,
+                    trust_env=False,
                 ) as client,
-                client.stream("POST", url, content=payload, headers=headers) as response,
+                client.stream(
+                    "POST", target, content=payload, headers=headers, extensions=extensions
+                ) as response,
             ):
                 status = response.status_code
         except httpx.HTTPError as error:

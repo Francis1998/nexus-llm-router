@@ -456,7 +456,8 @@ def test_delivered_webhooks_verify_with_an_independent_verifier(tmp_path: Path) 
     assert harness.dispatcher.deliver_due() == 2
     bodies = []
     for request in harness.receiver.requests:
-        assert request.method == "POST" and str(request.url) == URL
+        assert request.method == "POST" and request.url.path == "/nexus/budget"
+        assert request.headers["host"] == "hooks.example.com"
         assert request.headers["content-type"] == "application/json"
         assert request.headers["webhook-timestamp"] == str(int(NOON))
         bodies.append(verify_standard_webhook(SECRET, request.headers, request.content))
