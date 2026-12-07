@@ -134,11 +134,12 @@ circuit-breaker failure. Errors are rendered as OpenAI envelopes on
 Messages streams pull the first non-empty chunk before emitting their SSE
 events so failures before any output stay real HTTP errors;
 `NexusRouter.complete_stream`'s `on_complete` callback supplies the final usage
-for `response.completed` and `message_delta`. The Messages translation is
-text-only (tools, thinking, and non-text blocks are rejected with a 400) and
-enforces `stop_sequences` at the gateway because adapters cannot pass them
-upstream; `count_tokens` returns the analyzer's prompt estimate without calling
-a provider.
+for `response.completed` and `message_delta`. The Messages translation routes
+text and client tool use (thinking, server tools, and non-text blocks are
+rejected with a 400; see [Tool Calling](#tool-calling)) and enforces
+`stop_sequences` at the gateway because adapters cannot pass them upstream;
+`count_tokens` returns the analyzer's prompt estimate, tool definitions
+included, without calling a provider.
 `complete_stream` falls back to the next candidate only while no text has been
 streamed; after that a provider failure ends the stream instead of splicing a
 second answer onto the partial one. `GET /v1/models` and `GET /v1/models/{id}`
@@ -241,6 +242,39 @@ POST /v1/chat/completions {tools, tool_choice, messages with tool_calls / role: 
    names only; PII scrubbing covers replayed arguments and tool results.
 
 See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md).
+
+### Anthropic tool use on `/v1/messages`
+
+Claude Code and other Anthropic-format agent loops reach the same pipeline
+through a translation layer:
+
+```text
+POST /v1/messages {tools, tool_choice, tool_use / tool_result blocks, role: system}
+  -> api/anthropic_tools.py: client tools + tool_choice -> ToolConfig (server tools: 400)
+  -> api/anthropic_messages.py: blocks -> ChatMessage list (tool_calls, role "tool"),
+     Anthropic pairing / placement checks (Anthropic 400s)
+  -> NEXUS_MESSAGES_MODEL_MAP (api/main.py) -> admission (virtual key allowlist, budget, RPM)
+  -> RouterRequest(tool_config=...) -> the tool pipeline above (gate, adapters, audit)
+  -> complete_message: text + tool_use blocks, stop_reason "tool_use"
+     (stream: one NexusRouter.complete() call -> tool_message_events SSE)
+```
+
+1. `api/anthropic_tools.tool_config` validates client tools (`name`,
+   `description`, `input_schema`) and maps `tool_choice` (`auto` -> `auto`,
+   `any` -> `required`, `tool` -> a named choice, `none` -> `none`,
+   `disable_parallel_tool_use` -> `parallel_tool_calls: false`).
+2. `to_router_messages` turns assistant `tool_use` blocks into `tool_calls`
+   (ids verbatim, so Gemini signatures embedded in ids survive), user
+   `tool_result` blocks into `tool` messages (`is_error` as an `Error: ` text
+   prefix), and mid-conversation `system` messages into system messages in
+   place, after Anthropic's checks: results answer the previous turn's calls,
+   come first in their message, ids are unique, and tool blocks need `tools`.
+3. Answers become `tool_use` blocks after any text; streamed tool requests are
+   answered from one `complete()` call and rendered as Anthropic events
+   (`content_block_start` with an empty `input`, `input_json_delta`
+   fragments, `message_delta` with `stop_reason: "tool_use"`).
+
+See [docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md).
 
 ## Feedback Loop
 

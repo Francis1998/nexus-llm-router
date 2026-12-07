@@ -16,11 +16,12 @@ PROMPT = (
     "active-active, active-passive, and pilot-light architectures, analyze cost, "
     "latency, and consistency trade-offs, and recommend one with a phased rollout plan."
 )
-WEATHER_TOOL = {"name": "get_weather", "input_schema": {"type": "object"}}
+# Client tools are routed (see scripts/messages_tool_use_demo.py); server tools are a 400.
+WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search"}
 
 
 def run(base_url: str) -> None:
-    """Exercise create, the stream helper, count_tokens, stop sequences, and a tool call."""
+    """Exercise create, the stream helper, count_tokens, stop sequences, and a server tool."""
     client = anthropic.Anthropic(base_url=base_url, api_key="sk-demo-local")
     messages = [{"role": "user", "content": PROMPT}]
 
@@ -56,7 +57,7 @@ def run(base_url: str) -> None:
 
     try:
         client.messages.create(
-            model="claude-opus-5-5", max_tokens=256, messages=messages, tools=[WEATHER_TOOL]
+            model="claude-opus-5-5", max_tokens=256, messages=messages, tools=[WEB_SEARCH_TOOL]
         )
     except anthropic.BadRequestError as error:
         print(f"tools: HTTP {error.status_code} {error.body['error']['type']}")

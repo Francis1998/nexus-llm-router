@@ -2815,6 +2815,30 @@ NEXUS_SEMANTIC_FUZZY_CACHE_MAX_ENTRIES=256
 Entries are namespaced by tenant + model and expire after the TTL. See
 [docs/guides/SEMANTIC_FUZZY_CACHE_GUIDE.md](docs/guides/SEMANTIC_FUZZY_CACHE_GUIDE.md).
 
+## Anthropic Messages Tool Use and Model Map
+
+`POST /v1/messages` routes Anthropic client tool use (`tools`, `tool_choice`,
+`tool_use` / `tool_result` blocks), so Claude Code and other Anthropic-format
+agent loops can use nexus as their `ANTHROPIC_BASE_URL`. Tool use needs no
+setting. `NEXUS_MESSAGES_MODEL_MAP` optionally maps the `model` ids clients send
+on `/v1/messages` and `/v1/messages/count_tokens` (for example the Claude ids
+Claude Code sends for its main and background requests) to catalog models of
+any provider:
+
+```dotenv
+NEXUS_MESSAGES_MODEL_MAP={"claude-opus-5-5": "gpt-6.2-sol", "claude-haiku-5-5": "gemini-3.8-flash"}
+```
+
+A mapped request is handled exactly as if the client had named the target: the
+virtual-key allowlist checks the target, the routing strategy sees it as the
+requested model (`rule-based` honors catalog ids unless a stronger rule claims
+the prompt), and `message.model` reports the model that served the request. The
+value is a JSON object of at most 64 non-empty ids; a target that is itself
+mapped is refused at startup, and a target outside the model catalog makes
+mapped requests fail with a 500 `api_error` naming the setting instead of
+routing elsewhere. Default: `{}` (no mapping). See
+[docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md).
+
 ## SSE Streaming
 
 Set `"stream": true` on `POST /v1/chat/completions` to receive OpenAI-compatible

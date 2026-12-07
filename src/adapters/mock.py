@@ -20,7 +20,8 @@ class MockProviderAdapter(BaseProviderAdapter):
     otherwise the first declared tool, with arguments built from its JSON
     Schema (see :func:`schema_example_arguments`). With ``tool_choice: "auto"``
     a conversation that ends with tool results gets a text answer quoting them
-    instead. Like every adapter, the mock never executes a tool.
+    instead (system messages after the results do not change that). Like every
+    adapter, the mock never executes a tool.
     """
 
     def __init__(self, provider_name: str, fail: bool = False, output_tokens: int = 16) -> None:
@@ -104,7 +105,7 @@ def _emulated_tool_calls(
     if tool_config is None or tool_config.tool_choice == "none":
         return []
     must_call = tool_config.tool_choice == "required" or tool_config.forced_function is not None
-    if not must_call and messages and messages[-1].role == "tool":
+    if not must_call and _trailing_tool_results(messages):
         return []
     name = tool_config.forced_function or tool_config.tools[0].function.name
     function = next(tool.function for tool in tool_config.tools if tool.function.name == name)
@@ -188,12 +189,19 @@ def _mock_answer(model: str, messages: list[ChatMessage]) -> str:
 
 
 def _trailing_tool_results(messages: list[ChatMessage]) -> list[tuple[str, str]]:
-    """Return ``(function name, result preview)`` for the tool messages ending the conversation."""
+    """Return ``(function name, result preview)`` for the tool messages ending the conversation.
+
+    System messages after the results (reminders a client such as Claude Code
+    appends after a ``tool_result`` turn) do not hide them.
+    """
     names_by_id = {
         call.id: call.function.name for message in messages for call in message.tool_calls or ()
     }
+    end = len(messages)
+    while end and messages[end - 1].role == "system":
+        end -= 1
     results: list[tuple[str, str]] = []
-    for message in reversed(messages):
+    for message in reversed(messages[:end]):
         if message.role != "tool":
             break
         preview = " ".join(message.content.split())

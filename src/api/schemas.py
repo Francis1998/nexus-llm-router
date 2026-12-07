@@ -477,11 +477,15 @@ class AnthropicMetadata(BaseModel):
 
 
 class AnthropicInputMessage(BaseModel):
-    """One Anthropic ``messages`` entry; ``content`` is checked by the translation layer."""
+    """One Anthropic ``messages`` entry; ``content`` is checked by the translation layer.
+
+    ``role: "system"`` is a mid-conversation system message (Claude Code sends
+    them for Claude Opus 5.5 and model ids it does not recognize).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "system"]
     content: Any
 
 
@@ -489,9 +493,11 @@ class MessageCountTokensRequest(BaseModel):
     """Anthropic ``POST /v1/messages/count_tokens`` request (supported subset).
 
     Unknown fields are rejected, as the Anthropic API does ("Extra inputs are
-    not permitted"). Known features nexus cannot honor (tools, thinking,
-    structured outputs) are declared only so the endpoint can reject them with
-    a precise message instead of silently dropping them.
+    not permitted"). ``tools`` and ``tool_choice`` are checked and translated by
+    :mod:`api.anthropic_tools` (client tools only). Known features nexus cannot
+    honor (server tools, thinking, structured outputs) are declared only so the
+    endpoint can reject them with a precise message instead of silently
+    dropping them.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -508,7 +514,7 @@ class MessageCountTokensRequest(BaseModel):
 
 
 class MessageCreateRequest(MessageCountTokensRequest):
-    """Anthropic ``POST /v1/messages`` request (documented text-only subset)."""
+    """Anthropic ``POST /v1/messages`` request (documented text and client-tool subset)."""
 
     max_tokens: StrictInt = Field(ge=1)
     stream: StrictBool = False
@@ -530,6 +536,15 @@ class AnthropicTextBlock(BaseModel):
     text: str
 
 
+class AnthropicToolUseBlock(BaseModel):
+    """``tool_use`` content block: a client tool the model asks the caller to run."""
+
+    type: Literal["tool_use"] = "tool_use"
+    id: str
+    name: str
+    input: dict[str, Any]
+
+
 class AnthropicUsage(BaseModel):
     """Anthropic token usage (provider-reported counts)."""
 
@@ -537,7 +552,7 @@ class AnthropicUsage(BaseModel):
     output_tokens: int
 
 
-AnthropicStopReason = Literal["end_turn", "max_tokens", "stop_sequence"]
+AnthropicStopReason = Literal["end_turn", "max_tokens", "stop_sequence", "tool_use"]
 
 
 class AnthropicMessage(BaseModel):
@@ -547,7 +562,7 @@ class AnthropicMessage(BaseModel):
     type: Literal["message"] = "message"
     role: Literal["assistant"] = "assistant"
     model: str
-    content: list[AnthropicTextBlock] = Field(default_factory=list)
+    content: list[AnthropicTextBlock | AnthropicToolUseBlock] = Field(default_factory=list)
     stop_reason: AnthropicStopReason | None = None
     stop_sequence: str | None = None
     usage: AnthropicUsage

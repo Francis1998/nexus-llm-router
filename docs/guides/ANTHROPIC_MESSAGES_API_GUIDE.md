@@ -10,10 +10,13 @@ routes the request with the same strategies, guards, cache, budgets, and spend
 accounting as `/v1/chat/completions`, and answers with an Anthropic `message`
 (or Anthropic's SSE event stream) plus a namespaced `nexus` routing block.
 
-This is a documented **text-only** subset: provider adapters exchange plain
-text, so tools, extended thinking, structured outputs, and non-text content
-blocks are rejected with an Anthropic-style 400 instead of being silently
-dropped. That also means nexus is **not a backend for Claude Code** (see
+This is a documented subset: text and **client tool use** (`tools`,
+`tool_choice`, `tool_use` / `tool_result` blocks, mid-conversation `system`
+messages), routed to tool-capable models of every provider, so nexus also
+serves **Claude Code** and other agent loops (see the
+[Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md)). Server tools,
+extended thinking, structured outputs, and non-text content blocks are
+rejected with an Anthropic-style 400 instead of being silently dropped (see
 [Known limitations](#known-limitations)).
 
 ## Why
@@ -195,11 +198,15 @@ print(count.input_tokens)
 ```
 
 Conversations are stateless, as with the Anthropic API: resend earlier turns
-in `messages` (the assistant `text` blocks you received can be replayed as is).
+in `messages` (the assistant `text` and `tool_use` blocks you received can be
+replayed as is).
 
 `scripts/anthropic_messages_demo.py` runs create, `messages.stream()`,
-`count_tokens`, `stop_sequences`, and a rejected tool call with the official
-SDK. Real output against the mock-provider server (`anthropic` 2.11.0):
+`count_tokens`, `stop_sequences`, and a rejected server tool (web search) with
+the official SDK; `scripts/messages_tool_use_demo.py` runs a client-tool loop
+(see the [Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md#how-the-demo-was-recorded)).
+Real output against the mock-provider server (`anthropic` 2.11.0; the `tools`
+line is the rejected server tool):
 
 ```text
 create: msg_dff454e0... model=claude-opus-5-5 stop=end_turn
@@ -219,7 +226,7 @@ iterate the stream.
 
 ## Supported request fields
 
-Nexus implements a documented, text-only subset of
+Nexus implements a documented subset (text and client tool use) of
 [`POST /v1/messages`](https://platform.claude.com/docs/en/api/messages).
 Like the Anthropic API, unknown fields are **rejected**
 (`<field>: Extra inputs are not permitted`), so no feature is ever dropped
@@ -229,35 +236,38 @@ silently. Known fields fall into three groups:
 | --- | --- | --- |
 | `model` | Supported (required) | Routing hint with the same semantics as Chat Completions `model` (see [Choosing a model](#choosing-a-model)); `message.model` reports the model that served the request. Unknown ids are routed by the strategy, not a 404. |
 | `max_tokens` | Supported (required) | Integer ≥ 1, used as the router completion cap and in the pre-dispatch budget estimate. `0` (Anthropic's prompt-cache pre-warming) → 400. |
-| `messages` | Supported (required) | At least one message; roles `user` and `assistant`; `content` is a string or a list of `text` blocks (joined with newlines). The last message must be `user` (no prefill). |
+| `messages` | Supported (required) | At least one message; roles `user`, `assistant`, and mid-conversation `system` (placed as the Anthropic API requires); `content` is a string or a list of `text` blocks (joined with newlines), plus `tool_use` blocks in assistant turns and `tool_result` blocks in user turns. The last non-`system` message must be `user` (no prefill). |
 | `system` | Supported | String or list of `text` blocks, sent first as a system message. |
 | `stream` | Supported | Anthropic's SSE events ([Streaming](#streaming)). |
 | `stop_sequences` | Supported, enforced by nexus | Output is cut before the first stop sequence generated, with `stop_reason: "stop_sequence"` ([Stop reasons](#stop-reasons-and-stop-sequences)). Whitespace-only entries → 400. |
 | `metadata.user_id` | Supported | End-user id for budgets, the spend ledger, and the cache and idempotency scopes (like Chat Completions `user`); never forwarded upstream. Other `metadata` keys → 400. |
 | `temperature` (0–1), `top_p` (0–1), `top_k` (≥ 0) | Accepted, not forwarded | Validated; `temperature` is part of the response-cache key. Nexus never forwards sampling parameters (see [Provider parameter compatibility](../../CONFIGURATION.md#provider-parameter-compatibility)). |
-| `tools: []`, `tool_choice` `{"type": "auto"}` / `{"type": "none"}`, `thinking: {"type": "disabled"}` | Accepted (no-op) | Passive defaults some clients always send. |
+| `tools` (client tools: `name`, `description`, `input_schema`), `tool_choice` (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`) | Supported | Routed only to tool-capable models, with the provider translation of `/v1/chat/completions` tool calling ([Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md#tool-use-reference)). `tools: []` and `tool_choice` `auto` / `none` without tools are accepted and have no effect. |
+| `thinking: {"type": "disabled"}` | Accepted (no-op) | Passive default some clients always send. |
 | `cache_control` (top level and on text blocks), `citations` on input text blocks | Accepted, ignored | Prompt-caching hints and citation metadata do not change the routed text. |
 | `service_tier`, `speed`, `output_config.effort`, `diagnostics` | Accepted, ignored | Validated; nexus has no priority-capacity, fast-mode, effort, or cache-diagnostics control. |
-| `tools` (non-empty), `tool_choice` `any` / `tool` | Rejected | Tool use is not routed on this endpoint; send OpenAI-style `tools` to `POST /v1/chat/completions` instead ([Tool calling guide](TOOL_CALLING_GUIDE.md)). |
+| Server tools (`web_search_*`, `code_execution_*`, `computer_*`, `bash_*`, `text_editor_*`, MCP toolsets, ...) and `strict`, `defer_loading`, `input_examples`, non-direct `allowed_callers` on tools | Rejected | Nexus routes client tools only; the 400 names the tool type (`Input tag '<type>' ...`) or field. |
 | `thinking` `enabled` / `adaptive` / `between_tools` | Rejected | No extended thinking. |
 | `output_config.format` | Rejected | No structured outputs. |
 | `container` | Rejected | No code-execution containers or skills. |
 | `inference_geo` | Rejected | Nexus cannot pin where a routed provider runs inference, so a data-residency request is never silently ignored. |
-| `image`, `document`, `search_result`, `tool_use`, `tool_result`, `thinking`, `redacted_thinking`, server-tool and other non-text blocks | Rejected | The message names the block, e.g. `messages.0.content.1.type: 'image' content blocks are not supported ...`. |
+| `image`, `document`, `search_result`, `thinking`, `redacted_thinking`, server-tool (`server_tool_use`, `*_tool_result`, `mcp_tool_use`) and other non-text blocks | Rejected | The message names the block, e.g. `messages.0.content.1.type: 'image' content blocks are not supported ...`. |
 | Any other field (`mcp_servers`, `context_management`, …) | Rejected | `<field>: Extra inputs are not permitted`. |
 
 `POST /v1/messages/count_tokens` accepts `model` (required), `messages`,
-`system`, and the passive `tools`, `tool_choice`, `thinking`,
+`system`, `tools`, `tool_choice`, and the passive `thinking`,
 `output_config.effort`, `cache_control`, and `speed` values above; everything
-else is validated and rejected the same way.
+else is validated and rejected the same way. Its estimate counts tool
+definitions and replayed tool calls.
 
 ### Field mapping to nexus routing
 
 | Messages API input | Nexus routing input |
 | --- | --- |
-| `model` | `RouterRequest.requested_model` (strategy hint) |
+| `model` | `RouterRequest.requested_model` (strategy hint), after `NEXUS_MESSAGES_MODEL_MAP` |
 | `max_tokens` | `RouterRequest.max_tokens` (completion cap and budget estimate) |
-| `system` + `messages` | `RouterRequest.messages`: one system message, then one message per turn |
+| `system` + `messages` | `RouterRequest.messages`: one system message, then one message per turn (`tool_use` blocks become the assistant message's `tool_calls`, each `tool_result` a `tool` message) |
+| `tools` + `tool_choice` | `RouterRequest.tool_config` (`any` -> `required`, `tool` -> a named choice, `disable_parallel_tool_use` -> `parallel_tool_calls: false`) |
 | `metadata.user_id` | budget, spend-ledger, and response-cache subject (`user_id`), `session_id`, and part of the idempotency scope (with the key fingerprint and `X-Tenant-Id`) |
 | `stream` | `NexusRouter.complete_stream` instead of `complete` |
 | `temperature` | response-cache key only |
@@ -283,8 +293,14 @@ is no `data: [DONE]` sentinel.
 
 The SDK's `get_final_message()` takes `usage.input_tokens` from
 `message_delta`, so the final message carries the provider-reported count.
-A successful stream always has exactly one text block (possibly with no
+A successful text stream always has exactly one text block (possibly with no
 deltas when the answer is empty).
+
+A request that offers tools or replays tool blocks streams differently: nexus
+makes one non-streaming provider call and then sends the whole event sequence,
+with `tool_use` blocks (`content_block_start` with an empty `input`, then
+`input_json_delta` fragments) after the text block, and routing failures stay
+HTTP errors. See [Streaming in the Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md#streaming).
 
 Failure semantics match `/v1/responses`:
 
@@ -312,6 +328,7 @@ guardrail, and the audit log once the stream finishes.
 | --- | --- | --- |
 | Provider finished normally (`finish_reason: "stop"`) | `end_turn` | `null` |
 | Provider hit `max_tokens` (`finish_reason: "length"`) | `max_tokens` | `null` |
+| The model stopped to call tools (`finish_reason: "tool_calls"`) | `tool_use` | `null` |
 | The output contained one of your `stop_sequences` | `stop_sequence` | the matched sequence |
 
 Adapters cannot ask a provider to stop at custom strings, so nexus enforces
@@ -381,6 +398,7 @@ matching Anthropic `type`:
 | 422 | `invalid_request_error` | A provider rejected the request as unprocessable (HTTP 422) | `UnprocessableEntityError` |
 | 429 | `rate_limit_error` | Per-key router rate limit or `X-Tenant-Id` bucket exhausted | `RateLimitError` |
 | 500 | `api_error` | Internal gateway error, for example a corrupt response-cache entry, no candidate model with a price (`model ... has no price`), or a request a provider answered that nexus failed to record (`... nexus failed to record it ...`; not retried on another provider) | `InternalServerError` |
+| 502 | `api_error` | The model finished a tool call whose arguments are not a JSON object (`invalid_tool_arguments`; never cached) | `InternalServerError` |
 | 503 | `overloaded_error` | An affordable, priced candidate failed at its provider or had an open circuit, and no other attempt succeeded | `ServiceUnavailableError` |
 
 A provider's rejection of the request itself (HTTP 400, 413, or 422) keeps the
@@ -392,7 +410,7 @@ Anthropic API returns 529 for `overloaded_error`; nexus keeps the standard
 fast. Real error bodies:
 
 ```text
-{"type":"error","error":{"type":"invalid_request_error","message":"tools: tool use is not supported by nexus /v1/messages (tool calling is routed on /v1/chat/completions only); remove `tools`."}} HTTP 400
+{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.type: Input tag 'web_search_20250305' found using 'type' does not match any of the expected tags: 'custom'. 'web_search_20250305' is an Anthropic server tool (web search); nexus /v1/messages routes client tools only, so server tools (web search, web fetch, code execution, computer use, bash, text editor, memory, tool search, MCP toolsets) are not supported."}} HTTP 400
 {"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.1.type: 'image' content blocks are not supported by nexus /v1/messages (nexus routes text only); send 'text' blocks."}} HTTP 400
 {"type":"error","error":{"type":"invalid_request_error","message":"thinking: extended thinking is not supported by nexus /v1/messages; omit `thinking` or send {\"type\": \"disabled\"}."}} HTTP 400
 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.role: the final message must have role 'user'; nexus /v1/messages does not support assistant prefill (continuing a partial assistant turn)."}} HTTP 400
@@ -425,17 +443,18 @@ provider cache counters, so `cache_creation_input_tokens` and
 
 ## Known limitations
 
-- **Text only.** No tool use (`tools`, `tool_use` / `tool_result` blocks), no
+- **Text and client tools only.** Client tool use is routed (see the
+  [Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md)), but there are no
+  server tools (web search, code execution, computer use, MCP toolsets), no
   images, documents, PDFs, or search results, no extended thinking, no
   structured outputs (`output_config.format`), no citations in responses, and
   no containers, skills, or MCP connector. All of these are rejected with a 400.
-- **Not usable for Claude Code or other agent loops.** Claude Code and the
-  Claude Agent SDK send `tools` on every request and depend on `tool_use` /
-  `tool_result` round trips, which `/v1/messages` does not route (nexus routes
-  OpenAI-style tool calling on `/v1/chat/completions` only; see the
-  [Tool calling guide](TOOL_CALLING_GUIDE.md)). Do not point
-  `ANTHROPIC_BASE_URL` for Claude Code at nexus; use it for text generation
-  from Anthropic SDK apps.
+- **Claude Code works with two client switches.** Claude Code sends extended
+  thinking and pre-release fields that nexus rejects; set
+  `CLAUDE_CODE_DISABLE_THINKING=1` and `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`
+  (see [What works with Claude Code](CLAUDE_CODE_GATEWAY_GUIDE.md#what-works-with-claude-code-and-what-does-not)).
+- **Tool turns stream synthesized**: one provider call, then the whole event
+  sequence, so there is no time-to-first-token gain on tool requests.
 - **No prompt caching control.** `cache_control` is accepted but never
   forwarded, `usage` has no cache counters, and `max_tokens: 0` cache
   pre-warming is rejected.
@@ -454,19 +473,22 @@ provider cache counters, so `cache_creation_input_tokens` and
   can differ from the provider-reported `usage.input_tokens`.
   `message_start.usage.input_tokens` is the same estimate; `message_delta`
   carries the provider-reported count.
-- **Only `end_turn`, `max_tokens`, and `stop_sequence` stop reasons.** Adapters
-  normalize provider stop reasons to `stop` / `length`, so `refusal`,
-  `pause_turn`, and `model_context_window_exceeded` are never reported.
+- **Only `end_turn`, `max_tokens`, `stop_sequence`, and `tool_use` stop
+  reasons.** Adapters normalize provider stop reasons to `stop` / `length` /
+  `tool_calls`, so `refusal`, `pause_turn`, and `model_context_window_exceeded`
+  are never reported.
 - **`model` is a routing hint.** Unknown ids are routed by the strategy instead
   of returning `not_found_error`, and `rule-based` rules for simple or
   domain-specific prompts run before an explicit model is honored.
 - **No other Anthropic endpoints.** There is no Message Batches API, Files API,
   Anthropic-format model list (`GET /v1/models` returns the OpenAI format), or
   `request-id` response header.
-- **Keys are fingerprinted, not authenticated**, exactly as on the other
-  endpoints: a missing key routes as `anonymous`, and the only 401 is the
-  conflicting-headers check. `VirtualKeyStore` is a building block that is not
-  wired into the HTTP endpoints; put authentication in front of nexus.
+- **In the default `open` mode keys are fingerprinted, not authenticated**,
+  exactly as on the other endpoints: a missing key routes as `anonymous`, and
+  the only 401 is the conflicting-headers check. Set
+  `NEXUS_AUTH_MODE=virtual_keys` to admit only issued keys (model allowlists,
+  budgets, RPM limits) on every endpoint, `/v1/messages*` included; see the
+  [Virtual keys guide](VIRTUAL_KEYS_GUIDE.md).
 
 ## Choosing a model
 
@@ -516,7 +538,7 @@ prompt" rule first and goes to `gemini-3.8-flash`. Add `claude-sonnet-5-5` or
 | --- | --- | --- | --- | --- | --- |
 | Messages endpoint | `POST /v1/messages` | `POST /api/v1/messages` | `POST /anthropic/v1/messages` | `POST /v1/messages` | `POST /v1/messages` |
 | Anthropic SDK `base_url` | proxy root (`http://0.0.0.0:4000`) | `https://openrouter.ai/api` | `http://localhost:8080/anthropic` | `https://api.portkey.ai` | server root (`http://localhost:8000`) |
-| Tool use (needed by Claude Code) | Yes | Yes | Yes | Yes | No: explicit 400 |
+| Tool use (needed by Claude Code) | Yes | Yes | Yes | Yes | Client tools on every provider; server tools are an explicit 400 |
 | Extended thinking | Yes (`thinking`) | Yes | — | Anthropic models only (silently dropped elsewhere) | No: explicit 400 |
 | `count_tokens` | Provider token-count APIs (errors instead of local estimates since v1.108.0) | — | — | — | Router estimate, no provider call |
 | Unsupported parameters | — | — | — | Silently dropped on non-Anthropic providers (`thinking`, `top_k`, `cache_control`, …) | Rejected with a 400 naming the field, except documented hints |
@@ -524,12 +546,13 @@ prompt" rule first and goes to `gemini-3.8-flash`. Add `claude-sonnet-5-5` or
 | Routing policy | Load balancing and fallbacks across deployments | Provider routing | Load balancing, fallbacks, `provider/model` prefixes | Configs, fallbacks, load balancing | 100+ task-aware strategies per request via `X-Router-Strategy` |
 
 "—" means the linked docs do not cover it. The other gateways are the right
-choice when you need tool use or multimodal input through the Messages format
-(including Claude Code). Nexus fits Anthropic SDK apps that generate text and
-want explainable, policy-driven routing across GPT-6, Claude 5.5, Gemini 4 /
-3.8, and Kimi K3.1 with one key fingerprint, tenant limits, budgets, spend
-ledger, `Idempotency-Key`, and response cache shared by
-`/v1/chat/completions`, `/v1/responses`, and `/v1/messages`.
+choice when you need multimodal input, extended thinking, or server tools
+through the Messages format. Nexus fits Anthropic SDK apps and agent loops
+(including Claude Code) that want explainable, policy-driven routing across
+GPT-6.2, Claude Opus 5.5, Gemini 4 Neon / 3.8 Flash, and Kimi K3.1 Pro with
+virtual keys, tenant limits, budgets, spend ledger, `Idempotency-Key`, and
+response cache shared by `/v1/chat/completions`, `/v1/responses`, and
+`/v1/messages`.
 
 ## How this demo was recorded
 
@@ -569,8 +592,12 @@ anthropic 2.11.0
 ## Tests
 
 ```bash
-pytest tests/test_anthropic_messages_api.py -v
+pytest tests/test_anthropic_messages_api.py tests/test_anthropic_messages_tools.py \
+  tests/test_anthropic_messages_tools_providers.py -v
 ```
+
+The tool-use tests are described in the
+[Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md#tests).
 
 Covers the `message` shape, ids, usage, and `nexus` block; string vs block
 content and `system` translated into router messages; `max_tokens` and message
