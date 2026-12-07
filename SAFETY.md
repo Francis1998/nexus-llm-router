@@ -225,8 +225,10 @@ fingerprints, and client-chosen metric names beyond 32 per process share the
 
 ## Tool calling
 
-`POST /v1/chat/completions` routes OpenAI-style tool (function) calling. The
-controls:
+`POST /v1/chat/completions` routes OpenAI-style tool (function) calling, and
+`POST /v1/messages` routes Anthropic client tool use (`tools`, `tool_use` /
+`tool_result` blocks, as Claude Code sends them) through the same internal
+request, adapters, and gate. The controls:
 
 - **Nexus never executes tools.** There is no tool registry, code execution, or
   call to any tool endpoint: nexus forwards the model's `tool_calls` to the
@@ -256,7 +258,28 @@ controls:
   or another tool result, and cached or idempotent replays stay in the caller's
   namespace.
 
-See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md#safety).
+On `/v1/messages` in particular:
+
+- **Tool inputs and results stay out of nexus's records** exactly as on the
+  chat endpoint: file contents a coding agent returns in `tool_result` blocks
+  and shell commands in `tool_use` inputs are forwarded to the routed provider
+  but never logged, audited, or echoed in error messages (which name indices,
+  ids, and tool names only). Steer which providers see them with virtual-key
+  model allowlists and `NEXUS_MESSAGES_MODEL_MAP`.
+- **Validated like the Anthropic API before routing:** tool definitions,
+  `tool_choice`, `tool_use` / `tool_result` pairing, unique ids, and the
+  placement of mid-conversation `system` messages; violations are Anthropic
+  400s and never reach a provider.
+- **No server-side execution.** Server tools (web search, code execution,
+  computer use, bash and text editor server tools, MCP toolsets), programmatic
+  tool calls, and tool search are refused with a 400, so no request makes nexus
+  or a provider run code or browse on the caller's behalf.
+- **Mid-conversation `system` messages carry operator authority**; they are
+  forwarded as system instructions, so clients should keep tool output and
+  documents in `tool_result` blocks.
+
+See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md#safety) and
+[docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md#safety).
 
 ## Prompt injection gateway
 

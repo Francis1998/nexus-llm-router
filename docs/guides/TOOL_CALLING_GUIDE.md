@@ -540,7 +540,8 @@ cost), send `X-Router-Strategy: tool-calling-prefer`: it now treats offered
 | Logs | `routing_response` adds `tools_offered` and `tool_calls` (names) for tool requests. |
 | PII scrubbing (`NEXUS_ENABLE_PII_SCRUBBING`) | Scrubs replayed tool-call arguments and tool results leaf by leaf, so JSON stays valid JSON; ids and function names are kept so calls still pair. |
 | Streaming | Answered from one non-streaming provider call ([Streaming](#streaming)). |
-| `POST /v1/responses`, `POST /v1/messages` | Still text-only: they keep rejecting `tools` / an active `tool_choice` (see [Limitations and roadmap](#limitations-and-roadmap)). |
+| `POST /v1/messages` | Anthropic client tool use (`tools`, `tool_use` / `tool_result` blocks) is translated into this same request, gate, and adapters, so Claude Code can run through nexus ([Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md)). |
+| `POST /v1/responses` | Still text-only: it keeps rejecting `tools` / an active `tool_choice` (see [Limitations and roadmap](#limitations-and-roadmap)). |
 
 Real audit line of the quickstart request (mock providers):
 
@@ -593,9 +594,10 @@ See [SAFETY.md](../../SAFETY.md#tool-calling) for the gateway-wide policy.
 - **Streaming is not token-by-token** for tool requests: one non-streaming
   provider call, then OpenAI-shaped chunks. *Roadmap:* incremental
   `delta.tool_calls` argument streaming per provider.
-- **`/v1/responses` and `/v1/messages` stay text-only**: they still reject
-  `tools` and an active `tool_choice`. *Roadmap:* function tools on both, reusing
-  the same adapters and routing gate.
+- **`/v1/responses` stays text-only**: it still rejects `tools` and an active
+  `tool_choice`. *Roadmap:* function tools there, reusing the same adapters and
+  routing gate as `/v1/chat/completions` and `/v1/messages` (Anthropic tool use,
+  see the [Claude Code gateway guide](CLAUDE_CODE_GATEWAY_GUIDE.md)).
 - **Function tools only.** Hosted and built-in tools (web search, file search,
   code interpreter, remote MCP, computer use), OpenAI custom (free-form) tools,
   `allowed_tools` choices, and Gemini tool retrieval (`defer_loading`) are not

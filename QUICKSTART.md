@@ -58,13 +58,33 @@ curl -s http://localhost:8000/v1/responses \
   -d '{"instructions":"Be terse.","input":"Summarize our refund policy.","max_output_tokens":128}'
 ```
 
-Anthropic Messages API (works with `anthropic.Anthropic(base_url="http://localhost:8000")`; text only):
+Anthropic Messages API (works with `anthropic.Anthropic(base_url="http://localhost:8000")`; text and client tool use):
 
 ```bash
 curl -s http://localhost:8000/v1/messages \
   -H "Content-Type: application/json" \
   -H "x-api-key: <your-nexus-key>" \
   -d '{"model":"claude-haiku-5-5","max_tokens":128,"system":"Be terse.","messages":[{"role":"user","content":"Summarize our refund policy."}]}'
+```
+
+Anthropic tool use, the request shape Claude Code sends (the answer carries a
+`tool_use` block and `stop_reason: "tool_use"`; reply with a `tool_result`):
+
+```bash
+curl -s http://localhost:8000/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: <your-nexus-key>" \
+  -d '{"model":"claude-opus-5-5","max_tokens":256,"tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],"messages":[{"role":"user","content":"What is the weather in Paris?"}]}'
+```
+
+Run Claude Code through nexus on any provider (see
+[docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md)
+for model mapping and virtual keys):
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:8000 ANTHROPIC_AUTH_TOKEN=<your-nexus-key> \
+  CLAUDE_CODE_DISABLE_THINKING=1 CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 \
+  ANTHROPIC_MODEL=gpt-6.2-sol claude
 ```
 
 For SDK calls, streaming and supported fields, see the [OpenAI SDK
