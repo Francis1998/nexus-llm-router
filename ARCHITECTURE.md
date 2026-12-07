@@ -46,6 +46,14 @@ RECEIVED | CLASSIFIED | ROUTED | DISPATCHED | FALLBACK -> FAILED
 
 Strategies return `RoutingDecision`, which includes selected model, provider, strategy, rationale, and fallback chain.
 
+Before the strategy decides, the engine logs `ModelDeprecationGuard`'s verdict
+(`deprecated_model_requested`) when the request names a deprecated model; the
+log never changes the decision. A model that left the default catalog
+(`router.model_ids.CATALOG_SUCCESSORS`: `gemini-4-argon` → `gemini-4-carbon`)
+still works: `RuleBasedStrategy` honors a request for it with its successor, and
+settings that name it (A/B arms, canaries, `NEXUS_FAILOVER_PRIORITY`) resolve to
+the successor when the router starts.
+
 For a request that uses tools (it offers `tools` or replays tool calls and
 results), the engine then keeps only the attempts whose capability data lists
 `tools`, in the strategy's order, and fails with `ToolCallingUnsupportedError`
