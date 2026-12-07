@@ -398,6 +398,7 @@ matching Anthropic `type`:
 | 422 | `invalid_request_error` | A provider rejected the request as unprocessable (HTTP 422) | `UnprocessableEntityError` |
 | 429 | `rate_limit_error` | Per-key router rate limit or `X-Tenant-Id` bucket exhausted | `RateLimitError` |
 | 500 | `api_error` | Internal gateway error, for example a corrupt response-cache entry, no candidate model with a price (`model ... has no price`), or a request a provider answered that nexus failed to record (`... nexus failed to record it ...`; not retried on another provider) | `InternalServerError` |
+| 502 | `api_error` | The model finished a tool call whose arguments are not a JSON object (`invalid_tool_arguments`; never cached) | `InternalServerError` |
 | 503 | `overloaded_error` | An affordable, priced candidate failed at its provider or had an open circuit, and no other attempt succeeded | `ServiceUnavailableError` |
 
 A provider's rejection of the request itself (HTTP 400, 413, or 422) keeps the

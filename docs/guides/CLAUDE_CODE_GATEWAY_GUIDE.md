@@ -335,16 +335,20 @@ Everything not listed here (headers, `system`, `stop_sequences`, `metadata`,
 | Block | Where | Fields | Becomes (router) |
 | --- | --- | --- | --- |
 | `text` | any message | `text`, `cache_control`, `citations` | message text (blocks joined with newlines) |
-| `tool_use` | `assistant` | `id` (non-empty, unique in the conversation), `name`, `input` (object), `cache_control`; `caller` only `{"type": "direct"}` / `null`; `toolset_name` only `null` | an entry of the assistant message's `tool_calls`, id kept verbatim |
+| `tool_use` | `assistant` | `id` (non-empty, unique within its turn), `name`, `input` (object), `cache_control`; `caller` only `{"type": "direct"}` / `null`; `toolset_name` only `null` | an entry of the assistant message's `tool_calls`, id kept verbatim |
 | `tool_result` | `user`, before any other block | `tool_use_id`, `content` (string or `text` blocks; may be omitted), `is_error`, `cache_control`; `toolset_name` only `null` | a `tool` message answering that id; `is_error: true` prefixes the text with `Error: ` |
 | `role: "system"` message | between turns | `content` string or `text` blocks | a system message at that position |
 
 Pairing rules, checked before routing (the Anthropic API's rules, so the
 outcome never depends on the routed provider):
 
+- consecutive `user` (or `assistant`) entries form one turn, as the Anthropic
+  API combines them, so calls or results may be split across entries;
 - every `tool_use` of an assistant turn needs a `tool_result` in the **next**
-  message, which must be a `user` message; results answer only calls of the
-  previous message, each once;
+  turn, which must be a `user` turn; results answer only calls of the
+  previous turn, each once;
+- `tool_use` ids are unique within their turn; a later turn may reuse an id
+  (Kimi numbers calls per answer: `get_weather:0` in every tool turn);
 - `tool_result` blocks come before any text in their message;
 - a request with `tool_use` or `tool_result` blocks must define `tools`;
 - a mid-conversation `system` message cannot be the first entry, must follow a
@@ -360,7 +364,7 @@ earlier turns still name them).
 
 | Field | Value |
 | --- | --- |
-| `content` | A `text` block when the model wrote text (always one when it called no tool, as before), then one `tool_use` block per call: `id` (the provider's id, verbatim), `name`, `input` (object; `{}` if a call cut off at `max_tokens` left it incomplete). |
+| `content` | A `text` block when the model wrote text (always one when it called no tool, as before; whitespace-only text beside calls is omitted so the turn replays unchanged), then one `tool_use` block per call: `id` (the provider's id, verbatim), `name`, `input` (object; `{}` only if a call cut off at `max_tokens` left it incomplete; a finished call whose arguments are not a JSON object is a 502 instead). |
 | `stop_reason` | `tool_use` when the model stopped to call tools, `max_tokens` when it hit the cap (even mid-call), `stop_sequence` when one of your `stop_sequences` cut the text (calls written after it are dropped), otherwise `end_turn`. |
 | `usage` | Provider-reported `input_tokens` / `output_tokens`. |
 | `nexus` | Routing strategy, rationale (including skipped non-tool-capable models), cost, latency, request id. |
@@ -451,6 +455,7 @@ names, never tool inputs or results.
 | 403 `permission_error` | The virtual key may not use the requested (or mapped) model. |
 | 429 `rate_limit_error` | Per-key router rate limit, virtual-key RPM, or `X-Tenant-Id` bucket. |
 | 500 `api_error` | Gateway errors, including a `NEXUS_MESSAGES_MODEL_MAP` target outside the catalog. |
+| 502 `api_error` | The model finished a tool call whose arguments are not a JSON object (`the routed model returned tool call '<id>' (<name>) whose arguments are not a JSON object ...`); nexus never turns it into a `tool_use` with other input, does not cache it, and a retry routes again. |
 | 503 `overloaded_error` | Every provider attempt failed. |
 
 Real error bodies (mock providers):
@@ -553,6 +558,14 @@ See [SAFETY.md](../../SAFETY.md#tool-calling) for the gateway-wide policy.
   `cache_control`, accepted and ignored).
 - **`is_error` is carried as an `Error: ` prefix** on the result text: the
   router's tool-result format (OpenAI's) has no error flag.
+- **Mid-conversation `system` messages keep their position only on OpenAI and
+  Kimi.** The Anthropic and Gemini adapters (shared with `/v1/chat/completions`)
+  append them to the system instruction, so there they also apply to earlier
+  turns. *Roadmap:* forward them in place to Claude models that accept them.
+- **Text and tool calls are not interleaved.** The router's answer format holds
+  the text and the calls separately, so a turn renders as text first, then the
+  calls; a stop sequence in the text drops all calls of the answer (in the usual
+  text-first order a provider stopping there would never have written them).
 - **Beta-only request fields are rejected**, so the Anthropic SDK's beta
   `client.beta.messages.tool_runner` (which sends a beta-only `thread` field) is
   not supported; `client.messages.create` / `stream` loops are.
