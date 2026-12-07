@@ -2,12 +2,19 @@
 
 Nexus uses `pydantic-settings`. Application settings use the `NEXUS_` prefix. Provider settings use provider-native environment names.
 
+No configuration is needed for the [support desk demo](docs/guides/SUPPORT_DESK_DEMO.md).
+It uses a new directory for its stores, its own `$0.00105` per-user budget, and
+mock adapters for every provider. Normal `uvicorn api.main:app` startup loads the
+live adapters instead; an empty key in `.env.example` means **not configured**,
+not "use a mock". `/health` checks key presence, not upstream connectivity.
+
 ## Core Settings
 
 ```dotenv
 NEXUS_ENVIRONMENT=development
 NEXUS_DEFAULT_STRATEGY=rule-based
 NEXUS_AUDIT_LOG_PATH=migrations/audit-log.jsonl
+NEXUS_SPEND_LEDGER_PATH=migrations/spend-ledger.sqlite3
 NEXUS_BUDGET_CAP_USD=25.0
 NEXUS_RATE_LIMIT_CAPACITY=120
 NEXUS_RATE_LIMIT_REFILL_PER_SECOND=2.0
@@ -24,6 +31,12 @@ NEXUS_TOKEN_RPM_CEILING=100000
 NEXUS_TENANT_BUDGET_CASCADE_SOFT=10.0
 NEXUS_TENANT_BUDGET_CASCADE_HARD=12.5
 ```
+
+`POST /v1/chat/completions` accepts `max_completion_tokens` or legacy
+`max_tokens` (default **512**, minimum **1**). Send only one; sending both
+returns HTTP 422. The same limit is used for the routing estimate, budget
+check, adapter call and response-cache key. The Responses API calls its limit
+`max_output_tokens`; Anthropic Messages requires `max_tokens`.
 
 ## Provider Credentials
 
@@ -1176,6 +1189,7 @@ See
 NEXUS_ENVIRONMENT=development
 NEXUS_DEFAULT_STRATEGY=rule-based
 NEXUS_AUDIT_LOG_PATH=migrations/audit-log.jsonl
+NEXUS_SPEND_LEDGER_PATH=migrations/spend-ledger.sqlite3
 NEXUS_BUDGET_CAP_USD=25.0
 NEXUS_RATE_LIMIT_CAPACITY=120
 NEXUS_RATE_LIMIT_REFILL_PER_SECOND=2.0

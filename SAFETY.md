@@ -16,8 +16,20 @@ Provider calls are wrapped in `asyncio.wait_for` and adapter-level `httpx` timeo
 
 ## Budget Guardrail
 
-Spend is tracked by user key. Nexus rejects requests when estimated next spend would exceed `NEXUS_BUDGET_CAP_USD`: when the cap refuses every candidate model, the request fails with HTTP 402 `budget_exceeded` (`billing_error` on `/v1/messages`; a `budget_exceeded` error frame on chat-completion streams).
+If the estimated next spend would exceed `NEXUS_BUDGET_CAP_USD`, Nexus skips that
+candidate. If the cap refuses every candidate, non-streaming Chat Completions
+returns HTTP 402 with a `detail` message. Responses returns 402 `budget_exceeded`
+and Anthropic Messages 402 `billing_error`; chat-completion streams use a
+`budget_exceeded` error frame.
 Recorded spend uses the provider adapter's price for the model, or the catalog price when the adapter has none; a model priced by neither is never dispatched (see [CONFIGURATION.md](CONFIGURATION.md#how-completions-are-priced)).
+
+The global cap is **per process**, keyed by end user or, without one, by the
+calling key's identifier. It counts settled spend and checks a forecast before
+each dispatch; it is not a reservation for concurrent requests or a persisted
+balance after restart. The separate SQLite ledger survives restart. The
+[support desk demo](docs/guides/SUPPORT_DESK_DEMO.md) shows a refused forecast
+beside the two actual charges. [Virtual-key budgets](#virtual-keys) use the
+ledger for their UTC windows.
 
 ## PII Scrubbing
 
@@ -248,7 +260,9 @@ See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md#safety
 
 ## Prompt injection gateway
 
-`PromptInjectionGateway` can allow, redact, or block high-risk prompt patterns before routing. Advisory control complementary to routing shed strategies.
+`PromptInjectionGateway` is a library control; the default HTTP gateway does
+not invoke it. An application can call it before routing to allow, redact, or
+block matching patterns. This is separate from routing shed strategies.
 
 ## Model deprecation guard
 

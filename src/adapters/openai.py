@@ -189,7 +189,7 @@ class OpenAIAdapter(BaseProviderAdapter):
 
     async def health_check(self) -> bool:
         """Return whether OpenAI credentials are configured."""
-        return self._api_key is not None
+        return bool(self._api_key)
 
 
 def _replays_tools(messages: list[ChatMessage]) -> bool:

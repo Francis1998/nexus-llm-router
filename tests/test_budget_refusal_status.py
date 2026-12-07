@@ -167,6 +167,35 @@ def test_budget_refusal_on_a_chat_stream_sends_a_budget_exceeded_frame(
     ]
 
 
+def test_chat_budgets_for_the_requested_completion_limit(
+    gateway: Callable[..., TestClient],
+) -> None:
+    """Eight output tokens fit this budget; the default 512 do not."""
+    client = gateway(budget_cap_usd=0.0001)
+    path, body = SURFACES["chat"]
+
+    short = client.post(
+        path,
+        headers={"X-Router-Strategy": "cost-optimal"},
+        json=body | {"max_completion_tokens": 8},
+    )
+
+    assert short.status_code == 200, short.text
+    assert short.json()["usage"]["completion_tokens"] == 8
+    assert short.json()["choices"][0]["finish_reason"] == "length"
+
+
+def test_chat_rejects_two_completion_limits(gateway: Callable[..., TestClient]) -> None:
+    """An ambiguous cap must not dispatch with either value."""
+    client = gateway()
+    path, body = SURFACES["chat"]
+
+    response = client.post(path, json=body | {"max_tokens": 64, "max_completion_tokens": 8})
+
+    assert response.status_code == 422
+    assert "send only one of max_completion_tokens and max_tokens" in response.text
+
+
 def test_provider_failure_after_a_budget_refusal_stays_a_routing_failure(
     gateway: Callable[..., TestClient],
 ) -> None:

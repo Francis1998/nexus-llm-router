@@ -26,10 +26,25 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check src/
+        run: ruff check src/ tests/ scripts/
 
       - name: Type check with mypy
         run: mypy src/
 
       - name: Run tests
         run: pytest tests/ -v
+
+      - name: Generate downloadable support desk evidence (mock providers)
+        if: matrix.python-version == '3.12'
+        run: python scripts/support_budget_demo.py --output demo-runs/support
+
+      - name: Save the synthetic receipt and matching audit records
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: support-budget-evidence
+          path: |
+            demo-runs/support/receipt.json
+            demo-runs/support/migrations/audit-log.jsonl
+          if-no-files-found: error
+          retention-days: 14

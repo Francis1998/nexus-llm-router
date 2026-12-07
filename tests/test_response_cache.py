@@ -154,15 +154,16 @@ def _install_cached_mock_gateway(
     return TestClient(main.app), dispatched
 
 
+@pytest.mark.parametrize("limit_field", ["max_tokens", "max_completion_tokens"])
 def test_api_cache_does_not_replay_truncated_answer_for_larger_max_tokens(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit_field: str
 ) -> None:
-    """A max_tokens=1 completion must not be served for a max_tokens=512 request."""
+    """Cache by the effective output limit, regardless of the client's field name."""
     client, dispatched = _install_cached_mock_gateway(monkeypatch, tmp_path)
     body = {"messages": [{"role": "user", "content": "explain caching"}], "user": "t-max"}
 
-    short = client.post("/v1/chat/completions", json={**body, "max_tokens": 1})
-    long = client.post("/v1/chat/completions", json={**body, "max_tokens": 512})
+    short = client.post("/v1/chat/completions", json={**body, limit_field: 1})
+    long = client.post("/v1/chat/completions", json={**body, limit_field: 512})
     long_again = client.post("/v1/chat/completions", json={**body, "max_tokens": 512})
 
     assert short.json()["usage"]["completion_tokens"] == 1

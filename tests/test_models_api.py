@@ -11,9 +11,9 @@ from fastapi.testclient import TestClient
 
 import api.main as main
 from adapters.mock import MockProviderAdapter
-from adapters.registry import AdapterRegistry
+from adapters.registry import AdapterRegistry, build_adapter_registry
 from cache.response_cache import ResponseCache
-from router.config import RouterSettings, default_model_catalog
+from router.config import ProviderSettings, RouterSettings, default_model_catalog
 from router.engine import NexusRouter
 from router.model_ids import (
     ANTHROPIC_FAST_MODEL,
@@ -60,6 +60,26 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ClientFactory:
 
 def _by_id(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {model["id"]: model for model in body["data"]}
+
+
+def test_blank_example_keys_do_not_mark_live_providers_available(
+    client: ClientFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copying .env.example is not the same as configuring any of the four providers."""
+    api = client()
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "MOONSHOT_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    template = Path(__file__).resolve().parents[1] / ".env.example"
+    registry = build_adapter_registry(ProviderSettings(_env_file=template))
+    monkeypatch.setattr(main, "get_adapter_registry", lambda: registry)
+
+    health = api.get("/health")
+    models = api.get("/v1/models")
+
+    assert health.status_code == models.status_code == 200
+    assert health.json()["providers"] == dict.fromkeys(PROVIDERS, False)
+    for model in models.json()["data"]:
+        assert model["nexus"]["health"]["api_key_configured"] is False
 
 
 def test_list_models_is_openai_compatible(client: ClientFactory) -> None:
