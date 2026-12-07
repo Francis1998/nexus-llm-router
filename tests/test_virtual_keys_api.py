@@ -564,10 +564,10 @@ def test_models_lists_only_the_keys_allowed_models(gateway: Callable[..., Gatewa
         model["id"] for model in catalog if model["id"] in {"claude-opus-5-5", "gpt-6.2-sol"}
     ]
     assert len(catalog) > 2
-    hidden = gw.client.get("/v1/models/gemini-4-argon", headers=headers)
+    hidden = gw.client.get("/v1/models/gemini-4-carbon", headers=headers)
     assert hidden.status_code == 404
     assert _error(hidden) == ("invalid_request_error", "model_not_found")
-    assert gw.client.get("/v1/models/gemini-4-argon", headers=MASTER).status_code == 200
+    assert gw.client.get("/v1/models/gemini-4-carbon", headers=MASTER).status_code == 200
 
 
 def test_spend_endpoint_is_scoped_to_the_calling_key(gateway: Callable[..., Gateway]) -> None:

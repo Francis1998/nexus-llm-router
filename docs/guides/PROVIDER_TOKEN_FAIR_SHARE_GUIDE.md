@@ -2,7 +2,7 @@
 
 Use `provider-token-fair-share` when prompt-token volume should be balanced
 across providers in a rolling window so GPT-6 Astra / Claude Opus 5.5 /
-Gemini 4 Argon / Kimi K3.1 Pro traffic avoids starving one backend's token quota.
+Gemini 4 Carbon / Kimi K3.1 Pro traffic avoids starving one backend's token quota.
 
 ![Provider token fair share demo](../../assets/provider-token-fair-share.gif)
 

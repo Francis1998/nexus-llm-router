@@ -2,7 +2,7 @@
 
 Use `sticky-session-migrate` when a multi-turn session should keep stable model
 affinity but must move away from a degraded provider for GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic.
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic.
 
 ## When to use it
 

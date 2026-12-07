@@ -27,7 +27,7 @@ class OutputTokenCeilingGuard:
 
     Closes the LiteLLM / OpenRouter / Portkey *max_tokens vs soft ceiling*
     advisory gap for offline Nexus gateways serving GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro: operators need ``ok`` /
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro: operators need ``ok`` /
     ``near`` / ``over`` bands before dispatch when a request asks for more
     completion tokens than a policy ceiling allows.
 

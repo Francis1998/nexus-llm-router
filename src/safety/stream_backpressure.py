@@ -29,7 +29,7 @@ class StreamingBackpressureAdvisor:
 
     Closes the Helicone / LiteLLM *streaming backpressure* observability gap
     for offline Nexus gateways serving GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro: operators need advisory bands when the gap between
+    Gemini 4 Carbon / Kimi K3.1 Pro: operators need advisory bands when the gap between
     successive SSE chunks exceeds configured thresholds.
 
     Distinct from ``StreamingTokenBudgetGate`` (hard mid-stream token/cost

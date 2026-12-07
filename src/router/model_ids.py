@@ -1,10 +1,12 @@
 """Canonical provider model IDs for the built-in catalog and routing policy.
 
-Refreshed for the November 2026 line-ups (verified 2026-11-19): OpenAI GPT-6.2 /
+Refreshed for the December 2026 line-ups (verified 2026-12-06): OpenAI GPT-6.2 /
 GPT-6, Anthropic Claude 5.5, Google Gemini 4 / 3.8, and Kimi K3.1. Strategies
 and the default catalog import from here so README, routing rules, and adapter
 cost tables stay aligned.
 """
+
+from collections.abc import Container, Mapping
 
 OPENAI_FRONTIER_MODEL = "gpt-6.2-astra"
 OPENAI_BALANCED_MODEL = "gpt-6-luna"
@@ -16,10 +18,19 @@ OPENAI_EVERYDAY_MODEL = "gpt-6.2-sol"
 OPENAI_SUPERSEDED_FRONTIER_ID = "gpt-6-astra"
 ANTHROPIC_SAFETY_MODEL = "claude-opus-5-5"
 ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
-GEMINI_PRO_MODEL = "gemini-4-argon"
+GEMINI_PRO_MODEL = "gemini-4-carbon"
 GEMINI_FLASH_MODEL = "gemini-3.8-flash"
 GEMINI_FRONTIER_MODEL = "gemini-4-neon"
 MOONSHOT_BALANCED_MODEL = "kimi-k3.1-pro"
+# Deprecated by Google on 2026-12-01; from 2026-12-15 the Gemini API answers every
+# request to it with Gemini 4 Carbon at Carbon rates. Carbon took over the Google
+# pro role; this constant keeps Argon's capability and context-window entries for
+# operators who still pin it in a custom catalog.
+GEMINI_DEPRECATED_PRO_ID = "gemini-4-argon"
+
+# Former default-catalog models that nexus still accepts, mapped to the catalog
+# model that took over their role at the same list price.
+CATALOG_SUCCESSORS: Mapping[str, str] = {GEMINI_DEPRECATED_PRO_ID: GEMINI_PRO_MODEL}
 
 # Provider limits shared by the catalog and adapter cost tables (2026-11-19).
 # GPT-6 and GPT-6.2 models accept at most 922K input tokens of their 1.05M
@@ -28,3 +39,22 @@ MOONSHOT_BALANCED_MODEL = "kimi-k3.1-pro"
 GPT6_MAX_INPUT_TOKENS = 922_000
 GPT6_LONG_PROMPT_THRESHOLD_TOKENS = 272_000
 HAIKU_5_5_LONG_PROMPT_THRESHOLD_TOKENS = 100_000
+
+
+def resolve_catalog_model(model: str, catalog: Container[str]) -> str:
+    """Return the catalog model that serves requests and settings naming ``model``.
+
+    Args:
+        model: Model id from a request or a setting.
+        catalog: Model ids the router can dispatch.
+
+    Returns:
+        ``model`` when the catalog lists it; otherwise its ``CATALOG_SUCCESSORS``
+        entry when the catalog lists that; otherwise ``model`` unchanged.
+    """
+    if model in catalog:
+        return model
+    successor = CATALOG_SUCCESSORS.get(model)
+    if successor is not None and successor in catalog:
+        return successor
+    return model

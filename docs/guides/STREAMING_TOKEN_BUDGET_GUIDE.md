@@ -1,7 +1,7 @@
 # Streaming Token Budget Guide
 
 Hard mid-stream cut-off by token and/or USD cost budget for GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro streaming completions.
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro streaming completions.
 
 ![Streaming token budget demo](../../assets/demo/streaming-token-budget.gif)
 
@@ -57,4 +57,4 @@ for chunk in stream_from_provider():  # GPT-6 Astra / Claude Opus 5.5 / ...
 | Token + cost dual ceiling | Varies | `max_tokens` + `max_cost_usd` |
 | Raise on breach | Soft warn | `StreamingTokenBudgetExceededError` |
 | Reusable per-stream gate | Varies | `observe_chunk` / `reset` |
-| Frontier model traffic | Yes | GPT-6 Astra / Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro |
+| Frontier model traffic | Yes | GPT-6 Astra / Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro |

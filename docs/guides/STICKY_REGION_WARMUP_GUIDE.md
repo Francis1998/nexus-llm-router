@@ -2,7 +2,7 @@
 
 Use `sticky-region-warmup` when new sessions should build cache and capacity
 warmth in one region before receiving a durable regional pin for GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic.
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic.
 
 ![Sticky region warmup demo](../../assets/sticky-region-warmup.gif)
 

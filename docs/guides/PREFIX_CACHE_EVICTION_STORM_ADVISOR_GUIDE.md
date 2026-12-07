@@ -5,7 +5,7 @@
 Offline HITL `eviction_storm_ratio` bands.
 Gap vs vLLM/SGLang/TGI prefix-cache eviction-storm monitors. Distinct from `PrefixCachePoisonAdvisor` / `PrefixCacheThrashAdvisor`.
 
-Stack: **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Stack: **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 ## Usage
 

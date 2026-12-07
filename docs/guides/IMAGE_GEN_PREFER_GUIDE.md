@@ -3,7 +3,7 @@
 ![demo](../../assets/image-gen-prefer.gif)
 
 Prefer models that advertise `image_gen` when the request signals need it.
-Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro catalogs.
+Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro catalogs.
 
 ## Why
 

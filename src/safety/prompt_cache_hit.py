@@ -31,7 +31,7 @@ class PromptCacheHitRateAdvisor:
 
     Closes the OpenRouter / LiteLLM / Helicone *prompt-cache hit-rate*
     observability gap for offline Nexus gateways serving GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro: operators need advisory bands
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro: operators need advisory bands
     when ``cached_tokens / prompt_tokens`` is cold, warm, or hot.
 
     Distinct from ``RequestFingerprintDeduper`` (identical-request content-hash

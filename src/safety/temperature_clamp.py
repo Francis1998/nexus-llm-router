@@ -26,7 +26,7 @@ class ModelTemperatureClampAdvisor:
 
     Closes the LiteLLM / OpenRouter / Portkey *temperature vs soft max*
     advisory gap for offline Nexus gateways serving GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro: operators need ``ok`` /
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro: operators need ``ok`` /
     ``high`` / ``extreme`` bands before dispatch when a request asks for a
     temperature near or above a policy ceiling.
 

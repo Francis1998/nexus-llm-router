@@ -155,7 +155,7 @@ def test_audio_input_prefer_respects_model_capabilities_override() -> None:
 
 def test_audio_input_prefer_known_map_audio_capability() -> None:
     # Default known map marks the Gemini models as audio-capable (GPT-6 Astra takes
-    # text + image only); Gemini 4 Argon leads quality among them.
+    # text + image only); Gemini 4 Carbon leads quality among them.
     decision = _strategy().choose(_request({"requires_audio": True}), _signals())
 
     assert decision.chosen_model == GEMINI_PRO_MODEL

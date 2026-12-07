@@ -29,6 +29,7 @@ from router.config import (
 )
 from router.fallback_scoreboard import ProviderFallbackScoreboard
 from router.feedback import FeedbackStore
+from router.model_ids import resolve_catalog_model
 from router.schemas import (
     TOOL_CAPABILITY,
     AuditRecord,
@@ -74,6 +75,7 @@ from router.strategies import (
 )
 from safety.budget import BudgetExceededError, BudgetGuardrail
 from safety.circuit_breaker import CircuitBreakerRegistry, CircuitOpenError
+from safety.model_deprecation import ModelDeprecationGuard
 from safety.pii import PiiScrubber
 from safety.rate_limiter import TokenBucketRateLimiter
 from safety.spend_ledger import SpendLedger
@@ -243,28 +245,34 @@ class NexusRouter:
             settings.tenant_priority_lane_lookback
         )
         self._circuit_breakers = CircuitBreakerRegistry()
+        failover_priority = list(
+            dict.fromkeys(
+                self._catalog_setting("failover_priority", model)
+                for model in settings.failover_priority
+            )
+        )
         self._strategies = build_strategies(
             self._model_catalog,
             self._latency_stats,
             self._inflight_stats,
             settings.quality_floor,
-            settings.ab_model_a,
-            settings.ab_model_b,
+            self._catalog_setting("ab_model_a", settings.ab_model_a),
+            self._catalog_setting("ab_model_b", settings.ab_model_b),
             settings.ab_model_a_weight,
             self._circuit_breakers,
             settings.blend_quality_weight,
             settings.blend_cost_weight,
             settings.blend_latency_weight,
             settings.request_cost_ceiling_usd,
-            settings.canary_stable_model,
-            settings.canary_model,
+            self._catalog_setting("canary_stable_model", settings.canary_stable_model),
+            self._catalog_setting("canary_model", settings.canary_model),
             settings.canary_weight,
             settings.latency_sla_ms,
             settings.prompt_prefix_cache_min_chars,
             settings.epsilon,
             settings.availability_slo,
             self._success_stats,
-            settings.failover_priority,
+            failover_priority,
             settings.health_blend_success_weight,
             settings.health_blend_latency_weight,
             settings.health_blend_quality_weight,
@@ -384,8 +392,56 @@ class NexusRouter:
             settings.rate_limit_refill_per_second,
         )
         self._fallback_scoreboard = ProviderFallbackScoreboard()
+        # Reads the router's clock, so lifecycle dates follow an injected clock too.
+        self._deprecation_guard = ModelDeprecationGuard(today=self._clock)
         self._logger = get_logger(__name__)
         self._catalog_priced_models, self._unpriced_models = self._classify_model_prices()
+
+    def _catalog_setting(self, setting: str, model: str) -> str:
+        """Return the catalog model that a model-valued setting routes to.
+
+        A setting that still names a former catalog model (for example
+        ``NEXUS_CANARY_MODEL=gemini-4-argon``) routes to its successor
+        (``router.model_ids.CATALOG_SUCCESSORS``) instead of failing strategy
+        construction; each substitution is logged.
+
+        Args:
+            setting: Settings field name, such as ``canary_model``.
+            model: The model id the setting names.
+
+        Returns:
+            The model id to hand to the routing strategies.
+        """
+        resolved = resolve_catalog_model(model, self._list_catalog)
+        if resolved != model:
+            get_logger(__name__).warning(
+                "former_catalog_model_setting",
+                setting=f"NEXUS_{setting.upper()}",
+                model=model,
+                successor=resolved,
+            )
+        return resolved
+
+    def _warn_if_deprecated(self, request: RouterRequest) -> None:
+        """Log ``ModelDeprecationGuard``'s verdict when a request names a deprecated model.
+
+        Routing is unchanged: the strategy decides as before. The warning names
+        the replacement and, once the provider reroutes the model, the model it
+        answers with (``routed_to``), so operators can find clients to migrate.
+        """
+        if not request.requested_model:
+            return
+        verdict = self._deprecation_guard.check(request.requested_model)
+        if verdict.is_deprecated:
+            self._logger.warning(
+                "deprecated_model_requested",
+                request_id=request.request_id,
+                model=verdict.model_id,
+                severity=verdict.severity,
+                replacement=verdict.replacement,
+                routed_to=verdict.routed_to,
+                reason=verdict.reason,
+            )
 
     @property
     def model_catalog(self) -> Mapping[str, ModelCandidate]:
@@ -477,6 +533,7 @@ class NexusRouter:
         state_machine.transition(RequestState.CLASSIFIED)
         strategy = self._strategies[strategy_name]
         priced_at, catalog = self._price_catalog()
+        self._warn_if_deprecated(request)
         decision = self._restrict_to_key_models(request, strategy.choose(request, signals))
         state_machine.transition(RequestState.ROUTED)
         self._logger.info(
@@ -655,6 +712,7 @@ class NexusRouter:
         state_machine.transition(RequestState.CLASSIFIED)
         strategy = self._strategies[strategy_name]
         priced_at, catalog = self._price_catalog()
+        self._warn_if_deprecated(request)
         decision = self._restrict_to_key_models(request, strategy.choose(request, signals))
         state_machine.transition(RequestState.ROUTED)
         self._logger.info(

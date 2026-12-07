@@ -25,7 +25,7 @@ class ProviderQuotaRemainingAdvisor:
     """Classify provider quota remaining into ok/low/exhausted bands.
 
     Closes the OpenRouter / LiteLLM / Helicone *remaining quota* dashboard gap
-    for offline Nexus gateways serving GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon
+    for offline Nexus gateways serving GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon
     / Kimi K3.1 Pro. Distinct from ``ProviderErrorBudgetShed`` (error rate) and
     ``TenantSpendQuotaGuard`` (tenant spend). Advisory only — never rejects.
     """

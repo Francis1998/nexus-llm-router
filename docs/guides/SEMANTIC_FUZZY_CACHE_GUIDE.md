@@ -1,6 +1,6 @@
 # Semantic Fuzzy Cache Guide
 
-Near-duplicate response caching for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+Near-duplicate response caching for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro traffic using character-trigram Jaccard similarity — no embeddings
 dependency. Closes the Portkey / LiteLLM semantic response-cache gap.
 

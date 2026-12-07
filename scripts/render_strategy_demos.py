@@ -254,7 +254,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     capability(
         "code-execution-prefer",
-        {"requires_code_execution": True, "code_execution_models": ["gemini-4-argon"]},
+        {"requires_code_execution": True, "code_execution_models": ["gemini-4-carbon"]},
     ),
     capability(
         "computer-use-prefer",
@@ -315,7 +315,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     capability("logprobs-prefer", {"requires_logprobs": True}),
     capability(
         "long-context-prefer",
-        {"min_context_tokens": 500000, "model_context_windows": {"gemini-4-argon": 1048576}},
+        {"min_context_tokens": 500000, "model_context_windows": {"gemini-4-carbon": 1048576}},
     ),
     capability("mcp-prefer", {"requires_mcp": True, "mcp_models": ["gpt-6.2-astra"]}),
     capability(
@@ -330,7 +330,7 @@ SCENARIOS: tuple[Scenario, ...] = (
             "model_capabilities": {"gemini-3.8-flash": "vision"},
         },
     ),
-    capability("pdf-input-prefer", {"requires_pdf": True, "pdf_models": ["gemini-4-argon"]}),
+    capability("pdf-input-prefer", {"requires_pdf": True, "pdf_models": ["gemini-4-carbon"]}),
     capability(
         "predicted-outputs-prefer",
         {"requires_predicted_outputs": True, "predicted_outputs_models": ["gpt-6-luna"]},
@@ -466,7 +466,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         with_signal=Probe(
             metadata={
                 "complexity_score": 0.85,
-                "thinking_models": ["gpt-6.2-astra", "gemini-4-argon"],
+                "thinking_models": ["gpt-6.2-astra", "gemini-4-carbon"],
             }
         ),
         env={"NEXUS_THINKING_COMPLEXITY_THRESHOLD": "0.7"},
@@ -494,7 +494,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         "transcription-prefer",
         {"requires_transcription": True, "transcription_models": ["gemini-3.8-flash"]},
     ),
-    capability("video-input-prefer", {"requires_video": True, "video_models": ["gemini-4-argon"]}),
+    capability("video-input-prefer", {"requires_video": True, "video_models": ["gemini-4-carbon"]}),
     capability(
         "web-search-prefer",
         {

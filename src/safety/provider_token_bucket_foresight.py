@@ -3,7 +3,7 @@
 Advises whether remaining token-bucket capacity covers forecast demand.
 Distinct from tenant rate limiters (hard caps) and ``CostForecastAdvisor``
 (cost USD). Closes OpenRouter / LiteLLM / Portkey token-bucket foresight
-gaps. Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+gaps. Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
 Never performs network I/O.
 """
 

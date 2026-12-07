@@ -182,7 +182,7 @@ def test_feedback_steers_routing_and_reports_posteriors() -> None:
         decision.rationale
     )
     # Fallbacks: remaining candidates by posterior mean, then the rest of the default attempts.
-    assert decision.fallback_chain == ["gpt-6.2-astra", "gpt-6-luna", "gemini-4-argon"]
+    assert decision.fallback_chain == ["gpt-6.2-astra", "gpt-6-luna", "gemini-4-carbon"]
     default = RuleBasedStrategy(default_model_catalog()).choose(_request(), _signals())
     assert {decision.chosen_model, *decision.fallback_chain} == {
         default.chosen_model,
@@ -248,8 +248,8 @@ def test_feedback_never_widens_the_default_candidates() -> None:
 
 
 def test_fallbacks_that_do_not_serve_the_domain_are_not_promoted() -> None:
-    """Medical batch prompts: only claude-opus-5-5 and gemini-4-argon serve the domain."""
-    evidence = {"gpt-6.2-astra": _arm(60, 0), "gemini-4-argon": _arm(40, 0)}
+    """Medical batch prompts: only claude-opus-5-5 and gemini-4-carbon serve the domain."""
+    evidence = {"gpt-6.2-astra": _arm(60, 0), "gemini-4-carbon": _arm(40, 0)}
     evidence["claude-opus-5-5"] = _arm(0, 40)
     strategy = _strategy(StaticFeedback(evidence))
     medical_batch = _signals(DomainTag.MEDICAL, LatencyRequirement.BATCH)
@@ -258,8 +258,8 @@ def test_fallbacks_that_do_not_serve_the_domain_are_not_promoted() -> None:
     batch = {strategy.choose(_request(f"req-{n}"), medical_batch).chosen_model for n in range(25)}
     realtime = strategy.choose(_request(), medical_realtime)
 
-    assert batch == {"gemini-4-argon"}
-    # Realtime excludes gemini-4-argon, leaving the default pick alone (40 samples).
+    assert batch == {"gemini-4-carbon"}
+    # Realtime excludes gemini-4-carbon, leaving the default pick alone (40 samples).
     assert realtime.chosen_model == "claude-opus-5-5"
     assert "with no alternative candidate" in realtime.rationale
 

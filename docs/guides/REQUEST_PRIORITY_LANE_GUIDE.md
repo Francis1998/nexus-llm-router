@@ -1,7 +1,7 @@
 # Request Priority Lane Guide
 
 Weighted fair dequeue across `high` / `normal` / `bulk` request classes for
-GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro ingress.
+GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro ingress.
 
 ![Request priority lane demo](../../assets/demo/request-priority-lane.gif)
 
@@ -50,4 +50,4 @@ while True:
 | Fair dequeue | Varies | Weighted cycle (default 4:2:1) |
 | Anti-starvation | Varies | Empty lanes skipped; bulk still served |
 | Routing-strategy cousin | N/A | Distinct from `tenant-priority-lanes` |
-| Frontier model traffic | Yes | GPT-6 Astra / Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro |
+| Frontier model traffic | Yes | GPT-6 Astra / Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro |

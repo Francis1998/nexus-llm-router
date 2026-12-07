@@ -5,7 +5,7 @@
 Offline advisory bands for system-prompt share of context. Never network I/O.
 Closes OpenRouter / LiteLLM / Portkey system-prompt bloat gaps.
 
-Optional later polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Optional later polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 Distinct from `ContextWindowFitAdvisor` and `PromptCompressionRatioAdvisor`.
 

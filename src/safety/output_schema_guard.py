@@ -24,7 +24,7 @@ class OutputJsonSchemaGuard:
 
     Closes the LiteLLM / Portkey / OpenRouter structured-output *post-check*
     gap for offline Nexus gateways serving GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro: after a completion returns text, ``check(text)``
+    Gemini 4 Carbon / Kimi K3.1 Pro: after a completion returns text, ``check(text)``
     parses JSON and verifies every configured required key is present.
 
     Distinct from ``PromptInjectionGateway`` (pre-route injection allow /

@@ -149,7 +149,7 @@ breaker state).
 
 ## How this demo was recorded
 
-Recorded on 2026-11-19 from a real run: `scripts/serve_mock.py` on port 8793,
+Recorded on 2026-12-06 from a real run: `scripts/serve_mock.py` on port 8793,
 then curl and `scripts/models_api_demo.py` with the official OpenAI Python SDK.
 The transcript below is the verbatim output, rendered to
 `assets/demo/models-api.gif` with `scripts/render_transcript_gif.py --rows 22
@@ -162,7 +162,7 @@ $ curl -s localhost:8793/v1/models | jq -c '.data[] | {id, owned_by, context: .n
 {"id":"gpt-6-luna","owned_by":"openai","context":1050000,"routable":true}
 {"id":"claude-opus-5-5","owned_by":"anthropic","context":1000000,"routable":true}
 {"id":"claude-haiku-5-5","owned_by":"anthropic","context":1000000,"routable":true}
-{"id":"gemini-4-argon","owned_by":"google","context":1048576,"routable":true}
+{"id":"gemini-4-carbon","owned_by":"google","context":1048576,"routable":true}
 {"id":"gemini-3.8-flash","owned_by":"google","context":1048576,"routable":true}
 {"id":"kimi-k3.1-pro","owned_by":"moonshot","context":1048576,"routable":true}
 {"id":"gpt-6.2-sol","owned_by":"openai","context":1050000,"routable":true}
@@ -175,7 +175,7 @@ gpt-6.2-astra      openai     1,050,000     8.0     40.0  True
 gpt-6-luna         openai     1,050,000     0.1      0.5  True
 claude-opus-5-5    anthropic  1,000,000     4.0     20.0  True
 claude-haiku-5-5   anthropic  1,000,000     0.1      0.5  True
-gemini-4-argon     google     1,048,576     2.0     10.0  True
+gemini-4-carbon    google     1,048,576     4.0     20.0  True
 gemini-3.8-flash   google     1,048,576    0.75     3.75  True
 kimi-k3.1-pro      moonshot   1,048,576     2.0     10.0  True
 gpt-6.2-sol        openai     1,050,000     2.0     10.0  True

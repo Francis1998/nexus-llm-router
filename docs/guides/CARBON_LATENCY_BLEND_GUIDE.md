@@ -1,6 +1,6 @@
 # Carbon-Latency-Blend Routing Guide
 
-Use `carbon-latency-blend` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+Use `carbon-latency-blend` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro traffic needs an explicit two-weight trade-off between provider-region
 carbon intensity and rolling provider latency.
 
