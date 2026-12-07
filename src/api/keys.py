@@ -16,17 +16,20 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from api.errors import GatewayError
 from router.config import RouterSettings
 from router.schemas import KeyLimits, ModelCandidate
+from safety.budget_alerts import BudgetAlertService, next_threshold
 from safety.key_fingerprint import ConflictingCredentialsError, presented_credential
 from safety.spend_ledger import SpendLedger
 from safety.tenant_rate_limiter import TenantRateLimitExceededError
 from safety.virtual_keys import (
+    DEFAULT_ALERT_THRESHOLDS,
+    MAX_ALERT_THRESHOLDS,
     MAX_RPM_LIMIT,
     InvalidVirtualKeyError,
     KeyRateLimiter,
@@ -43,6 +46,8 @@ KEY_PATH = "/v1/keys/{key_id}"
 KEY_REVOKE_PATH = "/v1/keys/{key_id}/revoke"
 KEY_ROTATE_PATH = "/v1/keys/{key_id}/rotate"
 KEY_INFO_PATH = "/v1/key/info"
+# Budget alert admin endpoints (``/v1/alerts/test``) share the key API's errors.
+ALERTS_PATH = "/v1/alerts"
 MASTER_KEY_ID = "master"
 MAX_PAGE_SIZE = 100
 _AUTH_ERROR = "authentication_error"
@@ -62,9 +67,14 @@ def is_keys_path(path: str) -> bool:
         path: Request URL path.
 
     Returns:
-        ``True`` for ``/v1/keys``, ``/v1/keys/...``, and ``/v1/key/info``.
+        ``True`` for ``/v1/keys``, ``/v1/keys/...`` (including a key's
+        ``/alerts``), ``/v1/alerts/...``, and ``/v1/key/info``.
     """
-    return path in (KEYS_PATH, KEY_INFO_PATH) or path.startswith(KEYS_PATH + "/")
+    return (
+        path in (KEYS_PATH, KEY_INFO_PATH)
+        or path.startswith(KEYS_PATH + "/")
+        or path.startswith(ALERTS_PATH + "/")
+    )
 
 
 class _KeyFields(BaseModel):
@@ -80,6 +90,10 @@ class _KeyFields(BaseModel):
     rpm_limit: int | None = Field(default=None, ge=1, le=MAX_RPM_LIMIT)
     expires_at: datetime | None = None
     metadata: dict[str, Any] | None = None
+    soft_budget_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    alert_thresholds: list[Annotated[StrictInt, Field(ge=1, le=100)]] | None = Field(
+        default=None, max_length=MAX_ALERT_THRESHOLDS
+    )
 
 
 class KeyCreateRequest(_KeyFields):
@@ -95,7 +109,12 @@ class KeyUpdateRequest(_KeyFields):
 
 
 class KeySpend(BaseModel):
-    """A key's spend in its current budget window and over its lifetime."""
+    """A key's spend in its current budget window and over its lifetime.
+
+    ``next_alert_threshold_percent`` / ``next_alert_threshold_usd`` name the
+    lowest alert threshold the window spend has not reached yet (``None``
+    without a budget or once every threshold is reached).
+    """
 
     window_start: int | None
     resets_at: int | None
@@ -103,6 +122,8 @@ class KeySpend(BaseModel):
     remaining_usd: float | None
     total_spend_usd: float
     request_count: int
+    next_alert_threshold_percent: int | None = None
+    next_alert_threshold_usd: float | None = None
 
 
 class KeyObject(BaseModel):
@@ -116,6 +137,8 @@ class KeyObject(BaseModel):
     tenant: str | None
     models: list[str]
     max_budget_usd: float | None
+    soft_budget_usd: float | None = None
+    alert_thresholds: list[int] = Field(default_factory=list)
     budget_duration: str | None
     rpm_limit: int | None
     expires_at: int | None
@@ -237,13 +260,34 @@ def _iso(value: float) -> str:
     return datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
 
 
-def key_spend(key: VirtualKey, ledger: SpendLedger, now: float) -> KeySpend:
+def alert_thresholds_of(key: VirtualKey, default: Sequence[int]) -> tuple[int, ...]:
+    """Return a key's effective budget alert thresholds: its own, else ``default``.
+
+    Args:
+        key: Virtual key.
+        default: The gateway's default thresholds.
+
+    Returns:
+        Ascending percentages of the key's hard budget.
+    """
+    if key.alert_thresholds is not None:
+        return key.alert_thresholds
+    return tuple(sorted(set(default)))
+
+
+def key_spend(
+    key: VirtualKey,
+    ledger: SpendLedger,
+    now: float,
+    thresholds: Sequence[int] = DEFAULT_ALERT_THRESHOLDS,
+) -> KeySpend:
     """Return ``key``'s spend in its current budget window and lifetime, from the ledger.
 
     Args:
         key: Virtual key.
         ledger: Spend ledger the router records completions in.
         now: Unix timestamp.
+        thresholds: The key's effective budget alert thresholds.
 
     Returns:
         The spend view; ``remaining_usd`` is ``None`` without a budget.
@@ -252,6 +296,7 @@ def key_spend(key: VirtualKey, ledger: SpendLedger, now: float) -> KeySpend:
     total, count = ledger.key_spend(key.key_id)
     spend = ledger.key_spend(key.key_id, since=window[0])[0] if window else total
     remaining = max(key.max_budget_usd - spend, 0.0) if key.has_budget else None
+    upcoming = next_threshold(spend, max_budget_usd=key.max_budget_usd, thresholds=thresholds)
     return KeySpend(
         window_start=_timestamp(window[0]) if window else None,
         resets_at=_timestamp(window[1]) if window else None,
@@ -259,16 +304,24 @@ def key_spend(key: VirtualKey, ledger: SpendLedger, now: float) -> KeySpend:
         remaining_usd=remaining,
         total_spend_usd=total,
         request_count=count,
+        next_alert_threshold_percent=None if upcoming is None else upcoming[0],
+        next_alert_threshold_usd=None if upcoming is None else upcoming[1],
     )
 
 
-def key_object(key: VirtualKey, spend: KeySpend, now: float) -> KeyObject:
+def key_object(
+    key: VirtualKey,
+    spend: KeySpend,
+    now: float,
+    thresholds: Sequence[int] = DEFAULT_ALERT_THRESHOLDS,
+) -> KeyObject:
     """Render a key without its secret.
 
     Args:
         key: Virtual key.
         spend: The key's spend view.
         now: Unix timestamp used for ``status``.
+        thresholds: The key's effective budget alert thresholds.
 
     Returns:
         The ``virtual_key`` object.
@@ -281,6 +334,8 @@ def key_object(key: VirtualKey, spend: KeySpend, now: float) -> KeyObject:
         tenant=key.tenant or None,
         models=sorted(key.allowed_models),
         max_budget_usd=key.max_budget_usd if key.has_budget else None,
+        soft_budget_usd=key.soft_budget_usd,
+        alert_thresholds=list(thresholds),
         budget_duration=key.budget_duration,
         rpm_limit=key.rpm_limit,
         expires_at=_timestamp(key.expires_at),
@@ -354,16 +409,19 @@ class KeyGate:
         catalog: Mapping[str, ModelCandidate],
         rate_limiter: KeyRateLimiter,
         clock: Callable[[], float] = time.time,
+        alerts: BudgetAlertService | None = None,
     ) -> None:
         """Initialize the gate.
 
         Args:
-            settings: Router settings (auth mode and master key).
+            settings: Router settings (auth mode, master key, alert thresholds).
             store: Virtual key store.
             ledger: Spend ledger holding each key's spend.
             catalog: Routable model catalog.
             rate_limiter: Per-key RPM limiter.
             clock: Unix-time source.
+            alerts: Budget alert service told about budget refusals (``None``
+                when budget alerts are off).
         """
         self._settings = settings
         self._store = store
@@ -371,6 +429,7 @@ class KeyGate:
         self._catalog = catalog
         self._rate_limiter = rate_limiter
         self._clock = clock
+        self._alerts = alerts
 
     @staticmethod
     def _credential(authorization: str | None, x_api_key: str | None) -> str:
@@ -496,6 +555,8 @@ class KeyGate:
         spent = self._ledger.key_spend(key.key_id, since=window[0] if window else None)[0]
         remaining = key.max_budget_usd - spent
         if remaining <= 0:
+            if self._alerts is not None:
+                self._alerts.evaluate_safely(key, spend_usd=spent, refused="budget_reached")
             period = f"in the budget window that resets at {_iso(window[1])}" if window else ""
             raise GatewayError(
                 402,
@@ -551,7 +612,8 @@ class KeyGate:
             )
         key = self._authenticate(credential)
         now = self._clock()
-        return key_object(key, key_spend(key, self._ledger, now), now)
+        thresholds = alert_thresholds_of(key, self._settings.budget_alert_default_thresholds)
+        return key_object(key, key_spend(key, self._ledger, now, thresholds), now, thresholds)
 
 
 # The store's ``ValueError`` messages start with the field name; map it to the API parameter.
@@ -566,6 +628,8 @@ _PARAMS = {
     "expires_at": "expires_at",
     "metadata": "metadata",
     "enabled": "blocked",
+    "soft_budget_usd": "soft_budget_usd",
+    "alert_thresholds": "alert_thresholds",
 }
 
 
@@ -579,6 +643,7 @@ class KeyAdmin:
         ledger: SpendLedger,
         catalog: Mapping[str, ModelCandidate],
         clock: Callable[[], float] = time.time,
+        default_alert_thresholds: Sequence[int] = DEFAULT_ALERT_THRESHOLDS,
     ) -> None:
         """Initialize the admin service.
 
@@ -587,15 +652,18 @@ class KeyAdmin:
             ledger: Spend ledger holding each key's spend.
             catalog: Routable model catalog (allowlists may only name its models).
             clock: Unix-time source.
+            default_alert_thresholds: Alert thresholds of keys without their own.
         """
         self._store = store
         self._ledger = ledger
         self._catalog = catalog
         self._clock = clock
+        self._default_alert_thresholds = tuple(default_alert_thresholds)
 
     def _view(self, key: VirtualKey) -> KeyObject:
         now = self._clock()
-        return key_object(key, key_spend(key, self._ledger, now), now)
+        thresholds = alert_thresholds_of(key, self._default_alert_thresholds)
+        return key_object(key, key_spend(key, self._ledger, now, thresholds), now, thresholds)
 
     def _with_secret(self, raw_key: str, key: VirtualKey) -> KeyWithSecret:
         return KeyWithSecret(**self._view(key).model_dump(), key=raw_key)
@@ -647,6 +715,8 @@ class KeyAdmin:
                 expires_at=expires_at,
                 metadata=payload.metadata,
                 enabled=not payload.blocked,
+                soft_budget_usd=payload.soft_budget_usd,
+                alert_thresholds=payload.alert_thresholds,
             )
         except ValueError as error:
             raise self._value_error(error) from error

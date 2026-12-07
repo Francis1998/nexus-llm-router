@@ -38,6 +38,13 @@ MAX_LABEL_CHARS = 64
 MAX_TENANT_CHARS = 128
 MAX_METADATA_BYTES = 4096
 MAX_RPM_LIMIT = 1_000_000
+# Budget alert thresholds are percentages of the hard budget (``alert_thresholds``).
+MAX_ALERT_THRESHOLDS = 10
+# Thresholds of keys without their own (``NEXUS_BUDGET_ALERT_DEFAULT_THRESHOLDS``):
+# an early heads-up, a warning, and a last call. 100 is left out on purpose:
+# ``budget.exhausted`` reports the hard stop, and the router's per-request
+# estimate usually refuses the last request before spend reaches exactly 100 %.
+DEFAULT_ALERT_THRESHOLDS = (50, 80, 95)
 # HMAC key used when no pepper is configured: still a one-way hash of a 256-bit
 # secret, but anyone holding the database can then check candidate keys offline.
 DEFAULT_PEPPER = b"nexus-virtual-keys/v1"
@@ -59,6 +66,8 @@ _UPDATABLE_FIELDS = frozenset(
         "expires_at",
         "metadata",
         "enabled",
+        "soft_budget_usd",
+        "alert_thresholds",
     }
 )
 
@@ -71,7 +80,10 @@ class VirtualKey:
     """Durable virtual-key record (hash only; the raw key is never stored).
 
     ``max_budget_usd`` is ``math.inf`` for keys without a budget, and an empty
-    ``allowed_models`` permits every model.
+    ``allowed_models`` permits every model. ``soft_budget_usd`` is an alert-only
+    budget (never enforced), and ``alert_thresholds`` are percentages of
+    ``max_budget_usd`` that raise budget alerts; ``None`` uses the gateway's
+    default thresholds.
     """
 
     key_id: str
@@ -89,6 +101,8 @@ class VirtualKey:
     created_at: float = 0.0
     updated_at: float = 0.0
     revoked_at: float | None = None
+    soft_budget_usd: float | None = None
+    alert_thresholds: tuple[int, ...] | None = None
 
     @property
     def has_budget(self) -> bool:
@@ -319,6 +333,56 @@ def _check_enabled(value: object) -> bool:
     return value
 
 
+def _check_soft_budget(value: object) -> float | None:
+    """Validate an alert-only USD budget; ``None`` means no soft budget."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("soft_budget_usd must be a number")
+    budget = float(value)
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("soft_budget_usd must be > 0")
+    return budget
+
+
+def check_alert_thresholds(value: object) -> tuple[int, ...] | None:
+    """Validate budget alert thresholds: percentages of the hard budget.
+
+    Args:
+        value: ``None`` (use the gateway default) or a list of 0 to
+            ``MAX_ALERT_THRESHOLDS`` unique integers from 1 to 100; an empty
+            list turns threshold alerts off.
+
+    Returns:
+        The thresholds in ascending order, or ``None``.
+
+    Raises:
+        ValueError: When the thresholds are malformed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, Sequence | frozenset | set):
+        raise ValueError("alert_thresholds must be a list of percentages")
+    thresholds: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 100:
+            raise ValueError("alert_thresholds must be whole percentages from 1 to 100")
+        thresholds.append(item)
+    if len(set(thresholds)) != len(thresholds):
+        raise ValueError("alert_thresholds must not repeat a percentage")
+    if len(thresholds) > MAX_ALERT_THRESHOLDS:
+        raise ValueError(f"alert_thresholds accepts at most {MAX_ALERT_THRESHOLDS} percentages")
+    return tuple(sorted(thresholds))
+
+
+def _check_soft_below_hard(soft_budget: float | None, max_budget: float) -> None:
+    """Refuse a soft budget at or above the hard budget it is meant to warn about."""
+    if soft_budget is not None and soft_budget >= max_budget:
+        raise ValueError(
+            f"soft_budget_usd must be below max_budget_usd ({soft_budget:g} >= {max_budget:g})"
+        )
+
+
 _FIELD_CHECKS: dict[str, Callable[[object], object]] = {
     "alias": lambda value: _check_label(value, "alias", MAX_LABEL_CHARS),
     "tenant": lambda value: _check_label(value, "tenant", MAX_TENANT_CHARS) or "",
@@ -329,6 +393,8 @@ _FIELD_CHECKS: dict[str, Callable[[object], object]] = {
     "expires_at": _check_expiry,
     "metadata": _check_metadata,
     "enabled": _check_enabled,
+    "soft_budget_usd": _check_soft_budget,
+    "alert_thresholds": check_alert_thresholds,
 }
 
 _CREATE_TABLE = """
@@ -353,6 +419,9 @@ _ADDED_COLUMNS = (
     ("created_at", "REAL NOT NULL DEFAULT 0"),
     ("updated_at", "REAL NOT NULL DEFAULT 0"),
     ("revoked_at", "REAL"),
+    ("soft_budget_usd", "REAL"),
+    # JSON list of percentages; NULL uses the gateway's default thresholds.
+    ("alert_thresholds", "TEXT"),
 )
 # Updatable field -> column; only these fixed names are ever formatted into SQL.
 _FIELD_COLUMNS = {
@@ -365,6 +434,8 @@ _FIELD_COLUMNS = {
     "expires_at": "expires_at",
     "metadata": "metadata",
     "enabled": "enabled",
+    "soft_budget_usd": "soft_budget_usd",
+    "alert_thresholds": "alert_thresholds",
 }
 
 
@@ -477,6 +548,11 @@ class VirtualKeyStore:
     @staticmethod
     def _row_to_key(row: sqlite3.Row) -> VirtualKey:
         metadata = json.loads(str(row["metadata"] or "{}"))
+        thresholds = (
+            None
+            if row["alert_thresholds"] is None
+            else tuple(int(value) for value in json.loads(str(row["alert_thresholds"])))
+        )
         return VirtualKey(
             key_id=str(row["key_id"]),
             key_hash=str(row["key_hash"]),
@@ -493,6 +569,10 @@ class VirtualKeyStore:
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             revoked_at=None if row["revoked_at"] is None else float(row["revoked_at"]),
+            soft_budget_usd=(
+                None if row["soft_budget_usd"] is None else float(row["soft_budget_usd"])
+            ),
+            alert_thresholds=thresholds,
         )
 
     @staticmethod
@@ -504,6 +584,8 @@ class VirtualKeyStore:
             return json.dumps(value, sort_keys=True)
         if name == "enabled":
             return int(bool(value))
+        if name == "alert_thresholds":
+            return json.dumps(list(value)) if isinstance(value, tuple) else None
         return value
 
     def create(
@@ -518,6 +600,8 @@ class VirtualKeyStore:
         expires_at: datetime | float | None = None,
         metadata: Mapping[str, object] | None = None,
         enabled: bool = True,
+        soft_budget_usd: float | None = None,
+        alert_thresholds: Sequence[int] | None = None,
     ) -> tuple[str, VirtualKey]:
         """Create a virtual key and return ``(raw_key, record)``.
 
@@ -532,6 +616,11 @@ class VirtualKeyStore:
             expires_at: Optional expiry (datetime, naive means UTC, or Unix time).
             metadata: Optional JSON object stored with the key.
             enabled: ``False`` creates the key blocked.
+            soft_budget_usd: Optional alert-only USD budget per window, below
+                ``max_budget_usd``; crossing it raises a budget alert, never a refusal.
+            alert_thresholds: Optional percentages of ``max_budget_usd`` that
+                raise budget alerts; ``None`` uses the gateway default and an
+                empty list turns threshold alerts off.
 
         Returns:
             The one-time raw key string and the durable record (hash only).
@@ -539,9 +628,11 @@ class VirtualKeyStore:
         Raises:
             ValueError: When a field is invalid.
         """
+        tenant_value = _FIELD_CHECKS["tenant"](tenant)
+        budget = _check_budget(max_budget_usd)
         values = {
-            "tenant": _FIELD_CHECKS["tenant"](tenant),
-            "max_budget_usd": _check_budget(max_budget_usd),
+            "tenant": tenant_value,
+            "max_budget_usd": budget,
             "allowed_models": _check_models(allowed_models),
             "alias": _check_label(alias, "alias", MAX_LABEL_CHARS),
             "budget_duration": _check_duration(budget_duration),
@@ -550,6 +641,10 @@ class VirtualKeyStore:
             "metadata": _check_metadata(metadata),
             "enabled": _check_enabled(enabled),
         }
+        soft_budget = _check_soft_budget(soft_budget_usd)
+        values["alert_thresholds"] = check_alert_thresholds(alert_thresholds)
+        _check_soft_below_hard(soft_budget, budget)
+        values["soft_budget_usd"] = soft_budget
         raw_key = _new_secret()
         now = self._clock()
         key_id = "vk_" + secrets.token_hex(12)
@@ -559,8 +654,9 @@ class VirtualKeyStore:
                 INSERT INTO virtual_keys (
                     key_id, key_hash, tenant, max_budget_usd, allowed_models, enabled,
                     hash_scheme, key_prefix, alias, budget_duration, rpm_limit, expires_at,
-                    metadata, created_at, updated_at, revoked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    metadata, created_at, updated_at, revoked_at, soft_budget_usd,
+                    alert_thresholds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
                 (
                     key_id,
@@ -578,6 +674,8 @@ class VirtualKeyStore:
                     self._column_value("metadata", values["metadata"]),
                     now,
                     now,
+                    values["soft_budget_usd"],
+                    self._column_value("alert_thresholds", values["alert_thresholds"]),
                 ),
             )
             record = self._fetch(connection, key_id)
@@ -669,19 +767,22 @@ class VirtualKeyStore:
         """Apply a partial update and return the updated key.
 
         ``None`` clears a limit: no budget, no budget window, no RPM limit, no
-        expiry, no alias, no tenant, or (for ``allowed_models``) every model.
+        expiry, no alias, no tenant, no soft budget, or (for ``allowed_models``)
+        every model; ``alert_thresholds: None`` restores the gateway default.
 
         Args:
             key_id: Key identifier.
             changes: Field values by name (``alias``, ``tenant``, ``allowed_models``,
                 ``max_budget_usd``, ``budget_duration``, ``rpm_limit``,
-                ``expires_at``, ``metadata``, ``enabled``).
+                ``expires_at``, ``metadata``, ``enabled``, ``soft_budget_usd``,
+                ``alert_thresholds``).
 
         Returns:
             The updated record.
 
         Raises:
-            ValueError: When a field is unknown or invalid.
+            ValueError: When a field is unknown or invalid, or the soft budget
+                would not stay below the hard budget.
             VirtualKeyNotFoundError: When no key has this id.
             VirtualKeyRevokedError: When the key has been revoked.
         """
@@ -693,6 +794,13 @@ class VirtualKeyStore:
             current = self._fetch(connection, key_id)
             if current.revoked_at is not None:
                 raise VirtualKeyRevokedError(f"virtual key {key_id} has been revoked")
+            if "soft_budget_usd" in checked or "max_budget_usd" in checked:
+                soft = checked.get("soft_budget_usd", current.soft_budget_usd)
+                hard = checked.get("max_budget_usd", current.max_budget_usd)
+                _check_soft_below_hard(
+                    soft if isinstance(soft, float) else None,
+                    hard if isinstance(hard, float) else math.inf,
+                )
             assignments = [f"{_FIELD_COLUMNS[name]} = ?" for name in checked]
             values = [self._column_value(name, value) for name, value in checked.items()]
             connection.execute(

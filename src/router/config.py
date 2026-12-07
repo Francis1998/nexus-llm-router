@@ -32,6 +32,8 @@ from router.model_ids import (
     OPENAI_FRONTIER_MODEL,
 )
 from router.schemas import DomainTag, LongPromptPricing, ModelCandidate, RoutingStrategyName
+from safety.alert_webhooks import MAX_WEBHOOK_URLS, check_webhook_url, parse_webhook_secret
+from safety.virtual_keys import DEFAULT_ALERT_THRESHOLDS, check_alert_thresholds
 
 # Admin and hashing secrets shorter than this are refused (``openssl rand -hex 32`` gives 64).
 MASTER_KEY_MIN_LENGTH = 16
@@ -203,6 +205,20 @@ class RouterSettings(BaseSettings):
     key_hash_pepper: Annotated[SecretStr | None, Field(min_length=KEY_HASH_PEPPER_MIN_LENGTH)] = (
         None
     )
+    # Budget alerts (off by default): virtual keys' alert thresholds, soft budgets,
+    # and first hard-budget refusals become signed Standard Webhooks events.
+    budget_alerts_enabled: bool = False
+    budget_alert_webhook_urls: list[str] = Field(default_factory=list)
+    budget_alert_webhook_secret: SecretStr | None = None
+    budget_alert_default_thresholds: list[int] = Field(
+        default_factory=lambda: list(DEFAULT_ALERT_THRESHOLDS)
+    )
+    budget_alert_timeout_seconds: Annotated[float, Field(gt=0.0, le=60.0)] = 5.0
+    budget_alert_max_attempts: Annotated[int, Field(ge=1, le=20)] = 8
+    budget_alert_retry_base_seconds: Annotated[float, Field(gt=0.0, le=3_600.0)] = 5.0
+    budget_alert_retry_max_seconds: Annotated[float, Field(gt=0.0, le=86_400.0)] = 3_600.0
+    budget_alert_allow_insecure_http: bool = False
+    budget_alert_allow_private_targets: bool = False
 
     @field_validator("messages_model_map")
     @classmethod
@@ -227,6 +243,44 @@ class RouterSettings(BaseSettings):
         """Refuse ``virtual_keys`` mode without an admin master key."""
         if self.auth_mode == "virtual_keys" and self.master_key is None:
             raise ValueError("NEXUS_MASTER_KEY is required when NEXUS_AUTH_MODE=virtual_keys")
+        return self
+
+    @model_validator(mode="after")
+    def _check_budget_alerts(self) -> Self:
+        """Validate webhook URLs, the signing secret, and the default thresholds.
+
+        A URL needs a ``whsec_`` secret; the error messages never contain it.
+        """
+        urls: list[str] = []
+        for url in self.budget_alert_webhook_urls:
+            checked = check_webhook_url(
+                url,
+                allow_insecure_http=self.budget_alert_allow_insecure_http,
+                allow_private_targets=self.budget_alert_allow_private_targets,
+            )
+            if checked in urls:
+                raise ValueError("NEXUS_BUDGET_ALERT_WEBHOOK_URLS must not repeat a URL")
+            urls.append(checked)
+        if len(urls) > MAX_WEBHOOK_URLS:
+            raise ValueError(
+                f"NEXUS_BUDGET_ALERT_WEBHOOK_URLS accepts at most {MAX_WEBHOOK_URLS} URLs"
+            )
+        self.budget_alert_webhook_urls = urls
+        secret = self.budget_alert_webhook_secret
+        if urls and secret is None:
+            raise ValueError(
+                "NEXUS_BUDGET_ALERT_WEBHOOK_SECRET is required when "
+                "NEXUS_BUDGET_ALERT_WEBHOOK_URLS is set"
+            )
+        if secret is not None:
+            parse_webhook_secret(secret.get_secret_value())
+        thresholds = check_alert_thresholds(self.budget_alert_default_thresholds)
+        self.budget_alert_default_thresholds = list(thresholds or ())
+        if self.budget_alert_retry_max_seconds < self.budget_alert_retry_base_seconds:
+            raise ValueError(
+                "NEXUS_BUDGET_ALERT_RETRY_MAX_SECONDS must be at least "
+                "NEXUS_BUDGET_ALERT_RETRY_BASE_SECONDS"
+            )
         return self
 
 

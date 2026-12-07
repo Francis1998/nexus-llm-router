@@ -23,6 +23,7 @@ from adapters.registry import AdapterRegistry, build_adapter_registry
 from api import anthropic_messages, anthropic_tools
 from api import feedback as feedback_api
 from api import keys as keys_api
+from api.alerts import ALERTS_TEST_PATH, KEY_ALERTS_PATH, AlertAdmin, AlertEventType
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
 from api.errors import (
     ROUTING_ERRORS,
@@ -88,6 +89,7 @@ from observability.metrics import (
 )
 from observability.tracing import configure_tracing
 from router.analyzer import estimate_prompt_tokens
+from router.audit import AuditLog
 from router.config import RouterSettings, load_settings
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
@@ -99,7 +101,9 @@ from router.schemas import (
     RoutingStrategyName,
     ToolConfig,
 )
+from safety.alert_webhooks import WebhookConfig, parse_webhook_secret
 from safety.budget import BudgetExceededError
+from safety.budget_alerts import BudgetAlertService, BudgetAlertStore, WebhookDispatcher
 from safety.gateway_guards import GatewayGuardService
 from safety.idempotency import (
     IdempotencyKeyInUseError,
@@ -120,7 +124,12 @@ from safety.virtual_keys import KeyRateLimiter, VirtualKeyStore
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Validate settings at startup so a misconfigured gateway fails before serving."""
+    """Validate settings at startup so a misconfigured gateway fails before serving.
+
+    With budget alerts on, the webhook dispatcher starts here (delivering what
+    an earlier process left in the outbox) and stops at shutdown; undelivered
+    alerts stay queued for the next start.
+    """
     settings = get_settings()
     if settings.auth_mode == "virtual_keys":
         get_virtual_key_store()
@@ -129,7 +138,25 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
                 "virtual_keys_unpeppered",
                 hint="set NEXUS_KEY_HASH_PEPPER so a copy of the key store cannot verify keys",
             )
-    yield
+    alerts = get_budget_alerts()
+    if alerts is not None:
+        if settings.auth_mode != "virtual_keys":
+            _logger.warning(
+                "budget_alerts_without_virtual_keys",
+                hint="budget alerts watch virtual keys: set NEXUS_AUTH_MODE=virtual_keys",
+            )
+        if alerts.dispatcher is not None:
+            alerts.dispatcher.start()
+    elif settings.budget_alert_webhook_urls:
+        _logger.warning(
+            "budget_alert_webhooks_unused",
+            hint="set NEXUS_BUDGET_ALERTS_ENABLED=true to send budget alerts",
+        )
+    try:
+        yield
+    finally:
+        if alerts is not None and alerts.dispatcher is not None:
+            alerts.dispatcher.stop()
 
 
 configure_logging()
@@ -167,7 +194,9 @@ def get_router() -> NexusRouter:
     Returns:
         Nexus router.
     """
-    return NexusRouter(get_settings(), get_adapter_registry())
+    return NexusRouter(
+        get_settings(), get_adapter_registry(), key_spend_listener=get_budget_alerts()
+    )
 
 
 @lru_cache(maxsize=1)
@@ -246,6 +275,75 @@ def get_virtual_key_store() -> VirtualKeyStore:
     )
 
 
+def budget_alert_webhook_config(settings: RouterSettings) -> WebhookConfig:
+    """Return the webhook delivery configuration of the settings.
+
+    Args:
+        settings: Router settings (validated, so URLs and the secret are well formed).
+
+    Returns:
+        Webhook destinations, signing key, timeout, and retry policy.
+    """
+    secret = settings.budget_alert_webhook_secret
+    return WebhookConfig(
+        urls=tuple(settings.budget_alert_webhook_urls),
+        secret=None if secret is None else parse_webhook_secret(secret.get_secret_value()),
+        timeout_seconds=settings.budget_alert_timeout_seconds,
+        max_attempts=settings.budget_alert_max_attempts,
+        retry_base_seconds=settings.budget_alert_retry_base_seconds,
+        retry_max_seconds=settings.budget_alert_retry_max_seconds,
+        allow_insecure_http=settings.budget_alert_allow_insecure_http,
+        allow_private_targets=settings.budget_alert_allow_private_targets,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_budget_alert_store() -> BudgetAlertStore:
+    """Return the budget alert store, kept in the virtual-key database.
+
+    Returns:
+        Alert store at ``NEXUS_VIRTUAL_KEYS_PATH``.
+    """
+    return BudgetAlertStore(get_settings().virtual_keys_path)
+
+
+@lru_cache(maxsize=1)
+def get_budget_alerts() -> BudgetAlertService | None:
+    """Return the budget alert service, or ``None`` while budget alerts are off.
+
+    Returns:
+        The service (with its background webhook dispatcher) when
+        ``NEXUS_BUDGET_ALERTS_ENABLED`` is true.
+    """
+    settings = get_settings()
+    if not settings.budget_alerts_enabled:
+        return None
+    config = budget_alert_webhook_config(settings)
+    store = get_budget_alert_store()
+    return BudgetAlertService(
+        store=store,
+        keys=get_virtual_key_store(),
+        ledger=get_spend_ledger(),
+        config=config,
+        default_thresholds=settings.budget_alert_default_thresholds,
+        dispatcher=WebhookDispatcher(store, config),
+        audit=AuditLog(settings.audit_log_path).append_event,
+    )
+
+
+def get_alert_admin() -> AlertAdmin:
+    """Return the budget alert admin service behind the alert endpoints.
+
+    Returns:
+        Alert admin service.
+    """
+    return AlertAdmin(
+        keys=get_virtual_key_store(),
+        store=get_budget_alert_store(),
+        service=get_budget_alerts(),
+    )
+
+
 @lru_cache(maxsize=1)
 def get_key_rate_limiter() -> KeyRateLimiter:
     """Return the per-virtual-key RPM limiter.
@@ -272,6 +370,7 @@ def get_key_gate() -> KeyGate:
         ledger=router.spend_ledger,
         catalog=router.model_catalog,
         rate_limiter=get_key_rate_limiter(),
+        alerts=get_budget_alerts(),
     )
 
 
@@ -285,6 +384,7 @@ def get_key_admin() -> KeyAdmin:
         store=get_virtual_key_store(),
         ledger=get_spend_ledger(),
         catalog=get_router().model_catalog,
+        default_alert_thresholds=get_settings().budget_alert_default_thresholds,
     )
 
 
@@ -1658,3 +1758,52 @@ def key_info(request: Request) -> JSONResponse:
     except GatewayError as error:
         return _openai_error(error)
     return JSONResponse(content=key.model_dump(mode="json"))
+
+
+@app.get(KEY_ALERTS_PATH, response_model=None, dependencies=[Depends(_require_master_key)])
+def list_key_alerts(
+    key_id: str,
+    limit: Annotated[int, Query(ge=1, le=keys_api.MAX_PAGE_SIZE)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    event_type: Annotated[AlertEventType | None, Query(alias="type")] = None,
+) -> JSONResponse:
+    """List a key's budget alerts, newest first, with webhook delivery status (master key only).
+
+    Args:
+        key_id: Virtual key id (revoked keys included).
+        limit: Page size (1-100).
+        offset: Number of alerts to skip.
+        event_type: Only alerts of this type (``type`` query parameter).
+
+    Returns:
+        An OpenAI-style ``list`` page of ``budget_alert`` objects, or an OpenAI-style 404.
+    """
+    try:
+        page = get_alert_admin().history(key_id, limit=limit, offset=offset, event_type=event_type)
+    except GatewayError as error:
+        return _openai_error(error)
+    return JSONResponse(content=page.model_dump(mode="json"))
+
+
+@app.post(ALERTS_TEST_PATH, response_model=None, dependencies=[Depends(_require_master_key)])
+def send_test_alert() -> JSONResponse:
+    """Send one signed ``budget.test`` event to every webhook destination (master key only).
+
+    The attempt is synchronous and never retried or recorded, so a receiver can
+    be checked before real alerts depend on it.
+
+    Returns:
+        The event id, its payload, and each destination's outcome, or an
+        OpenAI-style 400 when budget alerts are off or have no destination.
+    """
+    try:
+        result = get_alert_admin().send_test()
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info(
+        "budget_alert_test",
+        event_id=result.id,
+        delivered=sum(delivery.delivered for delivery in result.deliveries),
+        destinations=len(result.deliveries),
+    )
+    return JSONResponse(content=result.model_dump(mode="json"))
