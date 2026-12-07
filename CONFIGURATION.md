@@ -933,58 +933,31 @@ NEXUS_TIER_ECONOMY_RPM=120
 
 ## Per-Request Strategy Selection
 
-Set `X-Router-Strategy` to one of:
+Send `X-Router-Strategy` on a request to override `NEXUS_DEFAULT_STRATEGY`
+(`rule-based` by default). The response reports the policy that ran and why it
+chose the model. Start with the distinction that matters for your workload:
 
-- `rule-based`
-- `classifier`
-- `cost-optimal`
-- `latency-aware`
-- `reliability-aware`
-- `weighted-blend`
-- `budget-aware`
-- `sticky-session`
-- `value`
-- `canary`
-- `latency-budget`
-- `complexity-tier`
-- `round-robin`
-- `cascade`
-- `epsilon-greedy`
-- `adaptive-exploration`
-- `geo-region`
-- `region-tier-affinity`
-- `token-budget`
-- `slo-aware`
-- `semantic-cache`
-- `least-busy`
-- `prompt-prefix-cache`
-- `concurrency-cap`
-- `soft-rate-limit`
-- `cost-latency-pareto`
-- `token-bucket-burst`
-- `model-tier-rate-limit`
-- `failover-priority`
-- `provider-health-score-blend`
-- `health-cost-latency`
-- `embedding-cache-key-namespace`
-- `circuit-breaker-half-open-probe`
-- `provider-quota-fair-share`
-- `adaptive-timeout-hedge`
-- `token-bucket-tenant`
-- `region-carbon-blend`
-- `provider-weight-decay`
-- `retry-after-respect`
-- `latency-slope-shed`
-- `provider-hourly-cost-ceiling`
-- `quality-weighted-sticky`
-- `provider-cold-start-bias`
-- `tenant-fair-queue`
-- `sticky-region-drain`
-- `provider-canary-shadow-split`
-- `feedback-aware`
-- `ab`
+| If you need to… | Try |
+| --- | --- |
+| Route by task | `rule-based` uses domain and complexity rules. `classifier` chooses from classifier signals; `complexity-tier` buys the cheapest model meeting the inferred quality target. |
+| Control spend | `cost-optimal` minimizes cost above a quality floor; `budget-aware` maximizes quality under a per-request ceiling. `value` ranks quality per dollar. |
+| Trade speed against quality | `latency-aware` penalizes high rolling p95s. `latency-budget` picks for quality within a latency SLA; `weighted-blend` lets you weight quality, cost and latency. |
+| Spread load or recover from failure | `round-robin` spreads request IDs across eligible providers; `reliability-aware` favors closed circuits. [Failover priority](docs/guides/FAILOVER_PRIORITY_GUIDE.md) uses an explicit preference order. |
+| Learn from ratings | [Feedback-aware routing](docs/guides/FEEDBACK_LOOP_GUIDE.md) uses the caller's feedback; it starts from the rule-based policy until enough samples exist. |
 
-If the header is absent, Nexus uses `NEXUS_DEFAULT_STRATEGY`.
+For the complete set of accepted header values in your installed version,
+query [`RoutingStrategyName`](src/router/schemas.py) rather than a snapshot:
+
+```bash
+python -c 'from router.schemas import RoutingStrategyName; print("\n".join(s.value for s in RoutingStrategyName))'
+```
+
+The [implementations](src/router/strategies.py) explain how each policy chooses
+an ordered set of candidates. The [strategy guides](docs/guides/) cover
+individual policies, including
+[token budgets](docs/guides/TOKEN_BUDGET_GUIDE.md),
+[prompt caching](docs/guides/PROMPT_CACHING_PREFER_GUIDE.md) and
+[deadlines](docs/guides/DEADLINE_AWARE_PICK_GUIDE.md).
 
 ## Built-In Model Catalog
 
@@ -1862,45 +1835,7 @@ NEXUS_TIER_ECONOMY_RPM=120
 
 ## Per-Request Strategy Selection
 
-Set `X-Router-Strategy` to one of:
-
-- `rule-based`
-- `classifier`
-- `cost-optimal`
-- `latency-aware`
-- `reliability-aware`
-- `weighted-blend`
-- `budget-aware`
-- `sticky-session`
-- `value`
-- `canary`
-- `latency-budget`
-- `complexity-tier`
-- `round-robin`
-- `cascade`
-- `epsilon-greedy`
-- `adaptive-exploration`
-- `geo-region`
-- `region-tier-affinity`
-- `token-budget`
-- `slo-aware`
-- `semantic-cache`
-- `least-busy`
-- `prompt-prefix-cache`
-- `concurrency-cap`
-- `soft-rate-limit`
-- `cost-latency-pareto`
-- `token-bucket-burst`
-- `model-tier-rate-limit`
-- `failover-priority`
-- `provider-health-score-blend`
-- `health-cost-latency`
-- `embedding-cache-key-namespace`
-- `circuit-breaker-half-open-probe`
-- `feedback-aware`
-- `ab`
-
-If the header is absent, Nexus uses `NEXUS_DEFAULT_STRATEGY`.
+See the [strategy picker and complete list command](#per-request-strategy-selection).
 
 ## Built-In Model Catalog
 

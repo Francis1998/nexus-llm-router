@@ -215,7 +215,7 @@ rebuilds the same `tool_calls` from the chunks (see [Streaming](#streaming)).
 Tool calling uses the standard OpenAI Chat Completions fields on
 `POST /v1/chat/completions`. Every other request field, header
 (`X-Router-Strategy`, `X-Tenant-Id`, `Idempotency-Key`), and response field
-works as for text-only requests (see the [README](../../README.md#core-gateway)).
+works as for text-only requests (see the [API surface](../../ARCHITECTURE.md#api-surface)).
 
 ### Request fields
 

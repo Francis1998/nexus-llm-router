@@ -4,6 +4,8 @@ import re
 import struct
 from pathlib import Path
 
+from PIL import Image
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MIN_WIDTH = 200
 MIN_HEIGHT = 100
@@ -45,6 +47,7 @@ def test_markdown_gif_scan_finds_embedded_demos() -> None:
     """The scanner must see README and guide embeds, so the checks below are not vacuous."""
     references = _referenced_gifs()
     assert REPO_ROOT / "assets" / "demo.gif" in references
+    assert "README.md" in references[REPO_ROOT / "assets/demo/support-budget.gif"]
     assert any(
         source.startswith("docs/guides/") for sources in references.values() for source in sources
     )
@@ -61,13 +64,21 @@ def test_referenced_demo_gifs_exist() -> None:
 
 
 def test_referenced_demo_gifs_are_real_animations() -> None:
-    """Embedded GIFs must be valid, at least 200x100 px, and at least 2 KB."""
+    """Check embedded GIFs, and ensure the homepage recordings decode as animations."""
+    references = _referenced_gifs()
     placeholders = sorted(
         f"{gif.relative_to(REPO_ROOT).as_posix()}: {reason}"
-        for gif in _referenced_gifs()
+        for gif in references
         if gif.is_file() and (reason := _placeholder_reason(gif)) is not None
     )
     assert not placeholders, "placeholder demo GIFs:\n" + "\n".join(placeholders)
+    for gif, sources in references.items():
+        if "README.md" in sources:
+            with Image.open(gif) as recording:
+                assert recording.n_frames > 1, f"{gif.name} is a still image"
+                for frame in range(recording.n_frames):
+                    recording.seek(frame)
+                    recording.load()
 
 
 def test_asset_gifs_are_not_placeholders() -> None:

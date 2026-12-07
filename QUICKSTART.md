@@ -70,8 +70,7 @@ curl -s http://localhost:8000/v1/messages \
 For SDK calls, streaming and supported fields, see the [OpenAI SDK
 example](docs/guides/RESPONSES_API_GUIDE.md#official-openai-python-sdk) and
 [Anthropic Messages guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md).
-To opt into networked inference instead, stop the mock server, configure your own
-provider keys, and [run the live gateway](README.md#run-with-real-providers).
+To opt into networked inference instead, [run the live gateway](#run-with-real-providers).
 
 Rate an answer, then let feedback steer routing (`router.request_id` comes from
 the chat completion; send the same API key and `X-Tenant-Id` as that request):
@@ -133,3 +132,22 @@ ruff check src/ tests/ scripts/
 mypy src/
 pytest tests/ -v
 ```
+
+## Run with real providers
+
+Stop the mock server on port 8000. Create `.env` from [`.env.example`](.env.example)
+if you don't have one, then set the credentials for the providers you intend to use.
+
+```bash
+PYTHONPATH=src uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+This server uses the live adapters and can incur charges. `GET /health` checks
+for configured credentials, not a successful upstream request. Read the
+[provider settings](CONFIGURATION.md#provider-credentials) and
+[access controls](SAFETY.md#virtual-keys) before exposing it beyond loopback.
+
+For the local monitoring stack, `docker compose up --build` also starts
+Prometheus (port 9090) and Grafana (3000) alongside the router (8000). Review
+the [Compose file](docker-compose.yml) before use: the published ports and
+anonymous Grafana admin access are intended for local development.

@@ -73,12 +73,12 @@ def test_adapter_cost_estimates_match_catalog_priors() -> None:
         )
 
 
-def test_readme_documents_current_domain_routing_models() -> None:
-    """README domain-routing copy must reference current frontier models."""
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "Claude Opus 5.5" in readme
-    assert "GPT-6.2 Astra" in readme
-    assert "GPT-4o" not in readme
+def test_use_cases_document_current_domain_routing_models() -> None:
+    """Keep the domain-routing examples linked from the homepage current."""
+    guide = (REPO_ROOT / "docs/guides/USE_CASES.md").read_text(encoding="utf-8")
+    assert "Claude Opus 5.5" in guide and f'"model": "{ANTHROPIC_SAFETY_MODEL}"' in guide
+    assert "GPT-6.2 Astra" in guide and f'"model": "{OPENAI_FRONTIER_MODEL}"' in guide
+    assert "GPT-4o" not in guide
 
 
 def test_demo_gif_script_uses_current_model_ids() -> None:

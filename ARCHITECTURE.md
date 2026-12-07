@@ -2,6 +2,17 @@
 
 Nexus is an opinionated AI infrastructure component built around `Observe -> Decide -> Act`.
 
+```mermaid
+flowchart LR
+    client["SDK / HTTP client"] --> gateway["FastAPI gateway"]
+    gateway --> observe["Analyze domain, complexity and token estimate"]
+    observe --> decide["Choose model and fallback chain"]
+    decide --> act["Check budget and circuit; dispatch adapter"]
+    act --> upstream["OpenAI / Anthropic / Google / Moonshot"]
+    upstream --> settled["Settle completion: spend, audit, feedback index"]
+    settled -.->|"caller ratings, feedback-aware policy"| decide
+```
+
 ## Request Lifecycle
 
 ```text

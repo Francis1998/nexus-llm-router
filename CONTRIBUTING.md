@@ -23,6 +23,9 @@ mypy src/
 pytest tests/ -v
 ```
 
+The suite has **2,279 test functions** before parametrization. See the
+[CI workflow](.github/workflows/ci.yml) for the supported Python matrix.
+
 ## Coding Standards
 
 - Python 3.11+
@@ -47,11 +50,15 @@ Offline advisor and guard modules live in `src/safety/`, each with a guide in
   plus a row in its index table. Do not add advisor entries to `README.md`; the
   README stays focused on the product overview.
 - Reference GIFs from `docs/` as `../assets/demo/<name>.gif`.
-- Describe the current model stack from the README's
-  [Current Model Stack](README.md#current-model-stack) table instead of
+- Describe the current model stack from the
+  [model catalog](docs/guides/MODELS_API_GUIDE.md#what-is-listed) instead of
   hard-coding older model names.
 
 ## Re-rendering a Strategy Demo
+
+For the README's HTTP recording, follow the
+[support desk recording recipe](docs/guides/SUPPORT_DESK_DEMO.md#record-the-terminal-demo).
+It captures stdout; do not type an example transcript by hand.
 
 Strategy guides embed GIFs that `scripts/render_strategy_demos.py` renders from
 real routing decisions: the in-process app with mock providers (no network, no

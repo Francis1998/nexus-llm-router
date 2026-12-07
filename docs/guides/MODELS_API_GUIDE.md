@@ -127,13 +127,48 @@ Unknown IDs return the OpenAI error envelope, so SDKs raise `NotFoundError`:
 
 ## What is listed
 
-Only the routable catalog: the nine defaults in the README's
-[Current Model Stack](../../README.md#current-model-stack) (including GPT-6.2 Sol
-and Gemini 4 Neon), or your custom catalog. Models that the adapters can price
-but that are not in the catalog (such as `gpt-6.1-terra`, `claude-sonnet-5-5`, or
-the superseded `gpt-6-astra` and `gpt-6.1-sol`) are not listed; add them to the
-catalog to make them routable and pinnable. The endpoints need no API key and
-do not call providers.
+`GET /v1/models` lists the routable catalog without calling a provider. In
+`open` mode no key is needed; with virtual-key enforcement the caller must
+authenticate and sees only the models it is allowed to use.
+
+These are the [built-in defaults](../../src/router/config.py), with standard
+list prices as of 2026-12-06 in USD per million input / output tokens:
+
+| Role | Model ID | Input / output | Context window |
+| --- | --- | --- | --- |
+| OpenAI frontier | `gpt-6.2-astra` | $8 / $40 | 1,050,000 |
+| OpenAI balanced | `gpt-6-luna` | $0.10 / $0.50 | 1,050,000 |
+| Anthropic medical/legal | `claude-opus-5-5` | $4 / $20 | 1,000,000 |
+| Anthropic fast | `claude-haiku-5-5` | $0.10 / $0.50 | 1,000,000 |
+| Google pro (paid tier) | `gemini-4-carbon` | $4 / $20 | 1,048,576 |
+| Google flash | `gemini-3.8-flash` | $0.75 / $3.75 | 1,048,576 |
+| Moonshot | `kimi-k3.1-pro` | $2 / $10 | 1,048,576 |
+| OpenAI everyday | `gpt-6.2-sol` | $2 / $10 | 1,050,000 |
+| Google frontier (paid tier) | `gemini-4-neon` | $3 / $15 | 1,048,576 |
+
+GPT-6.x accepts at most 922,000 input tokens and bills at 2× input / 1.5×
+output above 272,000 input tokens. Haiku's rates become $0.50 / $2.50 above
+100,000 input tokens. Use the endpoint for the running catalog's limits and
+effective rates; see [dated prices](../../CONFIGURATION.md#dated-list-prices)
+for changes such as Gemini Flash's. The
+[configuration reference](../../CONFIGURATION.md#built-in-model-catalog)
+covers custom catalogs, deprecated IDs and additional models the adapters
+can price but won't list or route until you add them.
+
+Provider sources for this snapshot:
+
+- OpenAI: [model catalog](https://developers.openai.com/api/docs/models),
+  [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra),
+  [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) and
+  [migration guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra).
+- Anthropic: [models](https://platform.claude.com/docs/en/models/overview) and
+  [retirement schedule](https://platform.claude.com/docs/en/about-claude/model-deprecations).
+- Google: [models](https://aistudio.google.com/docs/models),
+  [Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon),
+  [pricing](https://aistudio.google.com/docs/pricing),
+  [changelog](https://aistudio.google.com/docs/changelog) and
+  [deprecations](https://aistudio.google.com/docs/deprecations).
+- Moonshot: [Kimi pricing](https://platform.kimi.ai/docs/pricing/chat).
 
 ## Nexus vs LiteLLM vs OpenRouter
 

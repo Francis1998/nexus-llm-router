@@ -5,7 +5,7 @@ escalation, and a retry that doesn't bill twice. Would there still be enough
 budget to ask for a long draft? The gateway makes that decision; the demo
 records what a client actually received.
 
-Follow the [README quickstart](../../README.md#60-second-quickstart), or, from an
+Follow the [README quickstart](../../README.md#run-the-support-desk-demo), or, from an
 installed checkout, run `python scripts/support_budget_demo.py --output demo-runs/support`.
 The script brings up Uvicorn on a private loopback port, sends four
 `POST /v1/chat/completions` requests and one `GET /v1/spend`, then stops the
@@ -65,6 +65,33 @@ Want the evidence without installing? Open a successful [CI
 run](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 for this version and download **support-budget-evidence** from its artifacts.
 It contains the client receipt and the two audit records, not a database or credentials.
+
+## Record the terminal demo
+
+The [README recording](../../assets/demo/support-budget.gif) shows stdout from
+the public command followed by a count of the audit rows it wrote. Only the
+shell prompts and terminal window are drawn; the renderer doesn't supply any
+answers, prices or IDs.
+
+From the root of a fresh checkout with `.[dev]` installed and its virtual
+environment active, run the following. `demo-runs/support` must not exist.
+
+```bash
+mkdir -p demo-runs
+(
+  printf '%s\n' '$ python scripts/support_budget_demo.py --output demo-runs/support'
+  python scripts/support_budget_demo.py --output demo-runs/support || exit 1
+  printf '%s\n' '$ wc -l < demo-runs/support/migrations/audit-log.jsonl'
+  wc -l < demo-runs/support/migrations/audit-log.jsonl
+) > demo-runs/support-session.txt &&
+  python scripts/render_transcript_gif.py demo-runs/support-session.txt \
+    assets/demo/support-budget.gif --title 'Nexus | Support desk | Mock providers' \
+    --width 930 --rows 10 --type-steps 3 --font-size 20
+```
+
+`demo-runs/support-session.txt` is the plain-text recording. Its six demo
+output lines should match the [text under the animation](../../README.md#run-the-support-desk-demo).
+Request IDs and timing stay in the receipt and audit log, not in the animation.
 
 ## What this run does not verify
 

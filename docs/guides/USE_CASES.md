@@ -109,9 +109,8 @@ What to notice:
 - Spend is attributed to `key_15b184c4c9b35a2f`, a non-reversible fingerprint of
   the API key; the raw `sk-demo-support` key is never stored or echoed.
 - Recorded `cost_usd` comes from the provider adapter. The mock adapter bills a
-  flat $0.001 per 1K tokens; real adapters bill the list prices in the README's
-  [Current Model Stack](../../README.md#current-model-stack) table, including
-  long-prompt tiers.
+  flat $0.001 per 1K tokens. For live adapters, see the
+  [catalog prices and long-prompt tiers](MODELS_API_GUIDE.md#what-is-listed).
 - `NEXUS_BUDGET_CAP_USD` (default `25`) is an in-memory spend cap per user: the
   request's `user` field, otherwise the API key fingerprint. Before dispatch, a
   candidate whose estimate would exceed the remaining budget is skipped, so a
