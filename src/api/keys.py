@@ -294,7 +294,7 @@ def key_spend(
     """
     window = budget_window(key.budget_duration, now)
     total, count = ledger.key_spend(key.key_id)
-    spend = ledger.key_spend(key.key_id, since=window[0])[0] if window else total
+    spend = ledger.key_spend(key.key_id, since=window[0], until=window[1])[0] if window else total
     remaining = max(key.max_budget_usd - spend, 0.0) if key.has_budget else None
     upcoming = next_threshold(spend, max_budget_usd=key.max_budget_usd, thresholds=thresholds)
     return KeySpend(
@@ -552,7 +552,12 @@ class KeyGate:
             return None
         now = self._clock()
         window = budget_window(key.budget_duration, now)
-        spent = self._ledger.key_spend(key.key_id, since=window[0] if window else None)[0]
+        # Both bounds: spend already written in the next window never counts against this one.
+        spent = self._ledger.key_spend(
+            key.key_id,
+            since=window[0] if window else None,
+            until=window[1] if window else None,
+        )[0]
         remaining = key.max_budget_usd - spent
         if remaining <= 0:
             if self._alerts is not None:

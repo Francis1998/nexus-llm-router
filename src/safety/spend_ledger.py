@@ -104,6 +104,9 @@ class SpendLedger:
                 "CREATE INDEX IF NOT EXISTS idx_spend_api_key "
                 "ON spend_events(api_key_id, recorded_at)"
             )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_spend_recorded_at ON spend_events(recorded_at)"
+            )
             connection.commit()
 
     def record(
@@ -328,3 +331,22 @@ class SpendLedger:
                 ),
             ).fetchone()
         return float(row[0]), int(row[1])
+
+    def key_activity(self, *, since: float, until: float | None = None) -> list[tuple[str, float]]:
+        """Return every API key with spend in ``[since, until)`` and its latest record time.
+
+        Args:
+            since: Unix timestamp lower bound (inclusive).
+            until: Optional unix timestamp upper bound (exclusive).
+
+        Returns:
+            ``(api_key_id, latest recorded_at)`` pairs.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT api_key_id, MAX(recorded_at) FROM spend_events "
+                "WHERE api_key_id IS NOT NULL AND recorded_at >= ? AND recorded_at < ? "
+                "GROUP BY api_key_id",
+                (float(since), float("inf") if until is None else float(until)),
+            ).fetchall()
+        return [(str(row[0]), float(row[1])) for row in rows]
