@@ -88,3 +88,44 @@ def test_rate_limiter_rejects_empty_bucket() -> None:
     limiter.assert_allowed("key-a")
     with pytest.raises(RateLimitExceededError):
         limiter.assert_allowed("key-a")
+
+
+def test_pii_scrubber_does_not_forward_duplicate_json_keys_verbatim() -> None:
+    """A repeated key must not hide an earlier value from leaf-by-leaf scrubbing.
+
+    ``json.loads`` keeps the last value, so ``{"email": "<escaped email>", "email":
+    "safe"}`` looked clean and was returned verbatim, escaped email included.
+    """
+    scrubber = PiiScrubber(enabled=True)
+    document = '{"email": "alice\\u0040example.com", "email": "safe"}'
+
+    scrubbed = scrubber.scrub_json_text(document)
+
+    assert "alice" not in scrubbed
+    assert scrubbed == '{"email": "safe"}'
+
+
+def test_pii_scrubber_redacts_json_escaped_at_signs_in_text() -> None:
+    """Text that embeds JSON (several tool-result blocks joined) can escape ``@``."""
+    scrubber = PiiScrubber(enabled=True)
+
+    scrubbed = scrubber.scrub_text('Error: {"email": "alice\\u0040example.com"}\nsee logs')
+
+    assert scrubbed == 'Error: {"email": "[REDACTED_EMAIL]"}\nsee logs'
+
+
+def test_pii_scrubber_keeps_json_number_literals_when_it_redacts() -> None:
+    """Re-encoding a scrubbed document must not turn ``1e999`` into ``Infinity`` (not JSON)
+    or round high-precision decimals."""
+    scrubber = PiiScrubber(enabled=True)
+    document = (
+        '{"email": "alice@example.com", "amount": 1e999, '
+        '"rate": 0.1000000000000000055511151231257827, "count": 12345678901234567890}'
+    )
+
+    scrubbed = scrubber.scrub_json_text(document)
+
+    assert scrubbed == (
+        '{"email": "[REDACTED_EMAIL]", "amount": 1e999, '
+        '"rate": 0.1000000000000000055511151231257827, "count": 12345678901234567890}'
+    )

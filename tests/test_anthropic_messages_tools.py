@@ -1534,3 +1534,50 @@ def test_mock_answers_tool_results_followed_by_text_in_the_same_user_turn(
     for message in (plain, reminded):
         assert message["stop_reason"] == "end_turn", message
         assert message["content"][0]["text"].endswith('get_weather returned {"temp_c": 18}')
+
+
+def test_multi_block_error_results_are_pii_scrubbed(gateway: GatewayFactory) -> None:
+    """Several text blocks are joined, so an escaped email inside one of them is caught as text."""
+    gw = gateway(enable_pii_scrubbing=True)
+    blocks = [
+        {"type": "text", "text": '{"email": "alice\\u0040example.com"}'},
+        {"type": "text", "text": "see logs"},
+    ]
+
+    response = gw.create(
+        _body(messages=_loop(_tool_result("toolu_1", content=blocks, is_error=True)))
+    )
+
+    assert response.status_code == 200, response.text
+    [(sent, _)] = [seen for adapter in gw.adapters.values() for seen in adapter.seen]
+    assert sent[-1].content == 'Error: {"email": "[REDACTED_EMAIL]"}\nsee logs'
+
+
+def test_cached_answers_cut_by_a_stop_sequence_are_served(gateway: GatewayFactory) -> None:
+    """A cached call with broken arguments is still servable when a stop sequence cuts the text
+    before it, because that answer renders without the call."""
+    gw = gateway(calls=1, cache=True)
+    headers = {"Authorization": "Bearer sk-shared-cache"}
+    chat_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": WEATHER_TOOL["description"],
+            "parameters": WEATHER_SCHEMA,
+        },
+    }
+    for adapter in gw.adapters.values():
+        adapter.arguments = '{"city": "Pa'
+    chat = gw.client.post(
+        "/v1/chat/completions",
+        json={"model": "auto", "max_tokens": 256, "messages": [QUESTION], "tools": [chat_tool]},
+        headers=headers,
+    )
+    assert chat.status_code == 200, chat.text
+
+    message = gw.create(_body(stop_sequences=["check"]), **headers)
+
+    assert message.status_code == 200, message.text
+    assert message.json()["content"] == [{"type": "text", "text": "Let me "}]
+    assert message.json()["stop_reason"] == "stop_sequence"
+    assert gw.provider_calls == 1
