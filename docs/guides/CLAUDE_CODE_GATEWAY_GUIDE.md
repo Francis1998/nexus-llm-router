@@ -311,7 +311,7 @@ Everything not listed here (headers, `system`, `stop_sequences`, `metadata`,
 | Field | Type | Rules |
 | --- | --- | --- |
 | `tools` | array of client tools | At most **128**; an empty list counts as no tools. Names must be unique. |
-| `tools[].type` | `"custom"` (default) | Any other value is a server tool (`web_search_*`, `code_execution_*`, `computer_*`, `bash_*`, `text_editor_*`, `memory_*`, `tool_search_*`, `mcp_toolset`, ...): 400. |
+| `tools[].type` | `"custom"` (default; `null` or omitted means the same) | Any other value is a server tool (`web_search_*`, `code_execution_*`, `computer_*`, `bash_*`, `text_editor_*`, `memory_*`, `tool_search_*`, `mcp_toolset`, ...): 400. |
 | `tools[].name` | string | Required; must match `^[a-zA-Z0-9_-]{1,64}$` (the rule every provider accepts). |
 | `tools[].description` | string | Optional; forwarded to every provider. |
 | `tools[].input_schema` | JSON Schema object | Required; `"type": "object"`. Forwarded as the function parameters. |
