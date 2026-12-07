@@ -37,6 +37,7 @@ from api.schemas import (
 from router.engine import RoutingFailedError
 from router.schemas import (
     MIN_TOOL_OUTPUT_TOKENS,
+    TOOL_ERROR_PREFIX,
     TOOL_NAME_PATTERN,
     ChatMessage,
     FinishReason,
@@ -63,8 +64,6 @@ _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
 _TOOL_CHANGE_BLOCK_TYPES = ("tool_addition", "tool_removal")
 _TOOL_NAME = re.compile(TOOL_NAME_PATTERN)
-TOOL_ERROR_PREFIX = "Error: "
-"""Prefix marking a ``tool_result`` sent with ``is_error: true`` (the router format has no flag)."""
 
 
 def is_messages_path(path: str) -> bool:

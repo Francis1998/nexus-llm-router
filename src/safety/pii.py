@@ -4,7 +4,7 @@ import json
 import re
 from typing import Protocol
 
-from router.schemas import ChatMessage, ToolCall
+from router.schemas import TOOL_ERROR_PREFIX, ChatMessage, ToolCall
 
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 # A leading ``\b`` cannot match before a ``(`` or ``+`` (non-word characters), so
@@ -53,8 +53,10 @@ class PiiScrubber:
         """Scrub message text, tool results, and tool-call arguments.
 
         Tool results (``tool`` message content) and tool-call arguments go
-        through :meth:`scrub_json_text`, so JSON stays valid JSON. Tool-call ids
-        and function names are kept, so calls still pair with their results.
+        through :meth:`scrub_json_text`, so JSON stays valid JSON; a result
+        marked as failed keeps its ``TOOL_ERROR_PREFIX`` and the rest is
+        scrubbed the same way. Tool-call ids and function names are kept, so
+        calls still pair with their results.
 
         Args:
             messages: Original chat messages.
@@ -68,7 +70,7 @@ class PiiScrubber:
         for message in messages:
             update: dict[str, object] = {
                 "content": (
-                    self.scrub_json_text(message.content)
+                    self._scrub_tool_result(message.content)
                     if message.role == "tool"
                     else self.scrub_text(message.content)
                 )
@@ -102,6 +104,12 @@ class PiiScrubber:
         if scrubbed == decoded:
             return text
         return json.dumps(scrubbed, ensure_ascii=False)
+
+    def _scrub_tool_result(self, content: str) -> str:
+        """Scrub a tool result; a failed result's prefix is kept and the rest scrubbed as JSON."""
+        if content.startswith(TOOL_ERROR_PREFIX):
+            return TOOL_ERROR_PREFIX + self.scrub_json_text(content[len(TOOL_ERROR_PREFIX) :])
+        return self.scrub_json_text(content)
 
     def _scrub_tool_call(self, call: ToolCall) -> ToolCall:
         """Return ``call`` with its JSON arguments scrubbed."""

@@ -170,6 +170,13 @@ TOOL_NAME_PATTERN = r"^[a-zA-Z0-9_-]{1,64}$"
 MAX_TOOLS = 128
 """Most tools one request may offer (OpenAI's documented limit)."""
 
+TOOL_ERROR_PREFIX = "Error: "
+"""Prefix of a tool result the client marked as failed (Anthropic ``tool_result.is_error``).
+
+The router's tool-result format (OpenAI's ``role: "tool"``) has no error flag;
+the PII scrubber scrubs what follows the prefix as the original result.
+"""
+
 MIN_TOOL_OUTPUT_TOKENS = 16
 """Smallest ``max_tokens`` of a request that uses tools.
 
