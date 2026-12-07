@@ -1233,7 +1233,7 @@ async def _route_message(
         router_request,
         temperature=1.0 if payload.temperature is None else payload.temperature,
         tenant=caller.cache_namespace,
-        cacheable=anthropic_messages.decodable_tool_calls,
+        cacheable=lambda response: anthropic_messages.renders(response, stop_sequences),
     )
     message = anthropic_messages.complete_message(message_id, router_response, stop_sequences)
     body = message.model_dump(mode="json")

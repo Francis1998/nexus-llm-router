@@ -714,6 +714,24 @@ def complete_message(
     )
 
 
+def renders(router_response: RouterResponse, stop_sequences: Sequence[str]) -> bool:
+    """Return whether :func:`complete_message` can render ``router_response``.
+
+    A stop sequence in the text drops the answer's calls, so an answer whose
+    text matches one renders whatever its calls' arguments are; otherwise every
+    call must be decodable (:func:`decodable_tool_calls`).
+
+    Args:
+        router_response: Routed completion, possibly from the response cache.
+        stop_sequences: The request's ``stop_sequences``.
+
+    Returns:
+        ``True`` when rendering it raises no ``invalid_tool_arguments`` error.
+    """
+    _, matched = apply_stop_sequences(router_response.content, stop_sequences)
+    return matched is not None or decodable_tool_calls(router_response)
+
+
 def decodable_tool_calls(router_response: RouterResponse) -> bool:
     """Return whether every tool call of a routed answer can become a ``tool_use`` block.
 
