@@ -1383,3 +1383,154 @@ def test_long_runs_of_system_messages_are_checked_in_linear_time(gateway: Gatewa
         response, 400, "invalid_request_error"
     )
     assert elapsed < 2.0, f"validation took {elapsed:.2f}s"
+
+
+# --- Post-merge review of #371: content lists, PII, arguments, cache, cost, mock -----------------
+
+
+@pytest.mark.parametrize("member", ["", "Paris?"])
+def test_strings_inside_content_block_lists_are_a_400(gateway: GatewayFactory, member: str) -> None:
+    """A content list holds block objects; a bare string member is refused, as before."""
+    gw = gateway()
+
+    message = _error(
+        gw.create(_body(messages=[{"role": "user", "content": [member]}])),
+        400,
+        "invalid_request_error",
+    )
+
+    assert message == "messages.0.content.0: Input should be a valid content block object"
+    assert gw.provider_calls == 0
+
+
+def test_error_results_with_json_are_pii_scrubbed_leaf_by_leaf(gateway: GatewayFactory) -> None:
+    """``is_error`` must not hide a JSON result from the scrubber: JSON-escaped PII is redacted."""
+    gw = gateway(enable_pii_scrubbing=True)
+    escaped = '{"email": "alice\\u0040example.com"}'
+
+    response = gw.create(
+        _body(messages=_loop(_tool_result("toolu_1", content=escaped, is_error=True)))
+    )
+
+    assert response.status_code == 200, response.text
+    [(sent, _)] = [seen for adapter in gw.adapters.values() for seen in adapter.seen]
+    assert sent[-1].role == "tool"
+    assert sent[-1].content == 'Error: {"email": "[REDACTED_EMAIL]"}'
+
+
+@pytest.mark.parametrize("arguments", ['{"city": NaN}', '{"city": 1e999}', '{"city": -Infinity}'])
+@pytest.mark.parametrize("stream", [False, True])
+def test_non_finite_tool_arguments_are_a_502(
+    gateway: GatewayFactory, arguments: str, stream: bool
+) -> None:
+    """``NaN`` / ``Infinity`` / overflowing numbers are not JSON: never a ``tool_use`` input."""
+    gw = gateway(calls=1)
+    for adapter in gw.adapters.values():
+        adapter.arguments = arguments
+
+    response = gw.create(_body(stream=stream))
+
+    assert "arguments are not a JSON object" in _error(response, 502, "api_error")
+
+
+def test_non_finite_arguments_of_a_truncated_call_become_an_empty_input(
+    gateway: GatewayFactory,
+) -> None:
+    """A call cut off at ``max_tokens`` still renders, with ``{}`` for non-finite arguments."""
+    gw = gateway(calls=1)
+    for adapter in gw.adapters.values():
+        adapter.arguments = '{"city": NaN}'
+        adapter.finish = "length"
+
+    response = gw.create(_body())
+
+    assert response.status_code == 200, response.text
+    assert [(b["type"], b["input"]) for b in response.json()["content"][1:]] == [("tool_use", {})]
+    assert response.json()["stop_reason"] == "max_tokens"
+
+
+def test_replayed_tool_use_inputs_with_non_finite_numbers_are_a_400(
+    gateway: GatewayFactory,
+) -> None:
+    """``NaN`` in a replayed ``input`` is not JSON, so it is refused before any provider sees it."""
+    gw = gateway()
+    nan_use = _tool_use("toolu_1") | {"input": {"city": float("nan")}}
+    messages = [QUESTION, {"role": "assistant", "content": [nan_use]}, *_loop()[2:]]
+
+    raw = json.dumps(_body(messages=messages))  # httpx's encoder refuses NaN; Python's emits it
+    assert "NaN" in raw
+
+    response = gw.client.post(
+        "/v1/messages", content=raw, headers={"content-type": "application/json"}
+    )
+
+    message = _error(response, 400, "invalid_request_error")
+    assert message.startswith("messages.1.content.0.input: ")
+    assert gw.provider_calls == 0
+
+
+def test_messages_ignore_cached_answers_they_cannot_render(gateway: GatewayFactory) -> None:
+    """A chat completion may cache a call with broken arguments under the same key; the
+    equivalent Messages request treats that entry as a miss and routes again."""
+    gw = gateway(calls=1, cache=True)
+    headers = {"Authorization": "Bearer sk-shared-cache"}
+    chat_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": WEATHER_TOOL["description"],
+            "parameters": WEATHER_SCHEMA,
+        },
+    }
+    for adapter in gw.adapters.values():
+        adapter.arguments = '{"city": "Pa'
+    chat = gw.client.post(
+        "/v1/chat/completions",
+        json={"model": "auto", "max_tokens": 256, "messages": [QUESTION], "tools": [chat_tool]},
+        headers=headers,
+    )
+    assert chat.status_code == 200, chat.text
+    for adapter in gw.adapters.values():
+        adapter.arguments = None
+
+    message = gw.create(_body(), **headers)
+
+    assert message.status_code == 200, message.text
+    assert message.json()["stop_reason"] == "tool_use"
+    assert gw.provider_calls == 2
+
+
+def test_many_tool_use_ids_in_one_turn_are_checked_in_linear_time(
+    gateway: GatewayFactory,
+) -> None:
+    """Duplicate-id checks run before authentication; 25,000 calls in one turn took about
+    6 s with a scan of the earlier calls per call."""
+    gw = gateway()
+    calls = [_tool_use(f"toolu_{index}") for index in range(25_000)]
+    body = _body(messages=[QUESTION, {"role": "assistant", "content": calls}])
+
+    started = time.perf_counter()
+    response = gw.create(body)
+    elapsed = time.perf_counter() - started
+
+    assert "the final message must have role 'user'" in _error(
+        response, 400, "invalid_request_error"
+    )
+    assert elapsed < 2.0, f"validation took {elapsed:.2f}s"
+
+
+def test_mock_answers_tool_results_followed_by_text_in_the_same_user_turn(
+    gateway: GatewayFactory,
+) -> None:
+    """A user turn with ``tool_result`` blocks and then text (and a reminder after it) still
+    lets the mock answer from the results instead of calling the tool again."""
+    gw = gateway()
+    turn = [_tool_result("toolu_1"), {"type": "text", "text": "Thanks, summarize it."}]
+    reminder = {"role": "system", "content": "Answer briefly."}
+
+    plain = gw.create(_body(messages=_loop(*turn))).json()
+    reminded = gw.create(_body(messages=[*_loop(*turn), reminder])).json()
+
+    for message in (plain, reminded):
+        assert message["stop_reason"] == "end_turn", message
+        assert message["content"][0]["text"].endswith('get_weather returned {"temp_c": 18}')
