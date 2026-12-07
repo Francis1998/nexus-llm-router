@@ -517,8 +517,8 @@ is false logs `budget_alert_webhooks_unused` at start-up.
 ## Safety
 
 - **Secret handling:** the signing secret is a `SecretStr`: it is never
-  logged, never returned by an endpoint, never part of an error message, and
-  is only used as an HMAC key; receivers compare signatures in constant time
+  logged, never returned by an endpoint, never part of an error message or of
+  the `WebhookConfig` repr, and is only used as an HMAC key; receivers compare signatures in constant time
   (`hmac.compare_digest`). Use one secret per gateway and store it like any
   credential. To rotate it, let receivers accept both the old and the new
   secret, change `NEXUS_BUDGET_ALERT_WEBHOOK_SECRET`, and restart: every
@@ -539,7 +539,8 @@ is false logs `budget_alert_webhooks_unused` at start-up.
   never followed. The two development opt-ins lift these checks (and the
   address pinning) and must stay off in production.
 - **URLs are stored:** the outbox keeps each destination URL in the key
-  database (the API and logs show only its origin). Prefer URLs without
+  database (the API and logs show only its origin, and httpx's request log
+  line, which prints full URLs, is dropped for webhook attempts). Prefer URLs without
   embedded tokens: the signature already authenticates nexus.
 - **Response bodies are never read**, so a hostile receiver cannot push data
   into the gateway; error text kept per attempt is at most 300 characters.

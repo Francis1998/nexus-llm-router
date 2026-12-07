@@ -113,13 +113,16 @@ webhooks about virtual keys' spend (see
   base64 of 24-64 random bytes, required when a URL is set) is a secret
   setting: masked in reprs, kept out of validation errors, never logged or
   returned, and used only as the HMAC-SHA256 key of the Standard Webhooks
-  `webhook-signature` (`v1,<base64>` over `id.timestamp.body`). Receivers
+  `webhook-signature` (`v1,<base64>` over `id.timestamp.body`); the decoded
+  key is left out of `WebhookConfig`'s repr. Receivers
   verify the raw body in constant time, reject stale timestamps, and
   de-duplicate by `webhook-id`.
 - **No key secrets in alerts.** Payloads, alert history, logs, and the audit
   log carry the key id, alias, tenant, and `sk-nexus-XXXX` display prefix
-  only. Delivery history shows a destination's origin (`scheme://host:port`)
-  and a SHA-256-derived `dst_` id, never its path or query.
+  only. Delivery history and logs show a destination's origin
+  (`scheme://host:port`) and a SHA-256-derived `dst_` id, never its path or
+  query; httpx's INFO request line (which prints full URLs) is dropped for
+  webhook attempts only, so provider request logs are unchanged.
 - **SSRF guard.** Webhook URLs must be `https`, without credentials, and must
   not name `localhost` or a loopback, private, link-local (including the
   `169.254.169.254` metadata service), shared, reserved, or multicast

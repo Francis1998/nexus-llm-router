@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextvars
 import hashlib
 import hmac
 import ipaddress
+import logging
 import socket
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -51,6 +53,24 @@ _PRIVATE_TARGET_MESSAGE = (
     "(set NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS=true to allow it for local development)"
 )
 _LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost"})
+
+
+# Set while a webhook attempt runs: httpx's request log line (method and full URL)
+# is dropped in that context only, because webhook paths and queries can carry tokens.
+_SENDING_WEBHOOK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "nexus_sending_webhook", default=False
+)
+
+
+class _WebhookRequestLogFilter(logging.Filter):
+    """Drop httpx log records emitted while a webhook attempt runs in this context."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Return ``False`` for records logged during a webhook attempt."""
+        return not _SENDING_WEBHOOK.get()
+
+
+logging.getLogger("httpx").addFilter(_WebhookRequestLogFilter())
 
 
 class WebhookTargetError(ValueError):
@@ -375,7 +395,8 @@ class WebhookConfig:
     """
 
     urls: tuple[str, ...] = ()
-    secret: bytes | None = None
+    # Never part of the repr: it would print the key that signs every alert.
+    secret: bytes | None = field(default=None, repr=False)
     timeout_seconds: float = 5.0
     max_attempts: int = 8
     retry_base_seconds: float = 5.0
@@ -464,6 +485,7 @@ class WebhookSender:
         target, host_header, extensions = pinned_request(url, addresses)
         headers = webhook_headers(self._config.secret, message_id, timestamp, payload)
         headers.update(host_header)
+        sending = _SENDING_WEBHOOK.set(True)
         try:
             # trust_env=False: a proxy from the environment would resolve and
             # connect to the host itself, around the address check.
@@ -482,6 +504,8 @@ class WebhookSender:
         except httpx.HTTPError as error:
             message = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
             return DeliveryResult(False, error=message[:MAX_ERROR_CHARS])
+        finally:
+            _SENDING_WEBHOOK.reset(sending)
         if 200 <= status < 300:
             return DeliveryResult(True, status_code=status)
         return DeliveryResult(False, status_code=status, error=f"HTTP {status}")
