@@ -147,7 +147,8 @@ class KeyBudgetExceededError(BudgetExceededError):
 class KeySpendListener(Protocol):
     """Observer of virtual-key spend, such as the budget alert service.
 
-    Both calls happen after the fact and must not raise: a listener's failure
+    Both calls happen after the fact on the request's path, so they must
+    return at once (queue any work) and must not raise: a listener's failure
     never changes the request's outcome.
     """
 

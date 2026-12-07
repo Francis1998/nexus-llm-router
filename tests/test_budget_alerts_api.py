@@ -79,7 +79,13 @@ class Gateway:
             api_key_id=key_id,
         )
 
+    def settle(self) -> None:
+        """Wait for the alert worker: evaluation runs off the request path."""
+        if self.alerts is not None:
+            assert self.alerts.flush(5.0)
+
     def history(self, key_id: str, **params: object) -> dict[str, Any]:
+        self.settle()
         response = self.client.get(f"/v1/keys/{key_id}/alerts", params=params, headers=MASTER)
         assert response.status_code == 200, response.text
         body: dict[str, Any] = response.json()
@@ -87,6 +93,7 @@ class Gateway:
 
     def deliver(self) -> int:
         assert self.alerts is not None and self.alerts.dispatcher is not None
+        self.settle()
         return self.alerts.dispatcher.deliver_due()
 
 
@@ -410,6 +417,7 @@ def test_a_failing_alert_store_never_fails_the_request(
     monkeypatch.setattr(gw.alerts.store, "record", broken)
     response = gw.client.post("/v1/chat/completions", json=CHAT, headers=_bearer(key["key"]))
     assert response.status_code == 200
+    assert gw.history(key["id"])["total"] == 0
 
 
 # --- Admin endpoints -------------------------------------------------------------------

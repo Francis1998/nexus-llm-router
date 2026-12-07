@@ -83,7 +83,8 @@ class VirtualKey:
     ``allowed_models`` permits every model. ``soft_budget_usd`` is an alert-only
     budget (never enforced), and ``alert_thresholds`` are percentages of
     ``max_budget_usd`` that raise budget alerts; ``None`` uses the gateway's
-    default thresholds.
+    default thresholds. ``budget_revision`` / ``soft_budget_revision`` count
+    the changes of each budget, so budget alerts re-arm after every change.
     """
 
     key_id: str
@@ -103,6 +104,8 @@ class VirtualKey:
     revoked_at: float | None = None
     soft_budget_usd: float | None = None
     alert_thresholds: tuple[int, ...] | None = None
+    budget_revision: int = 0
+    soft_budget_revision: int = 0
 
     @property
     def has_budget(self) -> bool:
@@ -422,6 +425,9 @@ _ADDED_COLUMNS = (
     ("soft_budget_usd", "REAL"),
     # JSON list of percentages; NULL uses the gateway's default thresholds.
     ("alert_thresholds", "TEXT"),
+    # Bumped whenever the budget changes: budget alerts re-arm per revision.
+    ("budget_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("soft_budget_revision", "INTEGER NOT NULL DEFAULT 0"),
 )
 # Updatable field -> column; only these fixed names are ever formatted into SQL.
 _FIELD_COLUMNS = {
@@ -573,6 +579,8 @@ class VirtualKeyStore:
                 None if row["soft_budget_usd"] is None else float(row["soft_budget_usd"])
             ),
             alert_thresholds=thresholds,
+            budget_revision=int(row["budget_revision"]),
+            soft_budget_revision=int(row["soft_budget_revision"]),
         )
 
     @staticmethod
@@ -803,6 +811,13 @@ class VirtualKeyStore:
                 )
             assignments = [f"{_FIELD_COLUMNS[name]} = ?" for name in checked]
             values = [self._column_value(name, value) for name, value in checked.items()]
+            if "max_budget_usd" in checked and checked["max_budget_usd"] != current.max_budget_usd:
+                assignments.append("budget_revision = budget_revision + 1")
+            if (
+                "soft_budget_usd" in checked
+                and checked["soft_budget_usd"] != current.soft_budget_usd
+            ):
+                assignments.append("soft_budget_revision = soft_budget_revision + 1")
             connection.execute(
                 "UPDATE virtual_keys SET "  # noqa: S608  # nosec B608
                 + ", ".join([*assignments, "updated_at = ?"])

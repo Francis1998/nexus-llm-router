@@ -556,7 +556,7 @@ class KeyGate:
         remaining = key.max_budget_usd - spent
         if remaining <= 0:
             if self._alerts is not None:
-                self._alerts.evaluate_safely(key, spend_usd=spent, refused="budget_reached")
+                self._alerts.key_budget_reached(key, spend_usd=spent, at=now)
             period = f"in the budget window that resets at {_iso(window[1])}" if window else ""
             raise GatewayError(
                 402,

@@ -126,9 +126,9 @@ from safety.virtual_keys import KeyRateLimiter, VirtualKeyStore
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Validate settings at startup so a misconfigured gateway fails before serving.
 
-    With budget alerts on, the webhook dispatcher starts here (delivering what
-    an earlier process left in the outbox) and stops at shutdown; undelivered
-    alerts stay queued for the next start.
+    With budget alerts on, the alert evaluator and the webhook dispatcher start
+    here (delivering what an earlier process left in the outbox) and stop at
+    shutdown; undelivered alerts stay queued for the next start.
     """
     settings = get_settings()
     if settings.auth_mode == "virtual_keys":
@@ -145,8 +145,7 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
                 "budget_alerts_without_virtual_keys",
                 hint="budget alerts watch virtual keys: set NEXUS_AUTH_MODE=virtual_keys",
             )
-        if alerts.dispatcher is not None:
-            alerts.dispatcher.start()
+        alerts.start()
     elif settings.budget_alert_webhook_urls:
         _logger.warning(
             "budget_alert_webhooks_unused",
@@ -155,8 +154,8 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        if alerts is not None and alerts.dispatcher is not None:
-            alerts.dispatcher.stop()
+        if alerts is not None:
+            alerts.close()
 
 
 configure_logging()

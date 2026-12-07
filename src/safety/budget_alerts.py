@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import secrets
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,9 @@ EVENT_TYPES = (THRESHOLD_CROSSED, SOFT_LIMIT_CROSSED, EXHAUSTED)
 _REACHED_TOLERANCE = 1e-9
 # Dedupe keys this process has already seen; cleared when it grows past the cap.
 _KNOWN_DEDUPE_KEYS_CAP = 10_000
+# Evaluations waiting for the worker; beyond this they are dropped (and logged): the
+# next settlement of the key evaluates its whole window spend again.
+_MAX_QUEUED_EVALUATIONS = 10_000
 
 ExhaustedReason = Literal["budget_reached", "insufficient_budget"]
 DeliveryStatus = Literal["pending", "delivered", "failed"]
@@ -780,15 +784,29 @@ class BudgetAlertsNotConfiguredError(RuntimeError):
     """Raised when a test event is requested but no webhook URL is configured."""
 
 
+@dataclass(frozen=True, slots=True)
+class _Evaluation:
+    """One queued evaluation: a settlement or a refusal at ``at``."""
+
+    api_key_id: str
+    request_id: str | None
+    at: float
+    refused: ExhaustedReason | None = None
+    key: VirtualKey | None = None
+    spend_usd: float | None = None
+
+
 class BudgetAlertService:
     """Evaluate, record, audit, and queue budget alerts for virtual keys.
 
     The router calls :meth:`key_spend_settled` after a virtual key's spend is
     written to the ledger and :meth:`key_budget_refused` when the key's
     remaining budget refused every candidate (HTTP 402); the key gate calls
-    :meth:`evaluate` with ``refused="budget_reached"`` when the window spend
-    already reached the hard budget. Evaluation errors are logged, never raised
-    into a request.
+    :meth:`key_budget_reached` when the window spend already reached the hard
+    budget. These calls only queue an evaluation stamped with the moment it
+    happened: a worker thread evaluates it in that moment's budget window, so
+    no SQLite lock or audit write ever runs on a request's path. Evaluation
+    errors are logged, never raised.
     """
 
     def __init__(
@@ -803,6 +821,7 @@ class BudgetAlertService:
         sender: WebhookSender | None = None,
         audit: Callable[[Mapping[str, object]], None] | None = None,
         clock: Callable[[], float] = time.time,
+        background: bool = True,
     ) -> None:
         """Initialize the service.
 
@@ -816,6 +835,8 @@ class BudgetAlertService:
             sender: Sender for test events (defaults to one over ``config``).
             audit: Appends one audit record per recorded alert.
             clock: Unix-time source.
+            background: Evaluate queued settlements in a worker thread;
+                ``False`` evaluates them in the calling thread (tests).
         """
         self._store = store
         self._keys = keys
@@ -828,6 +849,12 @@ class BudgetAlertService:
         self._clock = clock
         self._known: set[str] = set()
         self._known_lock = threading.Lock()
+        self._background = background
+        self._evaluations: queue.Queue[_Evaluation | None] = queue.Queue(
+            maxsize=_MAX_QUEUED_EVALUATIONS
+        )
+        self._worker: threading.Thread | None = None
+        self._worker_lock = threading.Lock()
         self._logger = get_logger(__name__)
 
     @property
@@ -852,42 +879,134 @@ class BudgetAlertService:
         )
 
     def key_spend_settled(self, api_key_id: str, request_id: str) -> None:
-        """Evaluate a key after a request's real cost was written to the ledger.
+        """Queue an evaluation of a key whose request's real cost was just written.
 
         Args:
             api_key_id: Virtual key id of the request.
             request_id: Request whose spend settled.
         """
-        self._evaluate_safely(api_key_id, request_id, refused=None)
+        self._submit(_Evaluation(api_key_id, request_id, self._clock()))
 
     def key_budget_refused(self, api_key_id: str, request_id: str) -> None:
-        """Record ``budget.exhausted`` when the key's remaining budget refused a request.
+        """Queue ``budget.exhausted`` for a request no allowed model's estimate fit.
 
         Args:
             api_key_id: Virtual key id of the request.
             request_id: The refused request.
         """
-        self._evaluate_safely(api_key_id, request_id, refused="insufficient_budget")
+        self._submit(
+            _Evaluation(api_key_id, request_id, self._clock(), refused="insufficient_budget")
+        )
 
-    def _evaluate_safely(
-        self, api_key_id: str, request_id: str | None, *, refused: ExhaustedReason | None
-    ) -> None:
-        try:
-            key = self._keys.get(api_key_id)
-        except VirtualKeyNotFoundError:
-            return
-        except Exception as error:  # alerting never fails a request
-            self._logger.warning(
-                "budget_alert_evaluation_failed", api_key_id=api_key_id, error=str(error)
+    def key_budget_reached(self, key: VirtualKey, *, spend_usd: float, at: float) -> None:
+        """Queue ``budget.exhausted`` for a request refused because spend reached the budget.
+
+        Args:
+            key: The refused key.
+            spend_usd: Its window spend when it was refused.
+            at: When it was refused (its budget window is the one at ``at``).
+        """
+        self._submit(
+            _Evaluation(
+                key.key_id, None, at, refused="budget_reached", key=key, spend_usd=spend_usd
             )
+        )
+
+    def _submit(self, evaluation: _Evaluation) -> None:
+        if not self._background:
+            self._run(evaluation)
             return
-        self.evaluate_safely(key, request_id=request_id, refused=refused)
+        self._ensure_worker()
+        try:
+            self._evaluations.put_nowait(evaluation)
+        except queue.Full:
+            self._logger.warning("budget_alert_queue_full", api_key_id=evaluation.api_key_id)
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._work, name="nexus-budget-alert-evaluator", daemon=True
+            )
+            self._worker.start()
+
+    def _work(self) -> None:
+        while True:
+            evaluation = self._evaluations.get()
+            try:
+                if evaluation is None:
+                    return
+                self._run(evaluation)
+            finally:
+                self._evaluations.task_done()
+
+    def _run(self, evaluation: _Evaluation) -> None:
+        key = evaluation.key
+        if key is None:
+            try:
+                key = self._keys.get(evaluation.api_key_id)
+            except VirtualKeyNotFoundError:
+                return
+            except Exception as error:  # alerting never fails a request
+                self._logger.warning(
+                    "budget_alert_evaluation_failed",
+                    api_key_id=evaluation.api_key_id,
+                    error=str(error),
+                )
+                return
+        self.evaluate_safely(
+            key,
+            spend_usd=evaluation.spend_usd,
+            at=evaluation.at,
+            request_id=evaluation.request_id,
+            refused=evaluation.refused,
+        )
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until every queued evaluation has run.
+
+        Args:
+            timeout: Longest wait in seconds.
+
+        Returns:
+            ``True`` when the queue drained in time.
+        """
+        deadline = time.monotonic() + timeout
+        while self._evaluations.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+        return True
+
+    def start(self) -> None:
+        """Start the evaluation worker and the webhook dispatcher (app start-up)."""
+        if self._background:
+            self._ensure_worker()
+        if self._dispatcher is not None:
+            self._dispatcher.start()
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Finish queued evaluations, then stop the worker and the dispatcher (shutdown).
+
+        Args:
+            timeout: Longest wait for each of them.
+        """
+        with self._worker_lock:
+            worker, self._worker = self._worker, None
+        if worker is not None and worker.is_alive():
+            with suppress(queue.Full):
+                self._evaluations.put(None, timeout=timeout)
+            worker.join(timeout)
+        if self._dispatcher is not None:
+            self._dispatcher.stop(timeout)
 
     def evaluate_safely(
         self,
         key: VirtualKey,
         *,
         spend_usd: float | None = None,
+        at: float | None = None,
         request_id: str | None = None,
         refused: ExhaustedReason | None = None,
     ) -> list[AlertCandidate]:
@@ -897,7 +1016,9 @@ class BudgetAlertService:
             The alerts recorded by this call (empty after an error).
         """
         try:
-            return self.evaluate(key, spend_usd=spend_usd, request_id=request_id, refused=refused)
+            return self.evaluate(
+                key, spend_usd=spend_usd, at=at, request_id=request_id, refused=refused
+            )
         except Exception as error:  # alerting never fails a request
             self._logger.warning(
                 "budget_alert_evaluation_failed", api_key_id=key.key_id, error=str(error)
@@ -909,6 +1030,7 @@ class BudgetAlertService:
         key: VirtualKey,
         *,
         spend_usd: float | None = None,
+        at: float | None = None,
         request_id: str | None = None,
         refused: ExhaustedReason | None = None,
     ) -> list[AlertCandidate]:
@@ -917,6 +1039,8 @@ class BudgetAlertService:
         Args:
             key: Virtual key (its current record).
             spend_usd: Window spend if the caller already read it from the ledger.
+            at: When the spend settled or the request was refused (default: now);
+                the alert belongs to the budget window containing it.
             request_id: Request that settled spend or was refused.
             refused: Set when the key's hard budget refused a request; adds
                 ``budget.exhausted``.
@@ -925,15 +1049,25 @@ class BudgetAlertService:
             The alerts recorded by this call; alerts recorded before (by any
             process) are not repeated.
         """
-        now = self._clock()
+        now = self._clock() if at is None else at
         window = budget_window(key.budget_duration, now)
+        thresholds = self.thresholds_for(key)
+        can_cross = key.soft_budget_usd is not None or (
+            bool(thresholds) and key.has_budget and key.max_budget_usd > 0
+        )
+        if not can_cross and (refused is None or not key.has_budget):
+            return []
         if spend_usd is None:
-            spend_usd = self._ledger.key_spend(key.key_id, since=window[0] if window else None)[0]
+            spend_usd = self._ledger.key_spend(
+                key.key_id,
+                since=window[0] if window else None,
+                until=window[1] if window else None,
+            )[0]
         levels = crossed_levels(
             spend_usd,
             max_budget_usd=key.max_budget_usd,
             soft_budget_usd=key.soft_budget_usd,
-            thresholds=self.thresholds_for(key),
+            thresholds=thresholds,
         )
         candidates = [
             self._candidate(key, level.event_type, now, window, spend_usd, request_id, level)
@@ -977,14 +1111,16 @@ class BudgetAlertService:
         if level is None:
             # Once per reason: an early refusal of one oversized request
             # (insufficient_budget) must not hide the budget running out later.
-            level_id, amount, identity = f"exhausted:{reason}", budget, budget
+            level_id, amount, revision = f"exhausted:{reason}", budget, key.budget_revision
         elif level.threshold_percent is not None:
-            level_id, amount, identity = str(level.threshold_percent), level.amount_usd, budget
+            level_id, amount = str(level.threshold_percent), level.amount_usd
+            revision = key.budget_revision
         else:
-            level_id, amount, identity = "soft", level.amount_usd, key.soft_budget_usd
-        window_id = "lifetime" if window is None else repr(window[0])
-        # The budget is part of an alert's identity: changing it re-arms its alerts.
-        dedupe_key = f"{key.key_id}|{window_id}|{event_type}|{level_id}|{identity!r}"
+            level_id, amount, revision = "soft", level.amount_usd, key.soft_budget_revision
+        # Both bounds: 1h and 1d windows can start at the same instant.
+        window_id = "lifetime" if window is None else f"{window[0]!r}-{window[1]!r}"
+        # The budget's revision is part of the identity: every change re-arms its alerts.
+        dedupe_key = f"{key.key_id}|{window_id}|{event_type}|{level_id}|r{revision}"
         event_id = new_event_id()
         data: dict[str, object] = {
             "key": {
