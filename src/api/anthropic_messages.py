@@ -267,7 +267,13 @@ def _content_entries(content: object, location: str) -> list[tuple[str, object]]
         raise _invalid(f"{location}: Input should be a valid string or a list of content blocks")
     if not content:
         raise _invalid(f"{location}: all messages must have non-empty content")
-    return [(f"{location}.{position}", block) for position, block in enumerate(content)]
+    entries: list[tuple[str, object]] = []
+    for position, block in enumerate(content):
+        # Only a string ``content`` is text as is; list members must be block objects.
+        if not isinstance(block, Mapping):
+            raise _invalid(f"{location}.{position}: Input should be a valid content block object")
+        entries.append((f"{location}.{position}", block))
+    return entries
 
 
 def _entry_text(location: str, block: object) -> str:
@@ -305,16 +311,18 @@ class _Conversation:
     def _assistant(self, turn: _Turn) -> ChatMessage:
         texts: list[str] = []
         calls: list[ToolCall] = []
+        seen: set[str] = set()
         for location, block in turn.entries:
             if not (isinstance(block, Mapping) and block.get("type") == "tool_use"):
                 texts.append(_entry_text(location, block))
                 continue
             call = self._tool_use(block, location)
-            if any(call.id == earlier.id for earlier in calls):
+            if call.id in seen:
                 raise _invalid(
                     f"{location}.id: `tool_use` ids must be unique within an assistant turn; "
                     f"'{call.id}' repeats."
                 )
+            seen.add(call.id)
             calls.append(call)
         self._pending = dict.fromkeys(call.id for call in calls)
         self._pending_index = turn.index
