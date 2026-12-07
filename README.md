@@ -253,13 +253,12 @@ What changed on 2026-12-06 (model lifecycle):
   does not rewrite it. Virtual keys can no longer list Argon: creating or
   updating a key with it is refused, and a key that allows only Argon gets
   `no_eligible_model`, so PATCH such keys to `gemini-4-carbon`.
-- **Thinking tokens are billed.** Carbon may spend more thinking tokens per
-  request than Argon. Google bills them as output, and nexus now counts them in
-  `completion_tokens`, the cost, budgets, and the spend ledger (it ignored
-  `thoughtsTokenCount` before). Nexus sets no thinking level and sends
-  `max_tokens` as `maxOutputTokens`, which thinking also uses: raise `max_tokens`
-  and `REQUEST_TIMEOUT_SECONDS` (default 30) if long Carbon answers come back
-  truncated or time out.
+- **Carbon may think longer.** Carbon may spend more thinking tokens per
+  request than Argon. Google bills them as output, and nexus counts them in
+  `completion_tokens`, the cost, budgets, and the spend ledger. Nexus sets no
+  thinking level and sends `max_tokens` as `maxOutputTokens`, which thinking also
+  uses: raise `max_tokens` and `REQUEST_TIMEOUT_SECONDS` (default 30) if long
+  Carbon answers come back truncated or time out.
 - `ModelDeprecationGuard` warns on `gemini-4-argon` (replacement
   `gemini-4-carbon`) and reports Google's own rerouting as `routed_to` /
   `routed_on`: Argon to Carbon from 2026-12-15, and `gemini-2.5-pro` to
@@ -268,10 +267,10 @@ What changed on 2026-12-06 (model lifecycle):
   `gemini-2.5-flash-lite` is not deprecated. Gemini 1.5 and 2.5 Pro now point at
   `gemini-4-carbon`. The router logs the guard's verdict
   (`deprecated_model_requested`) whenever a request names a deprecated model.
-- Anthropic retired Claude Sonnet 4.5 on 2026-11-30, so requests to
-  `claude-sonnet-4-5` fail, and the guard blocks it. Anthropic also removed fast
-  mode from Claude Opus 4.8 that day; nexus never forwards `speed`. Kimi K2.6 and
-  K2.7 Code still retire at the end of December 2026.
+- Anthropic retired `claude-sonnet-4-5` on 2026-11-30, so requests to it fail,
+  and the guard blocks it. Anthropic also removed fast mode from
+  `claude-opus-4-8` that day; nexus never forwards `speed`. `kimi-k2.6` and
+  `kimi-k2.7-code` still retire at the end of December 2026.
 
 What changed on 2026-11-24 (lifecycle only; the catalog and prices are unchanged):
 

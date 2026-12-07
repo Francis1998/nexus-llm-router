@@ -1031,8 +1031,8 @@ dates and blocks them from then on (see the
 OpenAI's Healthcare model configurations (`gpt-6.2-sol-healthcare` and three
 others, released 2026-11-24) run only on the Responses API, so nexus does not
 route them: the OpenAI adapter calls Chat Completions. Anthropic removed fast
-mode (`speed: "fast"`) from Claude Opus 4.8 on 2026-11-30; nexus never forwards
-`speed`.
+mode (`speed: "fast"`) from `claude-opus-4-8` on 2026-11-30; nexus never
+forwards `speed`.
 
 ### Former catalog models
 
@@ -1946,8 +1946,8 @@ dates and blocks them from then on (see the
 OpenAI's Healthcare model configurations (`gpt-6.2-sol-healthcare` and three
 others, released 2026-11-24) run only on the Responses API, so nexus does not
 route them: the OpenAI adapter calls Chat Completions. Anthropic removed fast
-mode (`speed: "fast"`) from Claude Opus 4.8 on 2026-11-30; nexus never forwards
-`speed`.
+mode (`speed: "fast"`) from `claude-opus-4-8` on 2026-11-30; nexus never
+forwards `speed`.
 
 ### Former catalog models
 
