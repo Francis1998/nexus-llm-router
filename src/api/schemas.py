@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -14,6 +15,7 @@ from pydantic import (
     StrictInt,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 from router.feedback import METRIC_PATTERN
@@ -46,7 +48,12 @@ class ChatCompletionRequest(BaseModel):
 
     model: str | None = None
     messages: list[ChatMessage]
-    max_tokens: int = Field(default=DEFAULT_MAX_TOKENS, ge=1)
+    max_tokens: int = Field(
+        default=DEFAULT_MAX_TOKENS,
+        ge=1,
+        validation_alias=AliasChoices("max_completion_tokens", "max_tokens"),
+        description="Output token ceiling; the legacy max_tokens spelling is also accepted.",
+    )
     temperature: float = Field(default=1.0)
     stream: bool = False
     user: str | None = None
@@ -65,6 +72,13 @@ class ChatCompletionRequest(BaseModel):
         description="Deprecated; rejected with 400 (send tool_choice).",
         json_schema_extra={"deprecated": True},
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _one_output_limit(cls, data: object) -> object:
+        if isinstance(data, dict) and "max_completion_tokens" in data and "max_tokens" in data:
+            raise ValueError("send only one of max_completion_tokens and max_tokens")
+        return data
 
     def tool_config(self) -> ToolConfig | None:
         """Return the request's tool settings, or ``None`` when it offers no tools."""

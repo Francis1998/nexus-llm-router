@@ -2,26 +2,35 @@
 
 ## 1. Install
 
+From the repository root with Python 3.11 or newer:
+
 ```bash
 python -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install ".[dev]"
-cp .env.example .env
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
 ```
 
-## 2. Run Quality Gates
+## 2. Route two tickets without keys
 
 ```bash
-ruff check src/
-mypy src/
-pytest tests/ -v
+python scripts/support_budget_demo.py --output demo-runs/support
+python -m json.tool --json-lines demo-runs/support/migrations/audit-log.jsonl
 ```
 
-## 3. Run the API
+The demo sends real HTTP requests to a loopback server backed by mock providers.
+It records a FAQ, its retry, an escalation and a budget refusal in `receipt.json`.
+Only the two settled completions have audit rows. See the [reviewer's
+walkthrough](docs/guides/SUPPORT_DESK_DEMO.md) to join them by request ID.
+Omit `--output` for another run without replacing your evidence.
+
+## 3. Try the API interactively
+
+Start a mock gateway in one terminal; the requests below go in a second terminal.
+This server uses the ordinary configured stores (`migrations/` by default), not
+the completed demo's directory. No `.env` or provider keys are needed.
 
 ```bash
-PYTHONPATH=src uvicorn api.main:app --host 0.0.0.0 --port 8000
+python scripts/serve_mock.py --port 8000
 ```
 
 Health:
@@ -37,7 +46,7 @@ curl -s http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer local-key" \
   -H "X-Router-Strategy: classifier" \
-  -d '{"messages":[{"role":"user","content":"Design a robust async retry policy."}],"max_tokens":128,"user":"demo"}'
+  -d '{"messages":[{"role":"user","content":"Design a robust async retry policy."}],"max_completion_tokens":128,"user":"demo"}'
 ```
 
 OpenAI Responses API (works with `client.responses.create(...)` in the OpenAI SDKs):
@@ -58,15 +67,11 @@ curl -s http://localhost:8000/v1/messages \
   -d '{"model":"claude-haiku-5-5","max_tokens":128,"system":"Be terse.","messages":[{"role":"user","content":"Summarize our refund policy."}]}'
 ```
 
-No provider keys yet? Serve the same API with deterministic mock providers:
-
-```bash
-PYTHONPATH=src python scripts/serve_mock.py --port 8000
-```
-
-See [docs/guides/RESPONSES_API_GUIDE.md](docs/guides/RESPONSES_API_GUIDE.md) and
-[docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md)
-for streaming and supported fields.
+For SDK calls, streaming and supported fields, see the [OpenAI SDK
+example](docs/guides/RESPONSES_API_GUIDE.md#official-openai-python-sdk) and
+[Anthropic Messages guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md).
+To opt into networked inference instead, stop the mock server, configure your own
+provider keys, and [run the live gateway](README.md#run-with-real-providers).
 
 Rate an answer, then let feedback steer routing (`router.request_id` comes from
 the chat completion; send the same API key and `X-Tenant-Id` as that request):
@@ -121,16 +126,10 @@ The same request works whichever provider the strategy picks (OpenAI through
 the Responses API, Anthropic, Gemini, or Kimi), and streams with `"stream": true`;
 see [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md).
 
-## 4. Run the Offline Demo
-
-The demo uses mock providers and prints model choice plus rationale traces.
+## 4. Run the quality gates
 
 ```bash
-PYTHONPATH=src python scripts/benchmark.py
-```
-
-Record a terminal demo GIF with your preferred terminal recorder:
-
-```bash
-PYTHONPATH=src python scripts/benchmark.py
+ruff check src/ tests/ scripts/
+mypy src/
+pytest tests/ -v
 ```

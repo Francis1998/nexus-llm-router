@@ -190,7 +190,7 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
 
     async def health_check(self) -> bool:
         """Return whether Google credentials are configured."""
-        return self._api_key is not None
+        return bool(self._api_key)
 
 
 def _build_gemini_payload(

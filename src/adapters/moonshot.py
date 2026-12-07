@@ -122,4 +122,4 @@ class MoonshotAdapter(BaseProviderAdapter):
 
     async def health_check(self) -> bool:
         """Return whether Moonshot credentials are configured."""
-        return self._api_key is not None
+        return bool(self._api_key)

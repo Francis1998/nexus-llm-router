@@ -1,10 +1,34 @@
 # nexus-llm-router
 
-![Tests](https://img.shields.io/badge/tests-2275%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)
+![Test functions](https://img.shields.io/badge/tests-2279%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
-**Point any OpenAI SDK at one endpoint and let policy pick the model.** Nexus routes every request to GPT-6.2 / GPT-6, Claude 5.5, Gemini 4 / 3.8, or Kimi K3.1 based on task, cost, latency, and provider health, and enforces budgets, fallbacks, rate limits, and an audit trail along the way.
+**One endpoint, two tickets, two different models.** Nexus routes OpenAI-compatible requests across GPT, Claude, Gemini and Kimi. The demo below shows why a support FAQ and an engineering escalation go to different models, and why a third draft isn't dispatched at all.
+
+## 60-Second Quickstart
+
+From the repository root with Python 3.11+, run a support shift on a **$0.00105 simulated budget**. The script starts and stops its own loopback HTTP server. No provider keys, `.env`, second terminal or paid calls.
+
+```bash
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+python scripts/support_budget_demo.py --output demo-runs/support
+```
+
+```text
+FAQ: gpt-6-luna | LP objective minimized estimated cost $0.000005 with quality floor 0.72
+Retry: same completion | 8 output tokens
+Escalation: gpt-6.2-astra | complex code prompt favors GPT-6.2 Astra quality
+Long draft: HTTP 402 | budget cap exceeded for support-demo
+Spend: 2 completions | $0.000079 (mock)
+Evidence: demo-runs/support/receipt.json + demo-runs/support/migrations/audit-log.jsonl
+```
+
+**Inspect the decision:** match `calls.escalation.body.router.request_id` in `receipt.json` to `request_id` in the audit JSONL. The router classified the ticket as `code`; the row records the model, rationale and final state `RESPONDED`. The retry and the 402 added no rows. Only the provider replies, token counts and settled prices are simulated; the policies and stores are real. Omit `--output` for a fresh directory on each repeat.
+
+[Read the receipt step by step](docs/guides/SUPPORT_DESK_DEMO.md) · [Try the API with curl or an SDK](QUICKSTART.md) · [Three more use cases](docs/guides/USE_CASES.md) · [Run with real providers](#run-with-real-providers)
 
 ![nexus-llm-router: the official OpenAI SDK calling POST /v1/responses](assets/demo/responses-api.gif)
 
@@ -48,8 +72,8 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 - Issue: a single API key can overwhelm the router.
   Nexus solves this with a token-bucket rate limiter keyed by API key identifier.
 
-- Issue: session or tenant budgets need hard enforcement.
-  Nexus solves this by rejecting requests before dispatch when estimated spend would exceed the configured cap.
+- Issue: a user's next request could exceed its budget.
+  Nexus checks each candidate's estimated cost against the user's remaining process-local cap before dispatch; if none fits, a non-streaming request returns HTTP 402.
 
 - Issue: anyone who can reach the gateway spends the operator's provider credit, and every team shares one budget and model list.
   Nexus solves this with virtual keys (`NEXUS_AUTH_MODE=virtual_keys`): the master key issues `sk-nexus-...` keys, each with its own budget per UTC window, model allowlist, RPM limit, and expiry, enforced on every model endpoint and revocable at once (see the [virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md)).
@@ -66,57 +90,6 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 - Issue: model routing becomes a hidden product decision.
   Nexus solves this by making routing policy explicit, testable, observable, and owned in infra.
 
-## 60-Second Quickstart
-
-No API keys needed: `scripts/serve_mock.py` serves the real API with deterministic mock providers.
-
-```bash
-git clone https://github.com/Francis1998/nexus-llm-router.git && cd nexus-llm-router
-pip install -e ".[dev]"
-PYTHONPATH=src python scripts/serve_mock.py --port 8000
-```
-
-In a second terminal, send a Chat Completions request and see which model was picked and why:
-
-```bash
-curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
-  -d '{"messages":[{"role":"user","content":"What are your support hours?"}]}' \
-  | jq '{model, strategy: .router.routing_strategy, rationale: .router.rationale}'
-```
-
-```json
-{
-  "model": "gemini-3.8-flash",
-  "strategy": "rule-based",
-  "rationale": "simple realtime prompt favors low latency"
-}
-```
-
-Or use the official OpenAI SDK (`pip install openai`) with the Responses API:
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="local-dev")
-response = client.responses.create(
-    model="gpt-6.2-astra",
-    input=(
-        "Design a multi-region failover strategy for a payments platform: compare "
-        "active-active, active-passive, and pilot-light architectures, analyze cost, "
-        "latency, and consistency trade-offs, and recommend one with a phased rollout plan."
-    ),
-)
-print(response.model, "|", response.output_text)
-print(response.model_extra["nexus"]["rationale"])
-```
-
-```text
-gpt-6.2-astra | [gpt-6.2-astra] routed response
-explicit compatible model request honored
-```
-
-Mock providers answer `[<model>] routed response`; routing, budgets, rate limits, caching, and the audit log all run for real. Next, walk through [three end-to-end use cases](docs/guides/USE_CASES.md), or [run with real providers](#run-with-real-providers).
-
 ## Feature Map
 
 | Area | What ships | Learn more |
@@ -129,7 +102,7 @@ Mock providers answer `[<model>] routed response`; routing, budgets, rate limits
 | Reliability | per-provider circuit breakers, health-ranked fallback chains, and no fallback splicing once a stream has started | [Failover-priority guide](docs/guides/FAILOVER_PRIORITY_GUIDE.md), [Fallback scoreboard guide](docs/guides/FALLBACK_SCOREBOARD_GUIDE.md) |
 | Cost control | provider list prices (including long-prompt tiers and announced price changes, applied on their date), pre-dispatch budget caps, a durable spend ledger, and Prometheus cost metrics | [Built-in model catalog](CONFIGURATION.md#built-in-model-catalog) |
 | Gateway guards | API keys reduced to non-reversible fingerprints (or admitted only as issued virtual keys), per-key and per-tenant (`X-Tenant-Id`) rate limits, `Idempotency-Key` replay, and an exact-match response cache | [Gateway guards guide](docs/guides/GATEWAY_GUARDS_GUIDE.md), [Response cache guide](docs/guides/RESPONSE_CACHE_GUIDE.md) |
-| Safety and compliance | domain-aware routing (`rule-based` sends medical and legal prompts to Claude Opus 5.5 first, with cross-provider fallback), optional PII scrubbing, a prompt-injection gateway, a model deprecation guard, and a durable audit log of successful completions | [SAFETY.md](SAFETY.md), [SECURITY.md](SECURITY.md) |
+| Safety | domain-aware routing (`rule-based` tries Claude Opus 5.5 first for medical and legal prompts), optional PII scrubbing, and a durable audit log of successful completions. The prompt-injection and model-deprecation checks are library components, not default API gates. | [SAFETY.md](SAFETY.md), [SECURITY.md](SECURITY.md) |
 | Observability | Prometheus metrics, Grafana via Docker Compose, OpenTelemetry spans, and structured logs | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Advisors | offline, human-in-the-loop advisors for serving-stack signals such as KV cache, speculative decoding, batching, and MoE routing | [Advisor catalog](docs/ADVISOR_CATALOG.md) |
 
@@ -154,13 +127,14 @@ flowchart LR
     records -.->|"POST /v1/feedback ratings → feedback-aware"| decide
 ```
 
-Each request moves `RECEIVED → CLASSIFIED → ROUTED → DISPATCHED → RESPONDED`, with `FALLBACK` and `FAILED` paths; see [ARCHITECTURE.md](ARCHITECTURE.md).
+A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPATCHED → RESPONDED`, with `FALLBACK` and `FAILED` paths. A replay returns before routing; the audit JSONL records successful completions, not every transition. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Documentation Map
 
 | If you want to... | Read |
 | --- | --- |
 | run nexus locally, step by step | [QUICKSTART.md](QUICKSTART.md) |
+| trace a support ticket from policy decision to audit row and spend | [Support desk demo](docs/guides/SUPPORT_DESK_DEMO.md) |
 | follow three end-to-end scenarios with real output | [Use cases](docs/guides/USE_CASES.md) |
 | call nexus through the OpenAI Responses API | [Responses API guide](docs/guides/RESPONSES_API_GUIDE.md) |
 | call nexus through the Anthropic Messages API (Anthropic SDK, text only) | [Anthropic Messages API guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md) |
@@ -579,15 +553,18 @@ More advisor entries, each with a guide and a module, are listed in the [advisor
 
 ## Run With Real Providers
 
-Add provider keys to `.env` (see [CONFIGURATION.md](CONFIGURATION.md)) and start the API; [QUICKSTART.md](QUICKSTART.md) has the step-by-step version.
+After installing in your virtual environment, create `.env` from
+[`.env.example`](.env.example) if you don't already have one. Set the keys for
+the providers you want to use, stop any mock server on port 8000, then run:
 
 ```bash
-git clone https://github.com/Francis1998/nexus-llm-router.git
-cd nexus-llm-router
-pip install -e ".[dev]"
-cp .env.example .env
-PYTHONPATH=src uvicorn api.main:app --reload
+PYTHONPATH=src uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
+
+Unlike the demo, this entrypoint uses real adapters and can incur charges.
+`GET /health` reports whether each adapter has a key, not whether the provider
+accepted it. See [configuration](CONFIGURATION.md#provider-credentials)
+before deploying beyond loopback.
 
 ## Quality Gates
 

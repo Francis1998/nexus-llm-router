@@ -24,6 +24,12 @@ Failure path:
 RECEIVED | CLASSIFIED | ROUTED | DISPATCHED | FALLBACK -> FAILED
 ```
 
+These are validated **in-memory** transitions for a routed completion
+([`RoutingStateMachine`](src/router/state.py)), not an event stream persisted
+for every HTTP request. An idempotency replay can return before routing.
+See the [support desk receipt](docs/guides/SUPPORT_DESK_DEMO.md) for a replay,
+two `RESPONDED` rows and a pre-dispatch refusal in one run.
+
 ## Observe
 
 `src/router/analyzer.py` extracts:
@@ -182,6 +188,12 @@ hashes and limits in `NEXUS_VIRTUAL_KEYS_PATH`. See
 [docs/guides/VIRTUAL_KEYS_GUIDE.md](docs/guides/VIRTUAL_KEYS_GUIDE.md).
 
 ## Audit Log
+
+The JSONL is a completion ledger, not a transcript of every transition. A
+cache hit, idempotency replay, or refused request doesn't append a row.
+Correlate a completed HTTP response's `router.request_id` (Chat Completions)
+with `request_id` here; look in structured gateway logs for
+`provider_attempt_skipped` when a budget check refused a candidate.
 
 `AuditLog` persists newline-delimited JSON to `NEXUS_AUDIT_LOG_PATH`. Each response records request id, chosen model, provider, strategy, rationale, latency, token cost, token usage, final state, the caller's API key fingerprint, or virtual key id in `virtual_keys` mode (`api_key_id`), and `X-Tenant-Id` (`tenant_id`, a tenant-bound key's tenant), and the analyzer's `domain`. The spend ledger records the same `api_key_id` per request. Tool-calling requests add `tool_count` (tools offered) and `tool_call_names` (functions the model called); tool arguments and results are never recorded, and lines of tool-free requests are unchanged.
 

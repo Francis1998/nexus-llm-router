@@ -6,6 +6,11 @@ mock-provider server, so no API keys are needed. Mock providers answer
 `[<model>] routed response`, while routing, budgets, rate limits, idempotency,
 and the audit log run for real.
 
+For a **single-command** version combining a FAQ, a retry, an engineering
+escalation and a 402, start with the [support desk receipt](SUPPORT_DESK_DEMO.md).
+It creates fresh stores and checks the HTTP responses against the audit and spend
+records. The scenarios below let you drive the endpoints individually.
+
 | Scenario | Problem | Nexus features used |
 | --- | --- | --- |
 | [1. Cut spend for a support assistant](#1-cut-spend-for-a-support-assistant) | every message hits the most expensive model | `cost-optimal` and `rule-based` routing, spend ledger, key fingerprints |
@@ -110,9 +115,10 @@ What to notice:
 - `NEXUS_BUDGET_CAP_USD` (default `25`) is an in-memory spend cap per user: the
   request's `user` field, otherwise the API key fingerprint. Before dispatch, a
   candidate whose estimate would exceed the remaining budget is skipped, so a
-  cheaper fallback may still serve the request. If every candidate is skipped,
-  the request fails with HTTP 503 (`all provider attempts failed: budget cap
-  exceeded ...`).
+  cheaper fallback may still serve the request. If every candidate is skipped
+  for budget, this non-streaming request fails with HTTP 402 (`budget cap
+  exceeded for ...`). HTTP 503 instead signals a routing failure such as an
+  affordable candidate failing at its provider.
 
 ## 2. Move an OpenAI SDK app behind nexus
 
