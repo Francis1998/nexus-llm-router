@@ -195,18 +195,21 @@ With `NEXUS_BUDGET_ALERTS_ENABLED=true`, `api.main` builds a
 router as its `KeySpendListener` and to `KeyGate`:
 
 ```text
-NexusRouter._respond -> spend ledger row -> key_spend_settled(key id, request id)
-NexusRouter (402: no candidate fits the key budget) -> key_budget_refused(...)
+NexusRouter._respond -> spend ledger row -> key_spend_settled(key id, request id, row time)
+NexusRouter (402: no candidate fits the key budget) -> key_budget_refused(..., refused at)
 KeyGate (402: window spend reached the budget) -> key_budget_reached(key, spend, at)
-  -> queue an evaluation stamped with that moment (the request returns at once)
-evaluator thread: window at that moment -> spend in [start, end)
+  -> read the key (budget in force) and queue an evaluation stamped with that moment
+evaluator thread: window at that moment -> spend from the window start through it
+  (skipped when every possible alert of the window is recorded)
+  + every minute: reconcile keys with recent ledger spend (recovers lost evaluations)
   -> crossed_levels vs alert_thresholds / soft_budget_usd
   -> BudgetAlertStore.record: INSERT ... ON CONFLICT(dedupe_key) DO NOTHING
      + one outbox row per webhook URL, in one BEGIN IMMEDIATE transaction
   -> audit line (record_type=budget_alert), budget_alerts_total, log
   -> WebhookDispatcher.notify()
-dispatcher thread: claim_due (one lease + token) -> bounded DNS + SSRF check
-  -> signed POST to the checked IP (Host / SNI kept, no proxies, no redirects)
+dispatcher thread: claim_due (own URLs, one lease + token) -> bounded DNS + SSRF check
+  -> signed POST to a checked IP (next one on connect failure; IDNA Host / SNI kept;
+     no proxies, no redirects; abandoned at the attempt deadline)
   -> record_attempt (lease holder only): delivered | pending (backoff) | failed
 ```
 

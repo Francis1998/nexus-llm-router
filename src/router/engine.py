@@ -79,7 +79,7 @@ from safety.circuit_breaker import CircuitBreakerRegistry, CircuitOpenError
 from safety.model_deprecation import ModelDeprecationGuard
 from safety.pii import PiiScrubber
 from safety.rate_limiter import TokenBucketRateLimiter
-from safety.spend_ledger import SpendLedger
+from safety.spend_ledger import SpendLedger, SpendRecord
 
 # Provider HTTP statuses that reject the request itself (malformed input, a
 # prompt too large for the model). They are the caller's fault, unlike 401/403/404
@@ -152,10 +152,13 @@ class KeySpendListener(Protocol):
     never changes the request's outcome.
     """
 
-    def key_spend_settled(self, api_key_id: str, request_id: str) -> None:
-        """Handle a virtual-key request whose real cost was written to the spend ledger."""
+    def key_spend_settled(self, api_key_id: str, request_id: str, settled_at: float) -> None:
+        """Handle a virtual-key request whose real cost was written to the spend ledger.
 
-    def key_budget_refused(self, api_key_id: str, request_id: str) -> None:
+        ``settled_at`` is the ledger record's own timestamp.
+        """
+
+    def key_budget_refused(self, api_key_id: str, request_id: str, refused_at: float) -> None:
         """Handle a request refused (HTTP 402) because no candidate fit the key's budget."""
 
 
@@ -1060,7 +1063,9 @@ class NexusRouter:
             and any(isinstance(error, KeyBudgetExceededError) for error in attempt_errors)
         ):
             try:
-                self._key_spend_listener.key_budget_refused(request.api_key_id, request.request_id)
+                self._key_spend_listener.key_budget_refused(
+                    request.api_key_id, request.request_id, time.time()
+                )
             except Exception as error:  # a listener never changes the outcome
                 self._logger.warning(
                     "key_spend_listener_failed", request_id=request.request_id, error=str(error)
@@ -1099,8 +1104,8 @@ class NexusRouter:
         self._latency_stats.observe(provider, latency_ms)
         self._latency_slope_stats.observe(provider, latency_ms)
         self._budget_guardrail.record_spend(request.user_id, provider_response.cost_usd)
-        self._record_ledger_spend(request, provider, provider_response)
-        self._notify_key_spend(request)
+        ledger_record = self._record_ledger_spend(request, provider, provider_response)
+        self._notify_key_spend(request, ledger_record)
         self._tenant_budget_cascade_stats.record_spend(
             TenantBudgetCascadeStrategy._tenant_key(request),
             provider_response.cost_usd,
@@ -1177,7 +1182,7 @@ class NexusRouter:
 
     def _record_ledger_spend(
         self, request: RouterRequest, provider: str, provider_response: ProviderResponse
-    ) -> None:
+    ) -> SpendRecord | None:
         """Persist a completion's spend in the durable spend ledger.
 
         A failing ledger (SQLite ``database is locked``, a full or read-only
@@ -1185,9 +1190,12 @@ class NexusRouter:
         it, and the budget guardrail has counted the spend. Failing the request
         would only make the client retry, and pay, again. The warning carries
         the fields needed to reconcile the ledger.
+
+        Returns:
+            The written record, or ``None`` when the write failed.
         """
         try:
-            self._spend_ledger.record(
+            return self._spend_ledger.record(
                 request_id=request.request_id,
                 tenant=request.user_id,
                 provider=provider,
@@ -1212,17 +1220,23 @@ class NexusRouter:
                 output_tokens=provider_response.output_tokens,
                 error=str(error),
             )
+            return None
 
-    def _notify_key_spend(self, request: RouterRequest) -> None:
+    def _notify_key_spend(self, request: RouterRequest, record: SpendRecord | None) -> None:
         """Tell the key spend listener that a virtual key's spend settled.
 
-        Only requests admitted with a virtual key (``key_limits``) are reported;
-        a failing listener is logged and never fails the answered request.
+        Only requests admitted with a virtual key (``key_limits``) whose ledger
+        row was written are reported, with that row's timestamp; a row whose
+        write failed is evaluated once it lands (by the key's next settlement or
+        the alert reconciliation). A failing listener is logged and never fails
+        the answered request.
         """
-        if self._key_spend_listener is None or request.key_limits is None:
+        if self._key_spend_listener is None or request.key_limits is None or record is None:
             return
         try:
-            self._key_spend_listener.key_spend_settled(request.api_key_id, request.request_id)
+            self._key_spend_listener.key_spend_settled(
+                request.api_key_id, request.request_id, record.recorded_at
+            )
         except Exception as error:  # a listener never changes the outcome
             self._logger.warning(
                 "key_spend_listener_failed", request_id=request.request_id, error=str(error)
