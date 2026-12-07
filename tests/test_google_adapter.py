@@ -18,7 +18,7 @@ from adapters.registry import AdapterRegistry
 from cache.response_cache import ResponseCache
 from router.config import RouterSettings
 from router.engine import NexusRouter
-from router.model_ids import GEMINI_FLASH_MODEL
+from router.model_ids import GEMINI_FLASH_MODEL, GEMINI_FRONTIER_MODEL
 from router.schemas import ChatMessage
 from safety.gateway_guards import GatewayGuardService
 from safety.idempotency import IdempotencyStore
@@ -133,7 +133,9 @@ async def test_complete_concatenates_all_gemini_text_parts() -> None:
     assert result.content == "Hello, world."
 
 
-def _gemini_client_factory(requests: list[httpx.Request]) -> Callable[..., httpx.AsyncClient]:
+def _gemini_client_factory(
+    requests: list[httpx.Request], usage_metadata: dict[str, int] | None = None
+) -> Callable[..., httpx.AsyncClient]:
     """Return a factory for real ``httpx.AsyncClient``s that answer Gemini calls in-process.
 
     The clients are real, so httpx's INFO request log runs exactly as in production.
@@ -146,7 +148,8 @@ def _gemini_client_factory(requests: list[httpx.Request]) -> Callable[..., httpx
             200,
             json={
                 "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1},
+                "usageMetadata": usage_metadata
+                or {"promptTokenCount": 1, "candidatesTokenCount": 1},
             },
         )
 
@@ -226,3 +229,102 @@ def test_gateway_logs_never_contain_the_gemini_api_key(
     ]
     assert provider_log_lines, "httpx should log the Gemini request"
     assert GEMINI_KEY_CANARY not in caplog.text
+
+
+# A thinking model's usage: a 100-token answer after 3,000 thinking tokens.
+THINKING_USAGE = {
+    "promptTokenCount": 1000,
+    "candidatesTokenCount": 100,
+    "thoughtsTokenCount": 3000,
+    "totalTokenCount": 4100,
+}
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "usage_metadata",
+    [
+        pytest.param(THINKING_USAGE, id="thoughts-reported-apart"),
+        # Some responses already count the thoughts in ``candidatesTokenCount``
+        # (``totalTokenCount`` is then prompt + candidates): never count them twice.
+        pytest.param(
+            THINKING_USAGE | {"candidatesTokenCount": 3100}, id="thoughts-inside-candidates"
+        ),
+    ],
+)
+async def test_complete_counts_thinking_tokens_as_output(usage_metadata: dict[str, int]) -> None:
+    """Gemini thinking tokens are output tokens, and Google bills them at the output rate.
+
+    ``candidatesTokenCount`` covers only the answer; thinking models (every Gemini
+    4 model, and Gemini 4 Neon thinks at ``high`` unless told otherwise) report
+    their thoughts in ``thoughtsTokenCount``. Reading only the answer count
+    under-billed every thinking response and under-reported its output tokens.
+    """
+    adapter = GoogleGeminiAdapter(api_key="test-key", timeout_seconds=5.0)
+
+    with patch("adapters.google.httpx.AsyncClient", _gemini_client_factory([], usage_metadata)):
+        result = await adapter.complete(
+            GEMINI_FRONTIER_MODEL, [ChatMessage(role="user", content="Hi.")], max_tokens=8000
+        )
+
+    assert (result.input_tokens, result.output_tokens) == (1000, 3100)
+    assert result.cost_usd == pytest.approx(
+        adapter.estimate_cost(GEMINI_FRONTIER_MODEL, 1000, 3100)
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_chat_completion_usage_and_spend_include_gemini_thinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """A chat completion answered by a thinking Gemini model reports and bills its thoughts.
+
+    The spend ledger feeds virtual-key budgets, ``GET /v1/spend``, and cost
+    reports, so it must hold what Google bills: the 3,000 thinking tokens as
+    well as the 100-token answer, for JSON and streamed completions alike.
+    """
+    settings = RouterSettings(
+        audit_log_path=str(tmp_path / "audit-log.jsonl"),
+        spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
+        idempotency_path=str(tmp_path / "idempotency.sqlite3"),
+        feedback_path=str(tmp_path / "feedback.sqlite3"),
+        failover_priority=[GEMINI_FRONTIER_MODEL],
+    )
+    adapter = GoogleGeminiAdapter(api_key="test-key", timeout_seconds=5.0)
+    registry = AdapterRegistry({"google": adapter})
+    router = NexusRouter(settings, registry)
+    guards = GatewayGuardService(
+        idempotency_store=IdempotencyStore(settings.idempotency_path),
+        tenant_rate_limiter=TenantRateLimiter(capacity=60, refill_per_second=1.0),
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "get_adapter_registry", lambda: registry)
+    monkeypatch.setattr(main, "get_router", lambda: router)
+    monkeypatch.setattr(main, "get_response_cache", lambda: ResponseCache(enabled=False))
+    monkeypatch.setattr(main, "get_gateway_guards", lambda: guards)
+
+    with patch("adapters.google.httpx.AsyncClient", _gemini_client_factory([], THINKING_USAGE)):
+        response = TestClient(main.app).post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "What is 6 x 7?"}],
+                "max_tokens": 8000,
+                "stream": stream,
+            },
+            headers={"X-Router-Strategy": "failover-priority"},
+        )
+
+    assert response.status_code == 200
+    billed = adapter.estimate_cost(GEMINI_FRONTIER_MODEL, 1000, 3100)
+    if not stream:
+        body = response.json()
+        assert body["model"] == GEMINI_FRONTIER_MODEL
+        assert body["usage"] == {
+            "prompt_tokens": 1000,
+            "completion_tokens": 3100,
+            "total_tokens": 4100,
+        }
+        assert body["router"]["cost_usd"] == pytest.approx(billed)
+    spend = router.spend_ledger.summary()
+    assert spend.request_count == 1
+    assert spend.total_cost_usd == pytest.approx(billed)
