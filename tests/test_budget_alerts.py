@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from api.errors import GatewayError
 from api.keys import KeyGate
 from router.config import RouterSettings, default_model_catalog
+from safety import alert_webhooks, budget_alerts
 from safety.alert_webhooks import (
     DeliveryResult,
     WebhookConfig,
@@ -28,7 +29,9 @@ from safety.alert_webhooks import (
     WebhookTargetError,
     check_resolved_target,
     check_webhook_url,
+    is_refused_address,
     parse_webhook_secret,
+    resolve_with_deadline,
     sign_payload,
 )
 from safety.budget_alerts import (
@@ -1064,3 +1067,291 @@ def test_webhook_urls_never_reach_the_httpx_request_log(caplog: pytest.LogCaptur
         client.get("https://api.example.com/v1/models")
     assert "s3cr3t-token" not in caplog.text and "sig=abc" not in caplog.text
     assert "api.example.com" in caplog.text
+
+
+# --- Post-merge review findings (#370) ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("address", "refused"),
+    [
+        ("fec0::1", True),
+        ("4000::1", True),
+        ("64:ff9b::a00:1", True),
+        ("64:ff9b::808:808", False),
+        ("2606:4700:4700::1111", False),
+    ],
+)
+def test_site_local_reserved_and_nat64_private_targets_are_refused(
+    address: str, refused: bool
+) -> None:
+    """is_global accepts fec0::/10 and 4000::/3; NAT64 addresses are judged by their IPv4."""
+    assert is_refused_address(address) is refused
+
+
+def test_international_host_names_go_out_in_their_ascii_form() -> None:
+    """Host and TLS SNI carry the IDNA name; httpx cannot encode a Unicode Host header."""
+    url = "https://bücher.example/hook"
+    receiver = Receiver()
+    sender = WebhookSender(
+        webhook_config(urls=(url,)), transport=receiver.transport, resolver=public_resolver
+    )
+    assert sender.send(url, "evt_1", b"{}", int(NOON)).ok
+    request = receiver.requests[0]
+    assert request.headers["host"] == "xn--bcher-kva.example"
+    assert request.extensions["sni_hostname"] == "xn--bcher-kva.example"
+
+
+def test_the_next_checked_address_is_tried_when_one_is_unreachable() -> None:
+    """A dead first A record does not doom every retry while another address answers."""
+    attempted: list[str] = []
+
+    def first_down(request: httpx.Request) -> httpx.Response:
+        attempted.append(request.url.host)
+        if request.url.host == PUBLIC_IP:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(204)
+
+    sender = WebhookSender(
+        webhook_config(),
+        transport=httpx.MockTransport(first_down),
+        resolver=lambda host, port: [PUBLIC_IP, "93.184.216.35"],
+    )
+    assert sender.send(URL, "evt_1", b"{}", int(NOON)).ok
+    assert attempted == [PUBLIC_IP, "93.184.216.35"]
+
+
+def test_an_attempt_has_an_overall_deadline() -> None:
+    """A receiver that trickles its answer cannot hold the dispatcher past the deadline."""
+
+    def trickle(request: httpx.Request) -> httpx.Response:
+        time.sleep(2.0)
+        return httpx.Response(204)
+
+    sender = WebhookSender(
+        webhook_config(timeout_seconds=0.2),
+        transport=httpx.MockTransport(trickle),
+        resolver=public_resolver,
+    )
+    started = time.monotonic()
+    result = sender.send(URL, "evt_1", b"{}", int(NOON))
+    assert time.monotonic() - started < 1.5
+    assert (result.ok, result.retryable) == (False, True)
+
+
+def test_outstanding_dns_lookups_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lookups that hang past their timeout hold a slot; at capacity no new thread starts."""
+    monkeypatch.setattr(
+        alert_webhooks, "_DNS_LOOKUP_SLOTS", threading.BoundedSemaphore(8), raising=False
+    )
+    release = threading.Event()
+    calls: list[str] = []
+
+    def hanging(host: str, port: int) -> list[str]:
+        calls.append(host)
+        release.wait(5.0)
+        return [PUBLIC_IP]
+
+    try:
+        for _ in range(9):
+            with pytest.raises(OSError):
+                resolve_with_deadline(hanging, "hooks.example.com", 443, 0.01)
+        assert len(calls) == 8
+    finally:
+        release.set()
+
+    def lookup_succeeds() -> bool:
+        try:
+            return list(resolve_with_deadline(public_resolver, "a.example", 443, 1.0)) == [
+                PUBLIC_IP
+            ]
+        except OSError:
+            return False
+
+    assert wait_for(lookup_succeeds)
+
+
+def test_each_test_destination_is_signed_when_it_is_sent(tmp_path: Path) -> None:
+    """Slow destinations do not push later signatures out of the receivers' tolerance."""
+    harness = Harness(tmp_path)
+    timestamps: list[int] = []
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        timestamps.append(int(request.headers["webhook-timestamp"]))
+        harness.clock.now += 400
+        return httpx.Response(204)
+
+    config = webhook_config(urls=(URL, "https://other.example.com/hook"))
+    service = BudgetAlertService(
+        store=harness.store,
+        keys=harness.keys,
+        ledger=harness.ledger,
+        config=config,
+        sender=WebhookSender(config, transport=httpx.MockTransport(slow), resolver=public_resolver),
+        clock=harness.clock,
+    )
+    service.send_test()
+    assert timestamps == [int(NOON), int(NOON) + 400]
+
+
+def test_a_worker_only_claims_deliveries_for_its_own_destinations(tmp_path: Path) -> None:
+    """During a rolling update an old worker leaves a newly added URL to the new workers."""
+    added = "https://new.example.com/hook"
+    harness = Harness(tmp_path, config=webhook_config(urls=(URL, added)))
+    key = harness.key(alert_thresholds=[50])
+    harness.settle(key, 0.6)
+    old_config = webhook_config()
+    old_worker = WebhookDispatcher(
+        harness.store,
+        old_config,
+        sender=WebhookSender(
+            old_config, transport=harness.receiver.transport, resolver=public_resolver
+        ),
+        clock=harness.clock,
+        background=False,
+    )
+    old_worker.deliver_due()
+    statuses = {
+        delivery.destination: delivery.status
+        for delivery in harness.store.history(key.key_id)[0][0].deliveries
+    }
+    assert statuses == {
+        "https://hooks.example.com": "delivered",
+        "https://new.example.com": "pending",
+    }
+
+
+def test_the_gate_reads_only_the_current_window(tmp_path: Path) -> None:
+    """Spend already written in the next window never refuses a request in this one."""
+    harness = Harness(tmp_path)
+    raw_key, key = harness.keys.create(max_budget_usd=1.0, budget_duration="1d")
+    harness.spend(key, 0.6)
+    harness.ledger.record(
+        request_id="next-window",
+        tenant="t",
+        provider="openai",
+        model="gpt-6.2-sol",
+        cost_usd=0.6,
+        recorded_at=NOON + DAY,
+        api_key_id=key.key_id,
+    )
+    settings = RouterSettings(_env_file=None, auth_mode="virtual_keys", master_key="m" * 32)  # type: ignore[call-arg]
+    gate = KeyGate(
+        settings=settings,
+        store=harness.keys,
+        ledger=harness.ledger,
+        catalog=default_model_catalog(),
+        rate_limiter=KeyRateLimiter(),
+        clock=harness.clock,
+    )
+    access = gate.admit(f"Bearer {raw_key}", metered=True)
+    assert access.limits is not None
+    assert access.limits.remaining_budget_usd == pytest.approx(0.4)
+
+
+def test_a_settlement_is_evaluated_through_its_own_ledger_record(tmp_path: Path) -> None:
+    """A queued earlier settlement never claims a crossing that a later one caused."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.spend(key, 0.4)
+    harness.ledger.record(
+        request_id="later",
+        tenant="t",
+        provider="openai",
+        model="gpt-6.2-sol",
+        cost_usd=0.2,
+        recorded_at=NOON + 10,
+        api_key_id=key.key_id,
+    )
+    stored = harness.keys.get(key.key_id)
+    assert harness.service.evaluate(stored, at=NOON, request_id="earlier") == []
+    later = harness.service.evaluate(stored, at=NOON + 10, request_id="later")
+    assert [json.loads(candidate.payload)["data"]["request_id"] for candidate in later] == ["later"]
+
+
+def test_queued_evaluations_use_the_budget_in_force_at_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raising the budget after a settlement does not erase the alert that settlement crossed."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.spend(key, 0.6)
+    release = threading.Event()
+    run = harness.service._run
+
+    def delayed(evaluation: Any) -> None:  # noqa: ANN401
+        release.wait(5.0)
+        run(evaluation)
+
+    monkeypatch.setattr(harness.service, "_run", delayed)
+    harness.service.key_spend_settled(key.key_id, "req-1")
+    harness.keys.update(key.key_id, {"max_budget_usd": 2.0})
+    release.set()
+    assert wait_for(lambda: harness.store.history(key.key_id)[1] == 1)
+    assert harness.store.history(key.key_id)[0][0].max_budget_usd == 1.0
+
+
+def test_keys_whose_levels_are_all_recorded_skip_the_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A soft-only lifetime key stops summing its whole history once its alert exists."""
+    harness = Harness(tmp_path)
+    key = harness.key(max_budget_usd=None, budget_duration=None, soft_budget_usd=1.0)
+    assert harness.settle(key, 1.5) == ["soft"]
+
+    def no_scan(*args: object, **kwargs: object) -> tuple[float, int]:
+        raise AssertionError("the ledger was scanned")
+
+    monkeypatch.setattr(harness.ledger, "key_spend", no_scan)
+    assert harness.service.evaluate(harness.keys.get(key.key_id)) == []
+
+
+class _BrokenThread:
+    """Thread double whose start() fails like an exhausted process thread limit."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+    def is_alive(self) -> bool:
+        return False
+
+
+def test_a_failed_evaluator_start_never_changes_a_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate still answers 402, and the router's settlement call still returns."""
+    harness = Harness(tmp_path)
+    raw_key, key = harness.keys.create(max_budget_usd=1.0, budget_duration="1d")
+    harness.spend(key, 1.0)
+    monkeypatch.setattr(budget_alerts.threading, "Thread", _BrokenThread)
+    settings = RouterSettings(_env_file=None, auth_mode="virtual_keys", master_key="m" * 32)  # type: ignore[call-arg]
+    gate = KeyGate(
+        settings=settings,
+        store=harness.keys,
+        ledger=harness.ledger,
+        catalog=default_model_catalog(),
+        rate_limiter=KeyRateLimiter(),
+        clock=harness.clock,
+        alerts=harness.service,
+    )
+    with pytest.raises(GatewayError) as refused:
+        gate.admit(f"Bearer {raw_key}", metered=True)
+    assert refused.value.status_code == 402
+    harness.service.key_spend_settled(key.key_id, "req-1")
+
+
+def test_reconciliation_recovers_evaluations_that_never_ran(tmp_path: Path) -> None:
+    """Spend whose evaluation was dropped or lost in a crash alerts from the durable ledger."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.spend(key, 0.6)
+    harness.clock.now += DAY
+    assert harness.service.reconcile() == 1
+    alerts = harness.store.history(key.key_id)[0]
+    assert [(alert.threshold_percent, alert.window_end) for alert in alerts] == [
+        (50, NOON + DAY / 2)
+    ]
+    assert harness.service.reconcile() == 0

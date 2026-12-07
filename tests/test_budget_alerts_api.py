@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ from cache.response_cache import ResponseCache
 from router.audit import AuditLog
 from router.config import RouterSettings
 from router.engine import NexusRouter
+from router.schemas import ChatMessage, KeyLimits, RouterRequest
 from safety.alert_webhooks import WebhookSender
 from safety.budget_alerts import BudgetAlertService, BudgetAlertStore, WebhookDispatcher
 from safety.gateway_guards import GatewayGuardService
@@ -509,3 +511,48 @@ def test_alerts_without_destinations_are_recorded_but_not_sent(
     assert page["data"][0]["deliveries"] == []
     test = gw.client.post("/v1/alerts/test", headers=MASTER)
     assert (test.status_code, test.json()["error"]["code"]) == (400, "budget_alerts_not_configured")
+
+
+class _RecordingListener:
+    """Key spend listener that records what the router tells it."""
+
+    def __init__(self) -> None:
+        self.settled: list[tuple[str, str, float | None]] = []
+
+    def key_spend_settled(
+        self, api_key_id: str, request_id: str, settled_at: float | None = None
+    ) -> None:
+        self.settled.append((api_key_id, request_id, settled_at))
+
+    def key_budget_refused(
+        self, api_key_id: str, request_id: str, refused_at: float | None = None
+    ) -> None:
+        return None
+
+
+async def test_the_router_reports_the_ledger_record_time(tmp_path: Path) -> None:
+    """The listener gets the settled row's own timestamp, not a later clock reading."""
+    settings = RouterSettings(  # type: ignore[call-arg]
+        _env_file=None,
+        audit_log_path=str(tmp_path / "audit-log.jsonl"),
+        spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
+        feedback_path=str(tmp_path / "feedback.sqlite3"),
+    )
+    registry = AdapterRegistry(
+        {name: MockProviderAdapter(name) for name in ("openai", "anthropic", "google", "moonshot")}
+    )
+    listener = _RecordingListener()
+    router = NexusRouter(settings, registry, key_spend_listener=listener)
+    request = RouterRequest(
+        request_id="req-1",
+        messages=[ChatMessage(role="user", content="Summarize the on-call notes.")],
+        api_key_id="vk_test",
+        key_limits=KeyLimits(remaining_budget_usd=1.0),
+        max_tokens=16,
+    )
+    await router.complete(request)
+    with sqlite3.connect(settings.spend_ledger_path) as connection:
+        (recorded_at,) = connection.execute(
+            "SELECT recorded_at FROM spend_events WHERE request_id = 'req-1'"
+        ).fetchone()
+    assert listener.settled == [("vk_test", "req-1", recorded_at)]
