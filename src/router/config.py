@@ -11,6 +11,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    StrictInt,
     field_validator,
     model_validator,
 )
@@ -210,7 +211,8 @@ class RouterSettings(BaseSettings):
     budget_alerts_enabled: bool = False
     budget_alert_webhook_urls: list[str] = Field(default_factory=list)
     budget_alert_webhook_secret: SecretStr | None = None
-    budget_alert_default_thresholds: list[int] = Field(
+    # Strict: true, "50", or 50.0 must not quietly become a percentage.
+    budget_alert_default_thresholds: list[StrictInt] = Field(
         default_factory=lambda: list(DEFAULT_ALERT_THRESHOLDS)
     )
     budget_alert_timeout_seconds: Annotated[float, Field(gt=0.0, le=60.0)] = 5.0
