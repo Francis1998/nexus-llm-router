@@ -8,6 +8,8 @@ import hmac
 import json
 import math
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +17,11 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from router.config import RouterSettings
+from api.errors import GatewayError
+from api.keys import KeyGate
+from router.config import RouterSettings, default_model_catalog
 from safety.alert_webhooks import (
+    DeliveryResult,
     WebhookConfig,
     WebhookSender,
     WebhookTargetError,
@@ -36,7 +41,13 @@ from safety.budget_alerts import (
     next_threshold,
 )
 from safety.spend_ledger import SpendLedger
-from safety.virtual_keys import VirtualKey, VirtualKeyStore, budget_window, check_alert_thresholds
+from safety.virtual_keys import (
+    KeyRateLimiter,
+    VirtualKey,
+    VirtualKeyStore,
+    budget_window,
+    check_alert_thresholds,
+)
 
 # The Standard Webhooks reference test secret (public, test-only).
 SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"  # noqa: S105
@@ -720,3 +731,312 @@ def test_dispatcher_thread_delivers_in_the_background(tmp_path: Path) -> None:
     finally:
         dispatcher.stop()
     verify_standard_webhook(SECRET, receiver.requests[0].headers, receiver.requests[0].content)
+
+
+# --- Review findings (PR #370) ------------------------------------------------------------
+
+
+def wait_for(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
+    """Poll ``predicate`` until it holds or ``timeout`` seconds pass."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_settlement_never_waits_for_alert_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The router's listener call returns at once; a slow alert store delays only the alert."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.spend(key, 0.6)
+    release = threading.Event()
+    record = harness.store.record
+
+    def slow_record(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        release.wait(5.0)
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(harness.store, "record", slow_record)
+    started = time.monotonic()
+    harness.service.key_spend_settled(key.key_id, "req-1")
+    assert time.monotonic() - started < 1.0
+    release.set()
+    assert wait_for(lambda: harness.store.history(key.key_id)[1] == 1)
+
+
+def test_deliveries_connect_to_the_address_that_passed_the_check() -> None:
+    """The request goes to the checked IP; Host and TLS SNI keep the hostname."""
+    receiver = Receiver()
+    sender = WebhookSender(webhook_config(), transport=receiver.transport, resolver=public_resolver)
+    assert sender.send(URL, "evt_1", b"{}", int(NOON)).ok
+    request = receiver.requests[0]
+    assert (request.url.host, request.url.path) == (PUBLIC_IP, "/nexus/budget")
+    assert request.headers["host"] == "hooks.example.com"
+    assert request.extensions["sni_hostname"] == "hooks.example.com"
+
+
+def test_environment_proxies_cannot_bypass_the_address_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTPS_PROXY is not trusted: a proxy would resolve and connect to the host itself."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    clients: list[httpx.Client] = []
+    real_client = httpx.Client
+
+    def recording_client(*args: Any, **kwargs: Any) -> httpx.Client:  # noqa: ANN401
+        client = real_client(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "Client", recording_client)
+    receiver = Receiver()
+    sender = WebhookSender(webhook_config(), transport=receiver.transport, resolver=public_resolver)
+    assert sender.send(URL, "evt_1", b"{}", int(NOON)).ok
+    assert [client.trust_env for client in clients] == [False]
+
+
+@pytest.mark.parametrize("url", ["https://a..b/x", f"https://{'a' * 64}.example.com/x"])
+def test_malformed_host_names_are_refused(url: str) -> None:
+    """Empty or over-long labels never reach the resolver."""
+    with pytest.raises(WebhookTargetError):
+        check_webhook_url(url)
+
+
+def test_a_host_the_resolver_cannot_encode_fails_without_raising() -> None:
+    """A resolver's UnicodeError is a final failure, not an exception in the dispatcher."""
+
+    def idna_error(host: str, port: int) -> list[str]:
+        raise UnicodeError("label empty or too long")
+
+    sender = WebhookSender(webhook_config(), transport=Receiver().transport, resolver=idna_error)
+    result = sender.send(URL, "evt_1", b"{}", int(NOON))
+    assert (result.ok, result.retryable) == (False, False)
+
+
+class _FlakySender:
+    """Sender double: the first attempt raises, later ones succeed."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def send(self, url: str, message_id: str, payload: bytes, timestamp: int) -> DeliveryResult:
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("unexpected sender bug")
+        return DeliveryResult(True, status_code=204)
+
+
+def test_one_failing_delivery_never_blocks_the_others(tmp_path: Path) -> None:
+    """An unexpected error in one attempt is recorded and the next delivery still goes out."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50, 80])
+    harness.settle(key, 0.9)
+    sender = _FlakySender()
+    dispatcher = WebhookDispatcher(
+        harness.store, harness.config, sender=sender, clock=harness.clock, background=False
+    )
+    assert dispatcher.deliver_due() == 2
+    statuses = sorted(alert.deliveries[0].status for alert in harness.store.history(key.key_id)[0])
+    assert statuses == ["delivered", "pending"]
+
+
+def test_a_stale_attempt_cannot_overwrite_a_newer_delivery(tmp_path: Path) -> None:
+    """A dispatcher whose lease expired mid-attempt cannot undo another one's success."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.settle(key, 0.6)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_failure(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        release.wait(5.0)
+        return httpx.Response(500)
+
+    slow = WebhookDispatcher(
+        harness.store,
+        harness.config,
+        sender=WebhookSender(
+            harness.config, transport=httpx.MockTransport(slow_failure), resolver=public_resolver
+        ),
+        clock=harness.clock,
+        background=False,
+    )
+    worker = threading.Thread(target=slow.deliver_due)
+    worker.start()
+    assert entered.wait(5.0)
+    harness.clock.now += 3600
+    assert harness.dispatcher.deliver_due() == 1
+    release.set()
+    worker.join(5.0)
+    delivery = harness.store.history(key.key_id)[0][0].deliveries[0]
+    assert (delivery.status, delivery.attempts, delivery.last_status_code) == ("delivered", 1, 204)
+
+
+def test_each_delivery_is_claimed_right_before_its_attempt(tmp_path: Path) -> None:
+    """Slow attempts never let another dispatcher send a delivery this one still holds."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[30, 60, 90])
+    harness.settle(key, 0.95)
+    sent: list[str] = []
+    other = Receiver()
+    other_dispatcher = WebhookDispatcher(
+        harness.store,
+        harness.config,
+        sender=WebhookSender(harness.config, transport=other.transport, resolver=public_resolver),
+        clock=harness.clock,
+        background=False,
+    )
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["webhook-id"])
+        harness.clock.now += 30
+        if len(sent) == 2:
+            other_dispatcher.deliver_due()
+        return httpx.Response(204)
+
+    dispatcher = WebhookDispatcher(
+        harness.store,
+        harness.config,
+        sender=WebhookSender(
+            harness.config, transport=httpx.MockTransport(slow), resolver=public_resolver
+        ),
+        clock=harness.clock,
+        background=False,
+    )
+    dispatcher.deliver_due()
+    ids = sent + [request.headers["webhook-id"] for request in other.requests]
+    assert sorted(ids) == sorted({alert.event_id for alert in harness.store.history(key.key_id)[0]})
+
+
+@pytest.mark.parametrize("value", [[True], ["50"], [50.0]])
+def test_default_thresholds_must_be_integers(value: list[object]) -> None:
+    """true, "50", and 50.0 are not silently turned into percentages."""
+    with pytest.raises(ValidationError):
+        RouterSettings(_env_file=None, budget_alert_default_thresholds=value)  # type: ignore[call-arg]
+
+
+def test_a_slow_dns_lookup_is_bounded_by_the_attempt_timeout() -> None:
+    """A resolver that hangs costs at most the timeout and the attempt is retried later."""
+
+    def hanging(host: str, port: int) -> list[str]:
+        time.sleep(2.0)
+        return [PUBLIC_IP]
+
+    receiver = Receiver()
+    sender = WebhookSender(
+        webhook_config(timeout_seconds=0.2), transport=receiver.transport, resolver=hanging
+    )
+    started = time.monotonic()
+    result = sender.send(URL, "evt_1", b"{}", int(NOON))
+    assert time.monotonic() - started < 1.5
+    assert (result.ok, result.retryable, receiver.requests) == (False, True, [])
+
+
+def test_queued_deliveries_fail_after_every_destination_is_removed(tmp_path: Path) -> None:
+    """With no URL left, the dispatcher still starts and settles what an earlier run queued."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.settle(key, 0.6)
+    dispatcher = WebhookDispatcher(
+        harness.store, webhook_config(urls=()), clock=harness.clock, idle_seconds=0.05
+    )
+    try:
+        dispatcher.start()
+        assert wait_for(
+            lambda: harness.store.history(key.key_id)[0][0].deliveries[0].status == "failed"
+        )
+    finally:
+        dispatcher.stop()
+
+
+def test_a_refusal_is_recorded_in_the_window_it_happened_in(tmp_path: Path) -> None:
+    """The gate's 402 just before a reset is not attributed to the next window."""
+    midnight = NOON + DAY / 2
+    gate_clock, alert_clock = Clock(midnight - 0.5), Clock(midnight + 0.5)
+    harness = Harness(tmp_path, clock=alert_clock)
+    raw_key, key = harness.keys.create(
+        max_budget_usd=1.0, budget_duration="1d", alert_thresholds=[]
+    )
+    harness.ledger.record(
+        request_id="r1",
+        tenant="t",
+        provider="openai",
+        model="gpt-6.2-sol",
+        cost_usd=1.0,
+        recorded_at=midnight - 60,
+        api_key_id=key.key_id,
+    )
+    settings = RouterSettings(_env_file=None, auth_mode="virtual_keys", master_key="m" * 32)  # type: ignore[call-arg]
+    gate = KeyGate(
+        settings=settings,
+        store=harness.keys,
+        ledger=harness.ledger,
+        catalog=default_model_catalog(),
+        rate_limiter=KeyRateLimiter(),
+        clock=gate_clock,
+        alerts=harness.service,
+    )
+    with pytest.raises(GatewayError):
+        gate.admit(f"Bearer {raw_key}", metered=True)
+    assert wait_for(lambda: harness.store.history(key.key_id)[1] == 1)
+    alert = harness.store.history(key.key_id)[0][0]
+    assert (alert.event_type, alert.window_end, alert.spend_usd) == (EXHAUSTED, midnight, 1.0)
+
+
+def test_spend_after_the_window_ends_is_not_counted_in_it(tmp_path: Path) -> None:
+    """Window spend is bounded on both sides: a later window's rows never cross this one."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    harness.spend(key, 0.3)
+    harness.ledger.record(
+        request_id="next-window",
+        tenant="t",
+        provider="openai",
+        model="gpt-6.2-sol",
+        cost_usd=0.5,
+        recorded_at=NOON + DAY,
+        api_key_id=key.key_id,
+    )
+    assert harness.service.evaluate(harness.keys.get(key.key_id)) == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"max_budget_usd": None}, {"max_budget_usd": 1.0, "alert_thresholds": []}],
+)
+def test_keys_that_cannot_alert_skip_the_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fields: dict[str, object]
+) -> None:
+    """No hard-budget threshold and no soft budget: settlement reads no spend."""
+    harness = Harness(tmp_path)
+    key = harness.key(**fields)
+
+    def no_scan(*args: object, **kwargs: object) -> tuple[float, int]:
+        raise AssertionError("the ledger was scanned")
+
+    monkeypatch.setattr(harness.ledger, "key_spend", no_scan)
+    assert harness.service.evaluate(harness.keys.get(key.key_id)) == []
+
+
+def test_a_new_window_length_with_the_same_start_re_arms_alerts(tmp_path: Path) -> None:
+    """1h -> 1d at 00:30 UTC: both windows start at 00:00 but are different windows."""
+    harness = Harness(tmp_path, clock=Clock(NOON - DAY / 2 + 1800))
+    key = harness.key(budget_duration="1h", alert_thresholds=[50])
+    assert harness.settle(key, 0.6) == ["50%"]
+    harness.keys.update(key.key_id, {"budget_duration": "1d"})
+    assert harness.settle(key, 0.0) == ["50%"]
+
+
+def test_restoring_an_earlier_budget_re_arms_alerts(tmp_path: Path) -> None:
+    """$1 -> $2 -> $1 in one window: the restored budget's 50 % alerts again."""
+    harness = Harness(tmp_path)
+    key = harness.key(alert_thresholds=[50])
+    assert harness.settle(key, 0.6) == ["50%"]
+    harness.keys.update(key.key_id, {"max_budget_usd": 2.0})
+    assert harness.settle(key, 0.0) == []
+    harness.keys.update(key.key_id, {"max_budget_usd": 1.0})
+    assert harness.settle(key, 0.0) == ["50%"]
