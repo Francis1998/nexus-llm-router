@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import threading
 import time
@@ -1041,3 +1042,25 @@ def test_restoring_an_earlier_budget_re_arms_alerts(tmp_path: Path) -> None:
     assert harness.settle(key, 0.0) == []
     harness.keys.update(key.key_id, {"max_budget_usd": 1.0})
     assert harness.settle(key, 0.0) == ["50%"]
+
+
+def test_the_webhook_config_never_shows_its_signing_key() -> None:
+    """The dataclass repr (debug output, error reports) leaves the HMAC key out."""
+    key = parse_webhook_secret(SECRET)
+    shown = repr(webhook_config())
+    assert repr(key) not in shown and key.hex() not in shown
+
+
+def test_webhook_urls_never_reach_the_httpx_request_log(caplog: pytest.LogCaptureFixture) -> None:
+    """httpx logs URLs at INFO: webhook paths can carry tokens; other requests stay logged."""
+    caplog.set_level(logging.INFO, logger="httpx")
+    url = "https://hooks.example.com/services/T000/B000/s3cr3t-token?sig=abc"
+    receiver = Receiver()
+    sender = WebhookSender(
+        webhook_config(urls=(url,)), transport=receiver.transport, resolver=public_resolver
+    )
+    assert sender.send(url, "evt_1", b"{}", int(NOON)).ok
+    with httpx.Client(transport=receiver.transport) as client:
+        client.get("https://api.example.com/v1/models")
+    assert "s3cr3t-token" not in caplog.text and "sig=abc" not in caplog.text
+    assert "api.example.com" in caplog.text
