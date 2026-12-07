@@ -14,11 +14,11 @@ names, never tool inputs or results.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from typing import Any
 
-from adapters.tool_calls import arguments_object
 from api.errors import GatewayError
 from api.schemas import AnthropicToolUseBlock, MessageCountTokensRequest
 from router.schemas import (
@@ -207,6 +207,37 @@ def _tool_choice(
     return router_choice, (False if disable_parallel else None)
 
 
+def json_object(text: str) -> dict[str, Any] | None:
+    """Decode ``text`` as a JSON object (RFC 8259), or return ``None``.
+
+    Stricter than ``json.loads``: ``NaN``, ``Infinity``, and numbers that
+    overflow to infinity are not JSON, so they make the document invalid instead
+    of becoming floats that serialize as ``null`` or as invalid JSON.
+
+    Args:
+        text: JSON-encoded tool arguments.
+
+    Returns:
+        The decoded object, or ``None`` when ``text`` is not a JSON object.
+    """
+    try:
+        decoded = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _reject_constant(name: str) -> float:
+    raise ValueError(f"{name} is not a JSON number")
+
+
+def _finite_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError(f"{literal} is out of range")
+    return value
+
+
 def tool_use_block(call: ToolCall) -> AnthropicToolUseBlock:
     """Render a routed tool call as an Anthropic ``tool_use`` content block.
 
@@ -215,10 +246,13 @@ def tool_use_block(call: ToolCall) -> AnthropicToolUseBlock:
 
     Returns:
         The block, with ``input`` decoded from the call's JSON arguments
-        (``{}`` when a call cut off at ``max_tokens`` left them incomplete).
+        (``{}`` when a call cut off at ``max_tokens`` left them incomplete or
+        not a JSON object; finished calls are checked by
+        :func:`api.anthropic_messages.decodable_tool_calls` first).
     """
+    decoded = json_object(call.function.arguments)
     return AnthropicToolUseBlock(
-        id=call.id, name=call.function.name, input=arguments_object(call.function.arguments)
+        id=call.id, name=call.function.name, input={} if decoded is None else decoded
     )
 
 

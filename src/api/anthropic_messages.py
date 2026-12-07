@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from api.anthropic_tools import input_json_chunks, tool_use_block
+from api.anthropic_tools import input_json_chunks, json_object, tool_use_block
 from api.errors import ROUTING_ERRORS, GatewayError, routing_error
 from api.schemas import (
     AnthropicMessage,
@@ -370,7 +370,13 @@ class _Conversation:
         tool_input = block["input"]
         if not isinstance(tool_input, Mapping):
             raise _invalid(f"{location}.input: Input should be a valid dictionary")
-        arguments = json.dumps(dict(tool_input))
+        try:
+            arguments = json.dumps(dict(tool_input), allow_nan=False)
+        except ValueError as error:
+            raise _invalid(
+                f"{location}.input: Input should be valid JSON; NaN and Infinity are not JSON "
+                "numbers"
+            ) from error
         return ToolCall(id=call_id, function=ToolCallFunction(name=name, arguments=arguments))
 
     def _tool_result(
@@ -682,7 +688,7 @@ def complete_message(
     text, matched = apply_stop_sequences(router_response.content, stop_sequences)
     calls = [] if matched is not None else router_response.tool_calls
     if not decodable_tool_calls(router_response.model_copy(update={"tool_calls": calls})):
-        broken = next(call for call in calls if not _is_json_object(call.function.arguments))
+        broken = next(call for call in calls if json_object(call.function.arguments) is None)
         raise GatewayError(
             502,
             f"the routed model returned tool call '{broken.id}' ({broken.function.name}) whose "
@@ -713,9 +719,10 @@ def decodable_tool_calls(router_response: RouterResponse) -> bool:
     """Return whether every tool call of a routed answer can become a ``tool_use`` block.
 
     ``input`` must be an object, so a call the model finished with arguments
-    that are not a JSON object is undecodable (forwarding ``{}`` would run the
-    tool with other input). A call cut off at ``max_tokens`` keeps an empty
-    ``input`` next to ``stop_reason: "max_tokens"``.
+    that are not a JSON object (including ``NaN`` / ``Infinity`` numbers) is
+    undecodable: forwarding ``{}`` would run the tool with other input. A call
+    cut off at ``max_tokens`` keeps an empty ``input`` next to
+    ``stop_reason: "max_tokens"``.
 
     Args:
         router_response: Routed completion.
@@ -725,14 +732,9 @@ def decodable_tool_calls(router_response: RouterResponse) -> bool:
     """
     if router_response.finish_reason == "length":
         return True
-    return all(_is_json_object(call.function.arguments) for call in router_response.tool_calls)
-
-
-def _is_json_object(arguments: str) -> bool:
-    try:
-        return isinstance(json.loads(arguments), dict)
-    except ValueError:
-        return False
+    return all(
+        json_object(call.function.arguments) is not None for call in router_response.tool_calls
+    )
 
 
 def tool_message_events(
