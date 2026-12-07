@@ -49,8 +49,14 @@ MESSAGES_PATH = "/v1/messages"
 COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 
 _TEXT_BLOCK_FIELDS = frozenset({"type", "text", "cache_control", "citations"})
-_TOOL_USE_FIELDS = frozenset({"type", "id", "name", "input", "cache_control"})
-_TOOL_RESULT_FIELDS = frozenset({"type", "tool_use_id", "content", "is_error", "cache_control"})
+# ``caller`` and ``toolset_name`` come back in SDK-replayed blocks; only their
+# direct-call / null values are routable (see ``_check_tool_origin``).
+_TOOL_USE_FIELDS = frozenset(
+    {"type", "id", "name", "input", "cache_control", "caller", "toolset_name"}
+)
+_TOOL_RESULT_FIELDS = frozenset(
+    {"type", "tool_use_id", "content", "is_error", "cache_control", "toolset_name"}
+)
 _OUTPUT_CONFIG_FIELDS = frozenset({"effort", "format"})
 _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
@@ -285,6 +291,7 @@ class _Conversation:
     def _tool_use(self, block: Mapping[str, Any], location: str) -> ToolCall:
         self._require_tools(location)
         _check_fields(block, _TOOL_USE_FIELDS, location)
+        _check_tool_origin(block, location)
         call_id = _required_string(block, "id", location)
         if call_id in self._seen:
             raise _invalid(f"{location}.id: `tool_use` ids must be unique; '{call_id}' repeats.")
@@ -305,6 +312,7 @@ class _Conversation:
     ) -> ChatMessage:
         self._require_tools(location)
         _check_fields(block, _TOOL_RESULT_FIELDS, location)
+        _check_tool_origin(block, location)
         call_id = _required_string(block, "tool_use_id", location)
         if call_id not in self._pending:
             raise _invalid(
@@ -338,6 +346,20 @@ def _check_fields(block: Mapping[str, Any], allowed: frozenset[str], location: s
     for key in block:
         if key not in allowed:
             raise _invalid(f"{location}.{key}: Extra inputs are not permitted")
+
+
+def _check_tool_origin(block: Mapping[str, Any], location: str) -> None:
+    """Refuse tool blocks of server-side tool runs (programmatic calls, MCP toolsets)."""
+    caller = block.get("caller")
+    if caller is not None and not (isinstance(caller, Mapping) and caller.get("type") == "direct"):
+        raise _invalid(
+            f"{location}.caller: only direct tool calls are routed; calls made by server-side "
+            "code execution (programmatic tool calling) are not supported by nexus /v1/messages."
+        )
+    if block.get("toolset_name") is not None:
+        raise _invalid(
+            f"{location}.toolset_name: MCP toolsets are not supported by nexus /v1/messages."
+        )
 
 
 def _required_string(block: Mapping[str, Any], key: str, location: str) -> str:

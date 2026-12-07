@@ -280,8 +280,19 @@ def _sse_events(text: str) -> list[tuple[str, dict[str, Any]]]:
         ),
         (
             {"tools": [WEATHER_TOOL | {"strict": True}]},
-            "tools.0.strict: Extra inputs are not permitted",
+            "tools.0.strict: `strict` is not supported by nexus /v1/messages",
         ),
+        *[
+            (
+                {"tools": [WEATHER_TOOL | {field: value}]},
+                f"tools.0.{field}: `{field}` is not supported by nexus /v1/messages",
+            )
+            for field, value in [
+                ("defer_loading", True),
+                ("input_examples", [{"city": "Paris"}]),
+                ("allowed_callers", ["code_execution_20250825"]),
+            ]
+        ],
         (
             {"tools": [WEATHER_TOOL, TIME_TOOL, WEATHER_TOOL]},
             "tools: Tool names must be unique; duplicated: get_weather.",
@@ -412,8 +423,30 @@ def test_invalid_tools_and_tool_choice_are_anthropic_400s(
             "messages.1.content.0.input: Input should be a valid dictionary",
         ),
         (
-            [QUESTION, {"role": "assistant", "content": [_tool_use("t1") | {"caller": "x"}]}],
-            "messages.1.content.0.caller: Extra inputs are not permitted",
+            [QUESTION, {"role": "assistant", "content": [_tool_use("t1") | {"origin": "x"}]}],
+            "messages.1.content.0.origin: Extra inputs are not permitted",
+        ),
+        (
+            [
+                QUESTION,
+                {
+                    "role": "assistant",
+                    "content": [
+                        _tool_use("t1")
+                        | {"caller": {"type": "code_execution_20250825", "tool_id": "x"}}
+                    ],
+                },
+                QUESTION,
+            ],
+            "messages.1.content.0.caller: only direct tool calls are routed",
+        ),
+        (
+            [
+                QUESTION,
+                {"role": "assistant", "content": [_tool_use("t1") | {"toolset_name": "github"}]},
+                QUESTION,
+            ],
+            "messages.1.content.0.toolset_name: MCP toolsets are not supported",
         ),
         (
             _loop(_tool_result("toolu_1", is_error="yes")),
@@ -497,6 +530,37 @@ def test_tool_blocks_that_do_not_pair_up_are_anthropic_400s(
     assert message.startswith(prefix), message
     assert gw.dispatched == []
     assert gw.provider_calls == 0
+
+
+def test_sdk_replayed_fields_and_default_valued_tool_fields_are_accepted(
+    gateway: GatewayFactory,
+) -> None:
+    """Fields the Anthropic SDK replays (``caller``, ``toolset_name``, ``citations``) at their
+    direct / null values, and tool fields at their defaults, route normally."""
+    gw = gateway()
+    tool = WEATHER_TOOL | {
+        "type": "custom",
+        "strict": False,
+        "defer_loading": False,
+        "input_examples": None,
+        "allowed_callers": ["direct"],
+        "eager_input_streaming": True,
+        "cache_control": {"type": "ephemeral"},
+    }
+    replayed = _tool_use("toolu_1") | {"caller": {"type": "direct"}, "toolset_name": None}
+    messages = [
+        QUESTION,
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Checking.", "citations": None}, replayed],
+        },
+        {"role": "user", "content": [_tool_result("toolu_1", toolset_name=None, is_error=False)]},
+    ]
+
+    response = gw.create(_body(tools=[tool], messages=messages))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["stop_reason"] == "end_turn"
 
 
 @pytest.mark.parametrize("tools", [None, []])

@@ -33,7 +33,17 @@ from router.schemas import (
 )
 
 _TOOL_NAME = re.compile(TOOL_NAME_PATTERN)
-_TOOL_FIELDS = frozenset({"type", "name", "description", "input_schema", "cache_control"})
+# ``cache_control`` and ``eager_input_streaming`` are delivery hints: accepted and ignored.
+_TOOL_FIELDS = frozenset(
+    {"type", "name", "description", "input_schema", "cache_control", "eager_input_streaming"}
+)
+# Anthropic tool fields nexus cannot honor, accepted only at their default values.
+_DEFAULT_ONLY_TOOL_FIELDS: dict[str, tuple[object, ...]] = {
+    "strict": (None, False),
+    "defer_loading": (None, False),
+    "input_examples": (None,),
+    "allowed_callers": (None, ["direct"]),
+}
 _CHOICE_FIELDS = {
     "auto": frozenset({"type", "disable_parallel_tool_use"}),
     "any": frozenset({"type", "disable_parallel_tool_use"}),
@@ -121,8 +131,15 @@ def _tool_definition(tool: Mapping[str, Any], index: int) -> ToolDefinition:
             "server tools (web search, web fetch, code execution, computer use, bash, text "
             "editor, memory, tool search, MCP toolsets) are not supported."
         )
-    for key in tool:
-        if key not in _TOOL_FIELDS:
+    for key, value in tool.items():
+        if key in _DEFAULT_ONLY_TOOL_FIELDS:
+            if value not in _DEFAULT_ONLY_TOOL_FIELDS[key]:
+                raise _invalid(
+                    f"{location}.{key}: `{key}` is not supported by nexus /v1/messages (strict "
+                    "tool use, tool search, input examples, and programmatic tool calling are "
+                    "not routed); omit it."
+                )
+        elif key not in _TOOL_FIELDS:
             raise _invalid(f"{location}.{key}: Extra inputs are not permitted")
     name = tool.get("name")
     if name is None:
