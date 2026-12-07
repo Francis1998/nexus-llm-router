@@ -124,6 +124,26 @@ Requests without an issued key now get 401, models outside the key's list 403,
 an exhausted daily budget 402, and a revoked key (`DELETE /v1/keys/<id>`) 401;
 see [docs/guides/VIRTUAL_KEYS_GUIDE.md](docs/guides/VIRTUAL_KEYS_GUIDE.md).
 
+Get warned before a key's budget runs out (budget alerts, off by default). Run
+the signature-verifying receiver from
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md#quickstart-with-a-local-receiver)
+on port 8787, restart nexus with alerts pointed at it, and send a signed test
+event (the two `ALLOW_*` opt-ins are for a local `http` receiver only):
+
+```bash
+export NEXUS_BUDGET_ALERT_WEBHOOK_SECRET=whsec_$(python -c "import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())")
+NEXUS_AUTH_MODE=virtual_keys NEXUS_BUDGET_ALERTS_ENABLED=true \
+NEXUS_BUDGET_ALERT_WEBHOOK_URLS='["http://127.0.0.1:8787/hooks/budget"]' \
+NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP=true NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS=true \
+PYTHONPATH=src python scripts/serve_mock.py --port 8000 &
+curl -s -X POST http://localhost:8000/v1/alerts/test -H "Authorization: Bearer $NEXUS_MASTER_KEY"
+```
+
+Keys created with `"soft_budget_usd"` and `"alert_thresholds": [50, 80]` then
+send `budget.threshold_crossed`, `budget.soft_limit_crossed`, and (on the
+first 402) `budget.exhausted` once per budget window;
+`GET /v1/keys/<id>/alerts` shows each alert's delivery status.
+
 Tool calling: offer a function, get `choices[0].message.tool_calls` back
 (`finish_reason: "tool_calls"`), run the function yourself, and send its result
 as a `role: "tool"` message together with the assistant turn (nexus never

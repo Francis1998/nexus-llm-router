@@ -188,6 +188,33 @@ the same budget. `/v1/keys*` (`KeyAdmin`) is master-key only; the store keeps
 hashes and limits in `NEXUS_VIRTUAL_KEYS_PATH`. See
 [docs/guides/VIRTUAL_KEYS_GUIDE.md](docs/guides/VIRTUAL_KEYS_GUIDE.md).
 
+### Budget alerts
+
+With `NEXUS_BUDGET_ALERTS_ENABLED=true`, `api.main` builds a
+`BudgetAlertService` (`src/safety/budget_alerts.py`) and hands it to the
+router as its `KeySpendListener` and to `KeyGate`:
+
+```text
+NexusRouter._respond -> spend ledger row -> key_spend_settled(key id, request id)
+NexusRouter (402: no candidate fits the key budget) -> key_budget_refused(...)
+KeyGate (402: window spend reached the budget) -> evaluate(refused="budget_reached")
+  -> window spend vs alert_thresholds / soft_budget_usd (crossed_levels)
+  -> BudgetAlertStore.record: INSERT ... ON CONFLICT(dedupe_key) DO NOTHING
+     + one outbox row per webhook URL, in one BEGIN IMMEDIATE transaction
+  -> audit line (record_type=budget_alert), budget_alerts_total, log
+  -> WebhookDispatcher.notify()
+WebhookDispatcher thread: claim_due (lease) -> SSRF check -> signed POST
+  (Standard Webhooks headers) -> record_attempt: delivered | pending (backoff) | failed
+```
+
+The dedupe key (key id, window start, event type, level, and the budget the
+level is measured against) makes each alert exist once across workers and
+restarts; the tables (`budget_alert_events`, `budget_alert_deliveries`) live in
+the virtual-key database. Listener and evaluation errors are logged and never
+change a request's outcome. `GET /v1/keys/{key_id}/alerts` and
+`POST /v1/alerts/test` (`src/api/alerts.py`) are master-key only. See
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md).
+
 ## Audit Log
 
 The JSONL is a completion ledger, not a transcript of every transition. A
@@ -307,7 +334,7 @@ next request with X-Router-Strategy: feedback-aware -> Decide reads the totals
 Nexus emits:
 
 - Structured JSON logs through `structlog`
-- Prometheus metrics from `/metrics`, including `router_feedback_total{metric, model}` for feedback writes
+- Prometheus metrics from `/metrics`, including `router_feedback_total{metric, model}` for feedback writes and `budget_alerts_total{type}` / `budget_alert_deliveries_total{outcome}` for budget alerts
 - OpenTelemetry traces via FastAPI instrumentation
 - Grafana dashboard from `dashboards/grafana.json`
 

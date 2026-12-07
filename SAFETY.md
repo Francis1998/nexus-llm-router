@@ -103,6 +103,40 @@ reach a model endpoint (see
   cost; RPM buckets are per process; `/health` and `/metrics` stay
   unauthenticated.
 
+## Budget alert webhooks
+
+Budget alerts (`NEXUS_BUDGET_ALERTS_ENABLED`, off by default) send signed
+webhooks about virtual keys' spend (see
+[docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md)):
+
+- **Signing secret.** `NEXUS_BUDGET_ALERT_WEBHOOK_SECRET` (`whsec_` plus the
+  base64 of 24-64 random bytes, required when a URL is set) is a secret
+  setting: masked in reprs, kept out of validation errors, never logged or
+  returned, and used only as the HMAC-SHA256 key of the Standard Webhooks
+  `webhook-signature` (`v1,<base64>` over `id.timestamp.body`). Receivers
+  verify the raw body in constant time, reject stale timestamps, and
+  de-duplicate by `webhook-id`.
+- **No key secrets in alerts.** Payloads, alert history, logs, and the audit
+  log carry the key id, alias, tenant, and `sk-nexus-XXXX` display prefix
+  only. Delivery history shows a destination's origin (`scheme://host:port`)
+  and a SHA-256-derived `dst_` id, never its path or query.
+- **SSRF guard.** Webhook URLs must be `https`, without credentials, and must
+  not name `localhost` or a loopback, private, link-local (including the
+  `169.254.169.254` metadata service), shared, reserved, or multicast
+  address; IPv4-mapped IPv6 addresses are judged by their IPv4 address. The
+  host is resolved before every attempt and the attempt is refused (a final
+  `failed`, no request) if any address is non-public; redirects are never
+  followed and response bodies are never read. `NEXUS_BUDGET_ALERT_ALLOW_INSECURE_HTTP`
+  and `NEXUS_BUDGET_ALERT_ALLOW_PRIVATE_TARGETS` lift these checks for local
+  development only. The check and the connection resolve the name
+  separately, so a DNS answer that changes in between is not caught: restrict
+  the gateway's egress at the network layer where that matters.
+- **Never in the request's way.** Delivery runs in a background thread from a
+  durable outbox; evaluation errors are logged (`budget_alert_evaluation_failed`)
+  and never fail or alter the request that triggered them.
+- **Stored URLs.** The outbox keeps destination URLs in the key database:
+  prefer URLs without embedded tokens (the signature authenticates nexus).
+
 ## Failure Semantics
 
 Provider failures do not immediately fail the request. Nexus records the failure, updates provider metrics, opens circuits when needed, and attempts the configured fallback chain. The request fails only when every eligible attempt fails.
