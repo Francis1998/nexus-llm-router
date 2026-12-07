@@ -5,7 +5,7 @@
 Offline HITL advisor for `bpe_merge_storm_rate` bands.
 Gap vs vLLM/SGLang/TGI tokenizer BPE merge-storm monitors. Distinct from `TokenizerBpeMergeDriftAdvisor` / `PrefixCacheHitFloorAdvisor`.
 
-Optional polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Optional polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 ## Usage
 

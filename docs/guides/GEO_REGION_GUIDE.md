@@ -5,7 +5,7 @@ Use the `geo-region` strategy when requests carry a data-residency or latency af
 ## When to use it
 
 - EU or CN residency requirements must keep traffic on region-capable providers.
-- You still want quality-first selection among GPT-6 Astra, Claude Opus 5.5, Gemini 4 Argon, and Kimi K3.1 Pro within the allowed region set.
+- You still want quality-first selection among GPT-6 Astra, Claude Opus 5.5, Gemini 4 Carbon, and Kimi K3.1 Pro within the allowed region set.
 - Missing or unknown regions should fail soft (fall back to best eligible) rather than reject the request.
 
 ## How it works

@@ -3,7 +3,7 @@
 Advises keep/compress/aggressive bands from prompt tokens vs context window.
 Closes the LiteLLM / Portkey / OpenRouter prompt-compression gap. Distinct from
 ``ContextWindowFitGuard`` (hard fit) and ``OutputTokenCeilingGuard`` (output
-ceiling). Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+ceiling). Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
 Never performs network I/O.
 """
 

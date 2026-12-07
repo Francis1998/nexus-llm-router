@@ -203,5 +203,5 @@ async def test_token_budget_primary_failure_falls_back_to_a_fitting_model(
         ),
     )
 
-    # Gemini 4 Argon and 3.8 Flash fail; Kimi K3.1 Pro is the remaining model that fits.
+    # Gemini 4 Carbon and 3.8 Flash fail; Kimi K3.1 Pro is the remaining model that fits.
     assert response.model_used == MOONSHOT_BALANCED_MODEL

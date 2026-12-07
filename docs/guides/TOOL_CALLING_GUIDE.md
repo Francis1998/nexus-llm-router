@@ -259,7 +259,7 @@ Echo each `id` back exactly as received in your `tool` messages. Ids are the
 provider's own (`call_...` from OpenAI, `toolu_...` from Anthropic, Kimi's ids)
 or, for Gemini and the mock provider, stable `call_<24 hex>` ids that nexus
 derives from the request. Gemini ids may end with `__thought__<signature>`
-(see [Gemini](#gemini-gemini-4-neon-carbon-hydrogen-argon-gemini-38-flash)).
+(see [Gemini](#gemini-gemini-4-carbon-neon-hydrogen-gemini-38-flash)).
 
 ## Streaming
 
@@ -348,7 +348,7 @@ Real responses (mock providers):
 ```
 
 ```json
-{"error": {"message": "no model in the routing decision supports tool calling: rule-based chose gemini-3.8-flash, claude-opus-5-5, gpt-6.2-astra, gemini-4-argon, and the capability catalog lists 'tools' for none of them", "type": "invalid_request_error", "param": null, "code": "tool_calling_unsupported"}}
+{"error": {"message": "no model in the routing decision supports tool calling: rule-based chose gemini-3.8-flash, claude-opus-5-5, gpt-6.2-astra, gemini-4-carbon, and the capability catalog lists 'tools' for none of them", "type": "invalid_request_error", "param": null, "code": "tool_calling_unsupported"}}
 ```
 
 ## How each provider is translated
@@ -407,7 +407,12 @@ Tool-free requests stay on `POST /v1/chat/completions` unchanged.
   kept), `stop_reason: "tool_use"` becomes `"tool_calls"`, and `max_tokens`
   becomes `"length"`.
 
-### Gemini (Gemini 4 Neon, Carbon, Hydrogen, Argon, Gemini 3.8 Flash)
+<a id="gemini-gemini-4-neon-carbon-hydrogen-argon-gemini-38-flash"></a>
+
+### Gemini (Gemini 4 Carbon, Neon, Hydrogen, Gemini 3.8 Flash)
+
+The deprecated Gemini 4 Argon, for catalogs that still list it, is translated the
+same way.
 
 - Tools become `tools: [{"functionDeclarations": [...]}]` with the schema in
   `parametersJsonSchema` (full JSON Schema, so `examples`, `enum`, and nested
@@ -496,7 +501,7 @@ simple realtime prompt favors low latency; tool calling skipped gemini-3.8-flash
 ### Where capability data comes from
 
 Every model in the built-in catalog (GPT-6.2 Astra / Sol, GPT-6 Luna, Claude
-Opus 5.5, Claude Haiku 5.5, Gemini 4 Neon / Argon, Gemini 3.8 Flash, Kimi K3.1
+Opus 5.5, Claude Haiku 5.5, Gemini 4 Carbon / Neon, Gemini 3.8 Flash, Kimi K3.1
 Pro) lists `tools`; `GET /v1/models` shows the same data in
 `nexus.capabilities` (see the [Models API guide](MODELS_API_GUIDE.md)). The
 gate reads `NexusRouter.capability_catalog`, a

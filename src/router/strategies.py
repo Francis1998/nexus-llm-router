@@ -15,6 +15,7 @@ from router.feedback import FeedbackScope, ModelFeedback
 from router.model_ids import (
     ANTHROPIC_FAST_MODEL,
     ANTHROPIC_SAFETY_MODEL,
+    GEMINI_DEPRECATED_PRO_ID,
     GEMINI_FLASH_MODEL,
     GEMINI_FRONTIER_MODEL,
     GEMINI_PRO_MODEL,
@@ -23,6 +24,7 @@ from router.model_ids import (
     OPENAI_EVERYDAY_MODEL,
     OPENAI_FRONTIER_MODEL,
     OPENAI_SUPERSEDED_FRONTIER_ID,
+    resolve_catalog_model,
 )
 from router.schemas import (
     DomainTag,
@@ -137,8 +139,16 @@ class RuleBasedStrategy(RoutingStrategy):
         ):
             return self._decision(GEMINI_FLASH_MODEL, "simple realtime prompt favors low latency")
         requested_model = request.requested_model
-        if requested_model and requested_model in self._model_catalog:
-            return self._decision(requested_model, "explicit compatible model request honored")
+        if requested_model:
+            served_model = resolve_catalog_model(requested_model, self._model_catalog)
+            if served_model in self._model_catalog:
+                rationale = "explicit compatible model request honored"
+                if served_model != requested_model:
+                    rationale = (
+                        f"explicit request for {requested_model} honored by its catalog "
+                        f"successor {served_model}"
+                    )
+                return self._decision(served_model, rationale)
         return self._decision(
             OPENAI_BALANCED_MODEL, "general prompt routed to balanced low-cost model"
         )
@@ -511,7 +521,7 @@ def infer_target_tier(complexity_score: float) -> ModelTier:
     """Map a classifier complexity score onto a target capability tier.
 
     High-complexity prompts prefer frontier SKUs (GPT-6 Astra, Claude Opus 5.5,
-    Gemini 4 Argon, Kimi K3.1 Pro); medium prompts prefer mid-tier; low-complexity
+    Gemini 4 Carbon, Kimi K3.1 Pro); medium prompts prefer mid-tier; low-complexity
     prompts prefer economy SKUs. Thresholds are fixed so routing stays deterministic and
     needs no extra ``NEXUS_*`` knobs.
     """
@@ -785,7 +795,7 @@ class ConcurrencyCapStrategy(RoutingStrategy):
     load. This strategy is a hard-cap sibling: providers whose live in-flight
     attempt count is at or above the configured cap are skipped for primary
     selection. Among the remaining candidates, quality wins first so premium
-    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic still goes to the
+    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic still goes to the
     strongest available provider without piling onto a saturated one.
     """
 
@@ -1082,7 +1092,7 @@ class TokenBucketBurstStrategy(RoutingStrategy):
     providers with at least one token available (after refill), then breaks ties
     by quality and estimated cost. When every bucket is empty it falls back to
     the highest remaining token fraction, then to the cheapest eligible model so
-    GPT-6 Astra, Claude Opus 5.5, Gemini 4 Argon, and Kimi K3.1 Pro traffic still drains
+    GPT-6 Astra, Claude Opus 5.5, Gemini 4 Carbon, and Kimi K3.1 Pro traffic still drains
     gradually instead of hard-blocking.
     """
 
@@ -1198,7 +1208,7 @@ class TokenBucketBurstStrategy(RoutingStrategy):
 class ModelTierRateLimitStrategy(RoutingStrategy):
     """Route using tier-specific soft RPM limits inferred from model names.
 
-    Frontier models (GPT-6 Astra, Claude Opus 5.5, Gemini 4 Argon, Kimi K3.1 Pro)
+    Frontier models (GPT-6 Astra, Claude Opus 5.5, Gemini 4 Carbon, Kimi K3.1 Pro)
     carry tighter per-provider RPM ceilings than mid-tier or economy SKUs. This
     strategy tracks rolling request timestamps per provider, infers each
     candidate's tier from its model name, and prefers providers that are still
@@ -1570,7 +1580,7 @@ class HealthCostLatencyStrategy(RoutingStrategy):
     (:class:`SuccessStats`), inverse normalized estimated request cost, and
     inverse normalized rolling provider p95 latency (:class:`LatencyStats`) with
     no circuit-breaker gating or quality component. Operators tune the trade-off
-    across GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic via
+    across GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic via
     ``NEXUS_HCL_*`` weights.
     """
 
@@ -3779,7 +3789,7 @@ class SemanticCacheStrategy(RoutingStrategy):
     through a frontier model wastes spend; the useful signal is already cached.
     On ``metadata.cache_hit`` (truthy), this strategy picks the cheapest
     domain-eligible realtime-capable model (ties break toward higher quality,
-    then model name) so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro
+    then model name) so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro
     traffic stays cheap on hits. On a miss it falls through to
     :class:`CostOptimalStrategy` so cold requests still respect the quality
     floor.
@@ -3868,7 +3878,7 @@ class FailoverPriorityStrategy(RoutingStrategy):
     LiteLLM-style failover uses an operator-defined preference order rather than
     optimizing for cost or quality. This strategy consults
     ``NEXUS_FAILOVER_PRIORITY`` (an ordered model list spanning GPT-6 Astra, Claude
-    Opus 5.5, Gemini 4 Argon, and Kimi K3.1 Pro by default) and selects the first
+    Opus 5.5, Gemini 4 Carbon, and Kimi K3.1 Pro by default) and selects the first
     catalog model whose provider circuit is closed. Unhealthy providers are
     skipped; when every preference is unhealthy it still routes to the first
     in-catalog preference so the request does not fail at decide time. The
@@ -4398,7 +4408,7 @@ class MultiRegionLatencyHedgeStrategy(RoutingStrategy):
     """Hedge to a faster secondary region when the primary region is hot.
 
     Multi-region gateways often keep a preferred residency region for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic but still need an escape
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic but still need an escape
     hatch when that region's rolling p50 latency spikes. This strategy picks the
     highest-quality domain-eligible model in the request's primary region (or
     ``global`` when omitted). When that model's provider p50 exceeds
@@ -4493,7 +4503,7 @@ class PromptLengthTierShedStrategy(RoutingStrategy):
     """Shed frontier models when the prompt exceeds a token-length tier gate.
 
     Long prompts inflate frontier spend (GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro) without always needing frontier quality. When
+    Gemini 4 Carbon / Kimi K3.1 Pro) without always needing frontier quality. When
     ``signals.prompt_tokens_estimate`` exceeds
     ``NEXUS_PROMPT_LENGTH_TIER_TOKENS`` (default ``8000``), this strategy sheds
     frontier-tier candidates and picks the highest-quality mid/economy model
@@ -4585,7 +4595,7 @@ class RetryBudgetAwareFailoverStrategy(RoutingStrategy):
     strategy picks the highest-quality healthy candidate. When the remaining
     budget drops to ``<= 1``, it failovers to the lowest-latency healthy
     alternative so the last attempt is more likely to succeed quickly.
-    Deterministic and safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    Deterministic and safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro traffic.
     """
 
@@ -4678,7 +4688,7 @@ class CacheHitStickyWarmPoolStrategy(RoutingStrategy):
     prefix on the same model. This strategy hashes the leading system/user
     prefix (at least ``NEXUS_CACHE_HIT_STICKY_MIN_CHARS`` characters) onto a
     domain-eligible model and keeps that mapping sticky so GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic reuses a warm pool.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic reuses a warm pool.
     When the sticky primary provider is unhealthy it failovers to the next
     healthy ring member.
     """
@@ -4771,7 +4781,7 @@ class EmbeddingCacheKeyNamespaceStrategy(RoutingStrategy):
     ``NEXUS_EMBEDDING_CACHE_NAMESPACE_PREFIX``, default ``embed``) from
     ``metadata.tenant_id`` (then ``user_id`` / ``sticky_key`` / ``session_id``)
     and consistent-hashes it onto a domain-eligible model with healthy failover
-    so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro cache affinity stays
+    so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro cache affinity stays
     isolated across tenants.
     """
 
@@ -4860,7 +4870,7 @@ class CircuitBreakerHalfOpenProbeStrategy(RoutingStrategy):
 
     When a provider circuit opens after failures, the recovery window eventually
     allows a probe. Unbounded probe traffic can slam recovering GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro backends (a LiteLLM/Portkey-style
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro backends (a LiteLLM/Portkey-style
     gap). This strategy prefers fully closed (healthy) providers, and only
     routes to half-open/recovering providers while live probe load stays under
     ``NEXUS_CIRCUIT_HALF_OPEN_PROBE_BUDGET``.
@@ -4984,7 +4994,7 @@ class SemanticCacheTtlAffinityStrategy(RoutingStrategy):
     """Stick cacheable requests to providers with remaining semantic-cache TTL.
 
     Popular semantic-cache layers (GPTCache, Redis semantic caches, LiteLLM
-    cache) keep warm embeddings for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    cache) keep warm embeddings for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro prompts. This strategy prefers providers whose remaining TTL
     (``cache_ttl_remaining:<provider>`` metadata, seconds) is positive and
     within ``NEXUS_SEMANTIC_CACHE_TTL_SECONDS`` when the request is marked
@@ -5094,7 +5104,7 @@ class ProviderSpendTelemetryStrategy(RoutingStrategy):
     """Prefer lower estimated provider spend when soft spend threshold is exceeded.
 
     Gateway routers (LiteLLM / Portkey style) increasingly expose spend
-    telemetry so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic can
+    telemetry so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic can
     shed away from high-burn providers. This strategy ranks eligible healthy
     providers by estimated spend from request metadata (``provider_spend_usd``
     keyed as ``spend:<provider>``) once any observed spend meets the soft USD
@@ -5195,7 +5205,7 @@ class CarbonAwarePreferenceStrategy(RoutingStrategy):
     """Prefer providers with lower carbon intensity for eligible models.
 
     Sustainability-aware gateways increasingly bias GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro traffic toward lower-carbon regions. This strategy
+    Gemini 4 Carbon / Kimi K3.1 Pro traffic toward lower-carbon regions. This strategy
     reads ``carbon_intensity:<provider>`` (gCO2eq/kWh) from request metadata
     (with a regional heuristic fallback) and prefers intensities at or below
     ``NEXUS_CARBON_AWARE_MAX_INTENSITY``.
@@ -5296,7 +5306,7 @@ class TenantConcurrencyLeaseStrategy(RoutingStrategy):
     tenant-scoped ``InflightStats`` load stays below
     ``NEXUS_TENANT_CONCURRENCY_LEASE``. When every provider is at the lease it
     falls back to the least-loaded tenant/provider pair so GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic keeps moving.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic keeps moving.
     """
 
     strategy_name = RoutingStrategyName.TENANT_CONCURRENCY_LEASE
@@ -5424,7 +5434,7 @@ class ProviderErrorBudgetShedStrategy(RoutingStrategy):
     or below ``NEXUS_PROVIDER_ERROR_BUDGET_RATE`` (default ``0.15``), then picks
     the highest-quality model. If every eligible provider is over budget, it
     sheds toward the lowest error rate before quality so GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic avoids degrading backends.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic avoids degrading backends.
     """
 
     strategy_name = RoutingStrategyName.PROVIDER_ERROR_BUDGET_SHED
@@ -5567,7 +5577,7 @@ class RegionLatencyP99ShedStrategy(RoutingStrategy):
     keep providers whose rolling ``LatencyStats`` p99 stays at or below
     ``NEXUS_REGION_LATENCY_P99_MS``. When every regional candidate is over the
     threshold it falls back to the lowest p99 so GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro traffic still routes deterministically.
+    Gemini 4 Carbon / Kimi K3.1 Pro traffic still routes deterministically.
     """
 
     strategy_name = RoutingStrategyName.REGION_LATENCY_P99_SHED
@@ -5669,7 +5679,7 @@ class StickyCanaryCostStrategy(RoutingStrategy):
     Pins tenants via consistent hashing on tenant identity (like
     ``sticky-tenant-hash``), then on a deterministic ``request_id`` explore
     slice blends toward cheaper healthy models. The majority of GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic keeps sticky affinity
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic keeps sticky affinity
     while ``NEXUS_STICKY_CANARY_COST_PERCENT`` samples lower-cost SKUs.
     """
 
@@ -5804,7 +5814,7 @@ class QueueDepthFairnessStrategy(RoutingStrategy):
     queue depth: providers at or above ``NEXUS_QUEUE_DEPTH_SOFT_CAP`` are shed
     when shallower alternatives exist. Among under-cap providers it picks highest
     quality; when every provider is deep it falls back to lowest depth so
-    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic keeps moving.
+    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic keeps moving.
     """
 
     strategy_name = RoutingStrategyName.QUEUE_DEPTH_FAIRNESS
@@ -6337,7 +6347,7 @@ class RegionCarbonBlendStrategy(RoutingStrategy):
     inverse-normalized rolling provider p95 latency. ``blend_weight`` of ``0``
     is latency-only; ``1`` is carbon-only. Intensity comes from
     ``carbon_intensity:<provider>`` metadata or a regional heuristic, matching
-    carbon-aware-preference for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    carbon-aware-preference for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro traffic.
     """
 
@@ -6507,7 +6517,7 @@ class ProviderWeightDecayStrategy(RoutingStrategy):
     Repeated failures multiply a provider's weight by
     ``NEXUS_PROVIDER_WEIGHT_DECAY_FACTOR``; successes add
     ``NEXUS_PROVIDER_WEIGHT_RECOVER`` capped at ``1.0``. Routing multiplies the
-    live weight by model quality so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    live weight by model quality so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro traffic gradually shifts away from failing backends and recovers
     slowly once they stabilize.
     """
@@ -6635,7 +6645,7 @@ class RetryAfterRespectStrategy(RoutingStrategy):
     """Skip providers still honoring a Retry-After cooldown.
 
     When providers return HTTP 429 with ``Retry-After``, hammering them before
-    the wait expires wastes GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro
+    the wait expires wastes GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro
     retry budget. This strategy prefers healthy providers whose cooldown has
     expired, then falls back to the next healthy cooling provider (soonest
     expiry) so decide-time remains deterministic.
@@ -6834,7 +6844,7 @@ class LatencySlopeShedStrategy(RoutingStrategy):
     EWMA slope (ms per sample step), and when the quality leader's slope
     exceeds ``NEXUS_LATENCY_SLOPE_THRESHOLD_MS`` it sheds to a lower-latency /
     cheaper healthy alternative. Cold starts (flat slope) keep quality-first
-    selection for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic.
+    selection for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic.
     """
 
     strategy_name = RoutingStrategyName.LATENCY_SLOPE_SHED
@@ -7014,7 +7024,7 @@ class ProviderHourlyCostCeilingStrategy(RoutingStrategy):
     spend per provider and hard-skips providers already over
     ``NEXUS_PROVIDER_HOURLY_COST_CEILING_USD``. Among under-ceiling providers it
     picks highest quality; when every provider is over ceiling it falls back to
-    the cheapest eligible model so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    the cheapest eligible model so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro traffic still routes deterministically.
     """
 
@@ -7216,7 +7226,7 @@ class TokenRpmCeilingStrategy(RoutingStrategy):
     provider's last 60 seconds of estimated prompt tokens plus the current
     request fit under ``NEXUS_TOKEN_RPM_CEILING``. When the quality leader would
     cross the ceiling, traffic sheds to the next eligible provider so GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro workloads can avoid provider token
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro workloads can avoid provider token
     throttles.
     """
 
@@ -7322,7 +7332,7 @@ class ProviderCircuitProbeStrategy(RoutingStrategy):
     an open leader immediately sheds to the best healthy alternate, and a
     half-open leader receives at most ``NEXUS_PROVIDER_CIRCUIT_PROBE_BUDGET``
     probe decisions before traffic falls back. This keeps GPT-6 Astra / Claude
-    Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro recovery controlled without abandoning
+    Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro recovery controlled without abandoning
     the preferred quality arm.
     """
 
@@ -7476,7 +7486,7 @@ class CarbonLatencyBlendStrategy(RoutingStrategy):
     normalized_inverse_latency``. Unlike ``region-carbon-blend``, the two
     weights are independent rather than complementary, so operators can
     increase or suppress either signal for GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro traffic.
+    Gemini 4 Carbon / Kimi K3.1 Pro traffic.
     """
 
     strategy_name = RoutingStrategyName.CARBON_LATENCY_BLEND
@@ -7611,7 +7621,7 @@ class AdaptiveConcurrencyCapStrategy(RoutingStrategy):
     ``NEXUS_CONCURRENCY_CAP`` to every provider equally, this strategy scales
     each provider's effective cap by rolling success rate and inverse p95
     latency. Unhealthy or slow providers receive tighter caps so GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic drains toward healthier
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic drains toward healthier
     backends under load.
     """
 
@@ -7743,7 +7753,7 @@ class ProviderTokenFairShareStrategy(RoutingStrategy):
     :class:`ProviderQuotaFairShareStrategy`, which balances request counts,
     this strategy balances token volume and uses request-id weighted
     round-robin among providers tied on remaining quota for GPT-6 Astra / Claude
-    Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic.
+    Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic.
     """
 
     strategy_name = RoutingStrategyName.PROVIDER_TOKEN_FAIR_SHARE
@@ -7926,7 +7936,7 @@ class RegionFailoverHysteresisStrategy(RoutingStrategy):
     region preference list and pins ``session_id`` inside the active region
     pool. After failovers, it will not return to the preferred region until
     that region accumulates ``NEXUS_REGION_FAILOVER_HYSTERESIS_SUCCESSES``
-    consecutive successes, preventing GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    consecutive successes, preventing GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro traffic from flapping during intermittent recovery blips.
     """
 
@@ -8131,7 +8141,7 @@ class TenantBudgetCascadeStrategy(RoutingStrategy):
     threshold. Once that headroom is exhausted, routing sheds to the cheapest
     candidate that remains below the hard ceiling. The strategy fails closed
     before a request would cross the hard ceiling, protecting GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro tenant budgets.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro tenant budgets.
     """
 
     strategy_name = RoutingStrategyName.TENANT_BUDGET_CASCADE
@@ -8312,7 +8322,7 @@ class ProviderErrorBudgetResetStrategy(RoutingStrategy):
     Unlike ``provider-error-budget-shed``, whose shared cumulative success stats
     do not reset on a strategy timer, this strategy explicitly clears each
     provider's error window after ``NEXUS_PROVIDER_ERROR_BUDGET_RESET_SECONDS``.
-    Recovered GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro providers are
+    Recovered GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro providers are
     then restored automatically.
     """
 
@@ -8443,7 +8453,7 @@ class StickyRegionWarmupStrategy(RoutingStrategy):
     The first ``NEXUS_STICKY_REGION_WARMUP_REQUESTS`` decisions use a shared
     warmup region so provider caches and capacity can stabilize. Later requests
     pin the session to its requested or hash-selected region, preventing
-    cold-start region flaps for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    cold-start region flaps for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro traffic.
     """
 
@@ -9039,7 +9049,7 @@ class ProviderColdStartBiasStrategy(RoutingStrategy):
     deterministic exploration bias toward the least-observed healthy provider.
     Once every healthy provider reaches the target, routing returns to
     quality-first selection. A bounded lookback lets exploration gaps reopen as
-    stale GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro observations age out.
+    stale GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro observations age out.
     """
 
     strategy_name = RoutingStrategyName.PROVIDER_COLD_START_BIAS
@@ -9195,7 +9205,7 @@ class TenantFairQueueStrategy(RoutingStrategy):
     or below that share receives the highest-quality healthy route; a tenant
     above share uses the cheapest healthy relief lane. This request-count
     fairness is independent of provider queue depth and provider quota sharing,
-    preserving fair access for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    preserving fair access for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro tenants without conflating tenant demand with backend utilization.
     """
 
@@ -9345,7 +9355,7 @@ class StickyRegionDrainStrategy(RoutingStrategy):
     metadata marks that region as draining, the session moves once to the first
     healthy non-draining preferred region and keeps its new pin. This operational
     drain pattern avoids warmup, automatic failback, and success hysteresis for
-    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro regional pools.
+    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro regional pools.
     """
 
     strategy_name = RoutingStrategyName.STICKY_REGION_DRAIN
@@ -9564,7 +9574,7 @@ class CanaryShadowSplitStrategy(RoutingStrategy):
     The primary route favors a configured healthy provider. A deterministic
     tenant-or-request hash optionally identifies a healthy candidate on another
     provider for comparison, without changing the user-visible primary response.
-    Counters expose the resulting GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    Counters expose the resulting GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro provider split to telemetry integrations.
     """
 
@@ -9761,7 +9771,7 @@ class StickyModelPinExpireStrategy(RoutingStrategy):
     the strategy removes the pin and re-evaluates current provider health and
     model quality before establishing a fresh TTL. Unlike sticky-region-drain,
     this controls model affinity lifetime rather than operational region
-    evacuation for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    evacuation for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.STICKY_MODEL_PIN_EXPIRE
@@ -9907,7 +9917,7 @@ class TenantPriorityLanesStrategy(RoutingStrategy):
     quota, high-priority tenants move to the fastest observed healthy provider,
     normal tenants keep quality-first routing, and low tenants use a cheap relief
     route. This preserves differentiated service for GPT-6 Astra / Claude
-    Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro without pretending decide-time routing can
+    Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro without pretending decide-time routing can
     preempt requests already in flight.
     """
 
@@ -10102,7 +10112,7 @@ class RequestClassQosStrategy(RoutingStrategy):
     - ``bulk``: cheapest healthy model
 
     Unknown class values fall back to interactive so GPT-6 Astra / Claude
-    Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic still receives a deterministic policy.
+    Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic still receives a deterministic policy.
     """
 
     strategy_name = RoutingStrategyName.REQUEST_CLASS_QOS
@@ -10243,7 +10253,7 @@ class DeadlineAwarePickStrategy(RoutingStrategy):
     ``metadata.remaining_ms``. When the remaining budget is below
     ``NEXUS_DEADLINE_AWARE_THRESHOLD_MS`` (default ``500``), the strategy
     selects the lowest observed healthy latency. Otherwise it stays
-    quality-first for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    quality-first for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     Missing or invalid deadline metadata keeps quality-first routing.
     """
 
@@ -10379,7 +10389,7 @@ class ProviderSuccessFloorStrategy(RoutingStrategy):
     ``SuccessStats`` and keeps providers at or above
     ``NEXUS_PROVIDER_SUCCESS_FLOOR`` (default ``0.85``). When every candidate
     is below the floor, the strategy emergency-retains the highest-success
-    healthy option so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro
+    healthy option so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro
     traffic still routes.
     """
 
@@ -10553,6 +10563,11 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
     ),
     ANTHROPIC_FAST_MODEL: frozenset({"tools", "streaming", "long_context"}),
     GEMINI_PRO_MODEL: frozenset({"vision", "tools", "long_context", "json", "streaming", "audio"}),
+    # Gemini 4 Argon: deprecated (Google serves it with Carbon from 2026-12-15), so
+    # operators who still pin it in a custom catalog keep the capabilities it had.
+    GEMINI_DEPRECATED_PRO_ID: frozenset(
+        {"vision", "tools", "long_context", "json", "streaming", "audio"}
+    ),
     GEMINI_FLASH_MODEL: frozenset(
         {"vision", "tools", "json", "streaming", "audio", "long_context"}
     ),
@@ -10583,6 +10598,7 @@ _KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     ANTHROPIC_SAFETY_MODEL: 1_000_000,
     ANTHROPIC_FAST_MODEL: 1_000_000,
     GEMINI_PRO_MODEL: 1_048_576,
+    GEMINI_DEPRECATED_PRO_ID: 1_048_576,
     GEMINI_FLASH_MODEL: 1_048_576,
     GEMINI_FRONTIER_MODEL: 1_048_576,
     MOONSHOT_BALANCED_MODEL: 1_048_576,
@@ -10601,7 +10617,7 @@ class ModelCapabilityGateStrategy(RoutingStrategy):
     back to the built-in known-model capability map otherwise. When no
     candidate satisfies every required capability, the strategy
     emergency-retains the highest-quality healthy candidate so GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic still routes. Inspired by
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic still routes. Inspired by
     LiteLLM / OpenRouter capability-aware model filtering.
     """
 
@@ -10747,7 +10763,7 @@ class ProviderWarmupWeightStrategy(RoutingStrategy):
     a neutral warmup score of ``0.5`` — neither cold nor confidently warm —
     so quality still meaningfully governs selection absent an explicit
     warmup signal. Inspired by Envoy/outlier-detection warm-host preference
-    for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic.
+    for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic.
     """
 
     strategy_name = RoutingStrategyName.PROVIDER_WARMUP_WEIGHT
@@ -10854,7 +10870,7 @@ class TenantSoftIsolationStrategy(RoutingStrategy):
     ``metadata.tenant_rpm`` (or ``metadata.tenant_request_rate`` as an
     alias). Tenants at or below ``NEXUS_TENANT_SOFT_ISOLATION_RPM`` (default
     ``60``) stay on quality-first frontier routing for GPT-6 Astra / Claude
-    Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro. Tenants whose reported rate exceeds
+    Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro. Tenants whose reported rate exceeds
     the soft ceiling are shifted to the lowest-cost healthy domain-eligible
     model so a single noisy tenant borrows spare capacity instead of
     frontier slots reserved for well-behaved tenants. Unlike
@@ -11000,7 +11016,7 @@ class StructuredOutputPreferStrategy(RoutingStrategy):
     ``gpt-5``, ``claude``, ``gemini``, or ``kimi``. Requests that omit the
     structured-output signal stay quality-first. Inspired by LiteLLM /
     OpenRouter / Portkey structured-output routing for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.STRUCTURED_OUTPUT_PREFER
@@ -11181,7 +11197,7 @@ class ProviderExclusionStrategy(RoutingStrategy):
     the healthy domain-eligible pool before selecting the highest-quality
     remaining candidate. When every candidate is excluded, the strategy
     emergency-retains the highest-quality model from the full domain-eligible
-    pool so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic still
+    pool so GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic still
     routes. Inspired by Portkey / Helicone provider allow/deny lists.
     """
 
@@ -11299,7 +11315,7 @@ class PromptInjectionRiskShedStrategy(RoutingStrategy):
     spare capacity instead of frontier slots. Below the threshold, stay
     quality-first. This strategy never rejects a request — it only demotes
     routing quality. Inspired by Helicone / Portkey risk-aware gateway
-    shedding for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    shedding for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.PROMPT_INJECTION_RISK_SHED
@@ -11424,7 +11440,7 @@ class ThinkingModelPreferStrategy(RoutingStrategy):
     the deterministic tokens ``o1``, ``o3``, ``reasoning``, ``thinking``,
     ``sonnet``, or ``opus`` are preferred. Below the threshold, stay
     quality-first. Inspired by LiteLLM reasoning-model routing for hard
-    tasks on GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    tasks on GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.THINKING_MODEL_PREFER
@@ -11585,7 +11601,7 @@ class ToolCallingPreferStrategy(RoutingStrategy):
     / the built-in known-model map (``tools`` capability), or a name heuristic
     matching ``gpt-5``, ``claude``, ``gemini``, or ``kimi``. Requests that omit
     the tool-calling signal stay quality-first. Inspired by OpenRouter tool-use
-    routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.TOOL_CALLING_PREFER
@@ -11772,7 +11788,7 @@ class MultimodalInputPreferStrategy(RoutingStrategy):
     (``vision`` capability), or a name heuristic matching ``gpt-5``,
     ``claude``, ``gemini``, or ``vision``. Requests that omit the multimodal
     signal stay quality-first. Inspired by OpenRouter multimodal routing for
-    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.MULTIMODAL_INPUT_PREFER
@@ -11956,7 +11972,7 @@ class StreamingPreferStrategy(RoutingStrategy):
     ``claude``, ``gemini``, or ``kimi``. Requests that omit the streaming
     signal stay quality-first. Inspired by OpenRouter / LiteLLM / Portkey
     streaming capability routing for GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.STREAMING_PREFER
@@ -12139,7 +12155,7 @@ class LongContextPreferStrategy(RoutingStrategy):
     ``claude``, ``gemini``, or ``kimi`` (default ``200000``). Requests that
     omit the long-context signal stay quality-first. Inspired by OpenRouter /
     LiteLLM / Portkey long-context capability routing for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.LONG_CONTEXT_PREFER
@@ -12322,7 +12338,7 @@ class AudioInputPreferStrategy(RoutingStrategy):
     ``realtime``, ``gpt-4o-audio``, or ``gemini``. Requests that omit the
     signal stay quality-first. Inspired by OpenRouter / LiteLLM / Portkey
     audio-input capability routing for GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.AUDIO_INPUT_PREFER
@@ -12508,7 +12524,7 @@ class WebSearchPreferStrategy(RoutingStrategy):
     heuristic matching ``search``, ``online``, or ``browse``. Requests that
     omit the signal stay quality-first. Inspired by OpenRouter / LiteLLM /
     Portkey web-search capability routing for GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.WEB_SEARCH_PREFER
@@ -12698,7 +12714,7 @@ class ComputerUsePreferStrategy(RoutingStrategy):
     heuristic matching ``computer``, ``cua``, or ``operator``. Requests that
     omit the signal stay quality-first. Inspired by OpenRouter / LiteLLM /
     Portkey computer-use capability routing for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.COMPUTER_USE_PREFER
@@ -12888,7 +12904,7 @@ class ImageGenPreferStrategy(RoutingStrategy):
     heuristic matching ``computer``, ``cua``, or ``operator``. Requests that
     omit the signal stay quality-first. Inspired by OpenRouter / LiteLLM /
     Portkey computer-use capability routing for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.IMAGE_GEN_PREFER
@@ -13078,7 +13094,7 @@ class CodeExecutionPreferStrategy(RoutingStrategy):
     heuristic matching ``computer``, ``cua``, or ``operator``. Requests that
     omit the signal stay quality-first. Inspired by OpenRouter / LiteLLM /
     Portkey computer-use capability routing for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.CODE_EXECUTION_PREFER
@@ -13269,7 +13285,7 @@ class VideoInputPreferStrategy(RoutingStrategy):
     heuristic matching ``computer``, ``cua``, or ``operator``. Requests that
     omit the signal stay quality-first. Inspired by OpenRouter / LiteLLM /
     Portkey computer-use capability routing for GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.VIDEO_INPUT_PREFER
@@ -13453,7 +13469,7 @@ class PdfInputPreferStrategy(RoutingStrategy):
     built-in known-model map (``pdf`` capability), or a name
     heuristic matching ``pdf``, ``document``, or ``file-input``. Requests that
     omit the signal stay quality-first. Inspired by OpenRouter / LiteLLM / Portkey PDF
-    document-input capability routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    document-input capability routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -13638,7 +13654,7 @@ class BatchApiPreferStrategy(RoutingStrategy):
     built-in known-model map (``batch`` capability), or a name
     heuristic matching ``batch``, ``async-batch``, or ``offline``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Batch API / Anthropic Message Batches
-    routing in LiteLLM and Portkey for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    routing in LiteLLM and Portkey for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -13823,7 +13839,7 @@ class ReasoningEffortPreferStrategy(RoutingStrategy):
     built-in known-model map (``reasoning_effort`` capability), or a name
     heuristic matching ``reasoning-effort``, ``o3-pro``, or ``effort-control``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI reasoning-effort controls and
-    LiteLLM/Portkey effort-aware routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    LiteLLM/Portkey effort-aware routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -14014,7 +14030,7 @@ class TranscriptionPreferStrategy(RoutingStrategy):
     built-in known-model map (``transcription`` capability), or a name
     heuristic matching ``whisper``, ``transcription``, ``speech-to-text``, or ``stt``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Whisper/transcription and
-    Gemini audio routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    Gemini audio routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -14206,7 +14222,7 @@ class ModerationPreferStrategy(RoutingStrategy):
     built-in known-model map (``moderation`` capability), or a name
     heuristic matching ``moderation``, ``omni-moderation``, or ``text-moderation``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Moderation API and
-    Portkey guardrails routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    Portkey guardrails routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -14396,7 +14412,7 @@ class PredictedOutputsPreferStrategy(RoutingStrategy):
     built-in known-model map (``predicted_outputs`` capability), or a name
     heuristic matching ``predicted-outputs``, ``prediction``, or ``predicted``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Predicted Outputs and
-    LiteLLM predicted-output routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    LiteLLM predicted-output routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -14586,7 +14602,7 @@ class PromptCachingPreferStrategy(RoutingStrategy):
     built-in known-model map (``prompt_caching`` capability), or a name
     heuristic matching ``prompt-caching``, ``prompt-cache``, or ``cached-tokens``. Requests that
     omit the signal stay quality-first. Inspired by Anthropic/OpenAI prompt caching and Portkey
-    cache-aware routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    cache-aware routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -14777,7 +14793,7 @@ class FineTunePreferStrategy(RoutingStrategy):
     heuristic matching ``fine-tune``, ``finetune``, or ``ft:``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Fine-tuning API and
     LiteLLM/Portkey fine-tune
-    model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -14967,7 +14983,7 @@ class EmbeddingsPreferStrategy(RoutingStrategy):
     built-in known-model map (``embeddings`` capability), or a name
     heuristic matching ``embedding``, ``embeddings``, or ``text-embedding``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Embeddings API and LiteLLM/Portkey
-    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -15157,7 +15173,7 @@ class ResponsesApiPreferStrategy(RoutingStrategy):
     built-in known-model map (``embeddings`` capability), or a name
     heuristic matching ``embedding``, ``embeddings``, or ``text-embedding``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Embeddings API and LiteLLM/Portkey
-    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -15347,7 +15363,7 @@ class FileSearchPreferStrategy(RoutingStrategy):
     built-in known-model map (``embeddings`` capability), or a name
     heuristic matching ``embedding``, ``embeddings``, or ``text-embedding``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Embeddings API and LiteLLM/Portkey
-    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -15537,7 +15553,7 @@ class VectorStorePreferStrategy(RoutingStrategy):
     built-in known-model map (``embeddings`` capability), or a name
     heuristic matching ``embedding``, ``embeddings``, or ``text-embedding``. Requests that
     omit the signal stay quality-first. Inspired by OpenAI Embeddings API and LiteLLM/Portkey
-    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    embedding-model routing for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -15727,7 +15743,7 @@ class RealtimeApiPreferStrategy(RoutingStrategy):
     the built-in known-model map (``realtime_api`` capability), or a name
     heuristic matching ``realtime``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI Realtime API WebSocket streaming
-    for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.REALTIME_API_PREFER
@@ -15912,7 +15928,7 @@ class McpPreferStrategy(RoutingStrategy):
     capability), or a name heuristic matching ``mcp``. Requests that omit the
     signal stay quality-first. Inspired by Anthropic/OpenAI Model Context
     Protocol tool-server routing for GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.MCP_PREFER
@@ -16095,7 +16111,7 @@ class LogprobsPreferStrategy(RoutingStrategy):
     built-in known-model map (``logprobs`` capability), or a name
     heuristic matching ``logprobs``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI logprobs for confidence scoring
-    and eval pipelines on GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+    and eval pipelines on GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
     Kimi K3.1 Pro.
     """
 
@@ -16284,7 +16300,7 @@ class BackgroundModePreferStrategy(RoutingStrategy):
     heuristic matching ``background_mode``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI Background mode / Agents API long-running jobs
     in LiteLLM/Portkey capability routers on GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.BACKGROUND_MODE_PREFER
@@ -16474,7 +16490,7 @@ class ParallelToolPreferStrategy(RoutingStrategy):
     heuristic matching ``parallel_tool_calls``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI parallel_tool_calls and Anthropic parallel tool use
     in multi-tool agent loops on GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.PARALLEL_TOOL_PREFER
@@ -16664,7 +16680,7 @@ class DeepResearchPreferStrategy(RoutingStrategy):
     heuristic matching ``deep_research``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI Deep Research / o-series research agents and
     Anthropic long-horizon research loops on GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.DEEP_RESEARCH_PREFER
@@ -16853,7 +16869,7 @@ class AgentsApiPreferStrategy(RoutingStrategy):
     built-in known-model map (``agents_api`` capability), or a name
     heuristic matching ``agents_api``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI Agents API / Assistants-style agent
-    loops on GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+    loops on GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.AGENTS_API_PREFER
@@ -17044,7 +17060,7 @@ class WebhookPreferStrategy(RoutingStrategy):
     heuristic matching ``webhook``. Requests that omit the signal stay
     quality-first. Inspired by OpenAI / Anthropic async webhook callbacks
     and Gemini long-running job notifications on GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.WEBHOOK_PREFER
@@ -17233,7 +17249,7 @@ class MemoryToolPreferStrategy(RoutingStrategy):
     heuristic matching ``memory_tool``. Requests that omit the signal stay
     quality-first. Inspired by Anthropic memory tool / OpenAI Agents API persistent memory
     gaps on GPT-6 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro.
+    Gemini 4 Carbon / Kimi K3.1 Pro.
     """
 
     strategy_name = RoutingStrategyName.MEMORY_TOOL_PREFER

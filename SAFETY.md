@@ -270,11 +270,16 @@ block matching patterns. This is separate from routing shed strategies.
 to current replacements. A deprecated model that still answers gets `warn`; from
 its retirement date (UTC), when requests to it fail at the provider, it gets
 `block`. The verdict's `reason` names the replacement and `retires_on` carries the
-date. Lifecycle verified 2026-11-24: `claude-sonnet-4-5` blocks from 2026-11-30
-and `claude-opus-4-5` from 2027-01-22 (with their dated IDs), and
-`claude-3-5-sonnet`, retired on 2025-10-28, blocks now. It is a library check:
-nexus does not call it on the request path. See the
-[Model deprecation guard guide](docs/guides/MODEL_DEPRECATION_GUARD_GUIDE.md).
+date. When the provider answers a deprecated ID with another model from a date on,
+`routed_to` names that model from `routed_on` and the entry keeps warning, because
+those requests still succeed. Lifecycle verified 2026-12-06: `claude-sonnet-4-5`
+(retired 2026-11-30) and `claude-3-5-sonnet` (retired 2025-10-28) block,
+`claude-opus-4-5` blocks from 2027-01-22 (each with its dated IDs), and
+`gemini-4-argon` (deprecated 2026-12-01) warns, with `routed_to` set to
+`gemini-4-carbon` from 2026-12-15. The router logs the verdict
+(`deprecated_model_requested`) for every request that names a deprecated model;
+the log never changes routing, and nexus never rejects a request on a verdict.
+See the [Model deprecation guard guide](docs/guides/MODEL_DEPRECATION_GUARD_GUIDE.md).
 
 ## Request fingerprint deduper
 

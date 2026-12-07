@@ -1,7 +1,7 @@
 # Tenant-Quota-Burst Routing Guide
 
 Use `tenant-quota-burst` when each tenant needs a steady request quota plus a
-small, controlled burst band for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+small, controlled burst band for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro traffic.
 
 ## When to use it

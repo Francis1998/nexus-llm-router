@@ -4,7 +4,7 @@ Advises short/medium/long cache TTL bands from request class. Closes the
 Helicone / Portkey / LiteLLM cache-TTL gap. Distinct from
 ``PromptCacheHitAdvisor`` (prefix cache hits) and
 ``CostAttributionTagLedger`` (cost tags). Works with GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro. Never performs network I/O.
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro. Never performs network I/O.
 """
 
 from __future__ import annotations

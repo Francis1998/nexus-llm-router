@@ -1,10 +1,12 @@
 """Show ``ModelDeprecationGuard`` verdicts on a given UTC date.
 
 Prints each model's verdict (``ok``, ``warn``, or ``block``), retirement date,
-and replacement, then the reason for every blocked model. ``--today`` previews
-the guard on another date, for example the day a model retires::
+the model its provider answers it with (``routed to``), and replacement, then the
+reason for every blocked or rerouted model. ``--today`` previews the guard on
+another date, for example the day Google starts answering Gemini 4 Argon with
+Gemini 4 Carbon::
 
-    PYTHONPATH=src python scripts/model_deprecation_demo.py --today 2026-11-30 claude-sonnet-4-5
+    PYTHONPATH=src python scripts/model_deprecation_demo.py --today 2026-12-15 gemini-4-argon
 """
 
 import argparse
@@ -13,17 +15,18 @@ from datetime import date
 from safety.model_deprecation import DeprecationVerdict, ModelDeprecationGuard
 
 DEFAULT_MODELS = (
+    "gemini-4-argon",
+    "gemini-2.5-pro",
     "claude-sonnet-4-5",
     "claude-opus-4-5-20251101",
-    "claude-3-5-sonnet-20241022",
     "gpt-4o",
     "kimi-k2",
-    "claude-opus-5-5",
+    "gemini-4-carbon",
 )
 
 
 def main() -> None:
-    """Print the verdict table and the reasons for blocked models."""
+    """Print the verdict table and the reasons for blocked or rerouted models."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -39,16 +42,20 @@ def main() -> None:
     guard = ModelDeprecationGuard(today=None if pinned is None else lambda: pinned)
 
     width = max(len("model"), *(len(model) for model in args.models))
-    print(f"{'model':<{width}}  verdict  retires on  replacement")
-    blocked: list[DeprecationVerdict] = []
+    print(f"{'model':<{width}}  verdict  retires on  routed to              replacement")
+    explained: list[DeprecationVerdict] = []
     for model in args.models:
         verdict = guard.check(model)
         severity = verdict.severity or "ok"
         retires_on = verdict.retires_on.isoformat() if verdict.retires_on else "-"
-        print(f"{model:<{width}}  {severity:<7}  {retires_on:<10}  {verdict.replacement or '-'}")
-        if verdict.severity == "block":
-            blocked.append(verdict)
-    for verdict in blocked:
+        routed_to = verdict.routed_to or "-"
+        print(
+            f"{model:<{width}}  {severity:<7}  {retires_on:<10}  {routed_to:<21}  "
+            f"{verdict.replacement or '-'}"
+        )
+        if verdict.severity == "block" or verdict.routed_to:
+            explained.append(verdict)
+    for verdict in explained:
         print(f"{verdict.model_id}: {verdict.reason}")
 
 
