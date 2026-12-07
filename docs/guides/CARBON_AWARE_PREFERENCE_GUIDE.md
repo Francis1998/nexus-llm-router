@@ -1,6 +1,6 @@
 # Carbon-Aware Preference Routing Guide
 
-Prefer lower carbon intensity providers for **GPT-6 Astra**, **Claude Opus 5.5**, **Gemini 4 Argon**, and **Kimi K3.1 Pro** traffic — inspired by sustainability-aware routing in modern LLM gateways.
+Prefer lower carbon intensity providers for **GPT-6 Astra**, **Claude Opus 5.5**, **Gemini 4 Carbon**, and **Kimi K3.1 Pro** traffic — inspired by sustainability-aware routing in modern LLM gateways.
 
 ![Demo](../../assets/carbon-aware-preference.gif)
 

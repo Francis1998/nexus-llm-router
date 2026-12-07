@@ -2,7 +2,7 @@
 
 Use `deadline-aware-pick` when callers publish remaining request budget and need
 the router to switch from quality-first to fastest-healthy selection under
-tight deadlines for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+tight deadlines for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
 
 ## When to use it
 

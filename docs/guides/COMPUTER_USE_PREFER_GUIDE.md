@@ -2,7 +2,7 @@
 
 Use `computer-use-prefer` to bias selection toward `computer_use`-capable
 models when a request declares `metadata.requires_computer_use` / `metadata.computer_use` / `metadata.cua`, for GPT-6 Astra / Claude Opus 5.5 /
-Gemini 4 Argon / Kimi K3.1 Pro.
+Gemini 4 Carbon / Kimi K3.1 Pro.
 
 ![computer-use-prefer demo](../../assets/computer-use-prefer.gif)
 

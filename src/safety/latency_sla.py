@@ -26,7 +26,7 @@ class ModelLatencySlaTracker:
 
     Advisory and in-memory — closes the Helicone / Langfuse latency-dashboard
     gap for offline / air-gapped Nexus gateways serving GPT-6 Astra /
-    Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro without requiring an external
+    Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro without requiring an external
     observability backend. Breaches never reject traffic; callers decide how
     to surface or act on ``breached`` snapshots.
     """

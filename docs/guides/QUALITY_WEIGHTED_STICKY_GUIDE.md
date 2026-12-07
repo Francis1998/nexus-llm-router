@@ -1,6 +1,6 @@
 # Quality-Weighted-Sticky Routing Guide
 
-Use `quality-weighted-sticky` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+Use `quality-weighted-sticky` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro sessions need sticky affinity like `sticky-session`, but higher-quality
 models should own a larger share of the hash ring.
 

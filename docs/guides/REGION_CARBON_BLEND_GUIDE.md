@@ -1,6 +1,6 @@
 # Region-Carbon-Blend Routing Guide
 
-Use `region-carbon-blend` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+Use `region-carbon-blend` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro traffic should balance lower carbon intensity against rolling provider
 latency instead of optimizing either axis alone.
 

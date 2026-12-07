@@ -4,7 +4,7 @@
 
 Offline HITL `poison_ratio` bands. Gap vs vLLM/TGI/TEI embedding-cache poison monitors. Distinct from `EmbeddingCacheThrashAdvisor` / `PrefixCachePoisonAdvisor`.
 
-Stack: **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Stack: **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 ## Usage
 

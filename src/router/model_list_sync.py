@@ -43,7 +43,7 @@ class ProviderModelListSync:
     model catalog. Nexus keeps routing offline-first: this helper seeds via
     ``refresh_from_static`` and applies deterministic ``upsert`` calls from a
     provided descriptor list — covering GPT-6.2 Astra / Claude Opus 5.5 /
-    Gemini 4 Argon / Kimi K3.1 Pro without network I/O.
+    Gemini 4 Carbon / Kimi K3.1 Pro without network I/O.
     """
 
     def __init__(self, catalog: ModelCapabilityCatalog | None = None) -> None:

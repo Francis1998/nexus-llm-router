@@ -5,7 +5,7 @@
 Offline HITL `steal_ratio` bands.
 Gap vs vLLM/SGLang/TGI KV block steal-storm monitors. Distinct from `KvBlockStealAdvisor` / `PrefixCacheEvictionStormAdvisor`.
 
-Stack: **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Stack: **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 ## Usage
 

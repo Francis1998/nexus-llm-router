@@ -9,7 +9,7 @@ prefixes onto one model.
 ## When to use it
 
 - Repeated system prompts / tool schemas should stay on one model for cache hits.
-- You want sticky affinity across GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+- You want sticky affinity across GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
   Kimi K3.1 Pro without requiring an explicit session id.
 - Unhealthy sticky primaries should failover deterministically.
 
@@ -41,5 +41,5 @@ See the offline routing walkthrough in [`assets/demo.gif`](../../assets/demo.gif
 ## Suggested repo metadata
 
 - **Description:** Multi-provider LLM router with pluggable strategies, safety
-  guardrails, and GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro catalog.
+  guardrails, and GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro catalog.
 - **Topics:** `llm-router`, `litellm`, `openai`, `anthropic`, `gemini`, `routing`, `python`

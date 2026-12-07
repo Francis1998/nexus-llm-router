@@ -1,6 +1,6 @@
 # Provider-Weight-Decay Routing Guide
 
-Use `provider-weight-decay` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+Use `provider-weight-decay` when GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro traffic should gradually leave failing providers and recover slowly
 once they stabilize.
 

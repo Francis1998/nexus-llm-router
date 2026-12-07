@@ -4,7 +4,7 @@ Controls what fraction of production traffic may be mirrored as shadow
 requests to a candidate provider. Closes the Portkey / Helicone / OpenRouter
 *shadow traffic* gap. Distinct from ``ProviderCanaryRolloutGuard`` (canary %)
 and ``StickyProviderAffinity`` (session stickiness). Works with GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro. Never performs network I/O.
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro. Never performs network I/O.
 """
 
 from __future__ import annotations

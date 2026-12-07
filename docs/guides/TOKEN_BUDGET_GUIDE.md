@@ -16,7 +16,7 @@ Use the `token-budget` strategy when prompts (or completion caps) can approach a
 4. Among those, pick the highest `quality_score` (ties break toward larger context). The next three fitting candidates form the fallback chain, so a failed primary is only retried on models that can accept the prompt.
 5. If none fit, fall back to the eligible model with the largest prompt capacity after reserving `max_tokens`, i.e. `min(max input, context_window - max_tokens)` (ties break toward larger context, then quality).
 
-Catalog priors include context windows: GPT-6 Astra / Luna 1,050,000 with at most 922,000 input tokens (`max_input_tokens`), Claude Opus / Haiku 5.5 1,000,000, and Gemini 4 Argon / 3.8 Flash / Kimi K3.1 Pro 1,048,576. A 1,020,000-token prompt therefore routes to Gemini 4 Argon, not GPT-6 Astra.
+Catalog priors include context windows: GPT-6 Astra / Luna 1,050,000 with at most 922,000 input tokens (`max_input_tokens`), Claude Opus / Haiku 5.5 1,000,000, and Gemini 4 Carbon / 3.8 Flash / Kimi K3.1 Pro 1,048,576. A 1,020,000-token prompt therefore routes to Gemini 4 Carbon, not GPT-6 Astra.
 
 ## Quick start
 

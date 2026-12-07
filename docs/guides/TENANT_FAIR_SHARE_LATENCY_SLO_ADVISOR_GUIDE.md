@@ -5,7 +5,7 @@
 Offline advisory latency-fairness bands. Closes Helicone / Portkey / LiteLLM
 multi-tenant fair-share latency gaps.
 
-Optional polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Optional polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 Distinct from `FirstTokenLatencySloAdvisor` and `TenantConcurrencySlotGuard`.
 

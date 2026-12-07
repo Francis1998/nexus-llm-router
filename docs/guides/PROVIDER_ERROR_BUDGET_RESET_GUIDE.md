@@ -2,7 +2,7 @@
 
 Use `provider-error-budget-reset` when an unhealthy provider should be shed for
 a bounded interval, then automatically restored for GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro traffic.
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro traffic.
 
 ![Provider error budget reset demo](../../assets/provider-error-budget-reset.gif)
 

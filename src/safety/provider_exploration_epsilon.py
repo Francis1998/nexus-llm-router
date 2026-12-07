@@ -4,7 +4,7 @@ Advises exploit / explore / forced_explore bands from an epsilon schedule for
 provider selection. Closes the OpenRouter / LiteLLM / Portkey exploration vs
 sticky-routing gap. Distinct from ``StickyProviderAffinity`` and
 ``ProviderCanaryAdvisor``. Works with GPT-6 Astra / Claude Opus 5.5 /
-Gemini 4 Argon / Kimi K3.1 Pro. Never performs network I/O.
+Gemini 4 Carbon / Kimi K3.1 Pro. Never performs network I/O.
 """
 
 from __future__ import annotations
