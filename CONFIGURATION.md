@@ -1080,6 +1080,11 @@ spend quotas), per-user budgets (`NEXUS_BUDGET_CAP_USD`),
    prices to route to it. If no candidate has a price, the request fails with
    HTTP 500 (`server_error`, code `model_price_unknown`).
 
+Prices apply to the token counts the provider reports. Gemini reports a
+thinking model's thoughts (`usageMetadata.thoughtsTokenCount`) apart from its
+answer (`candidatesTokenCount`) and bills them at the output rate, so nexus
+counts both as output tokens, in `usage` as well as in the billed cost.
+
 When the budget cap (`NEXUS_BUDGET_CAP_USD`) refuses every candidate, the
 request fails with HTTP 402 (`budget_exceeded`; `billing_error` on
 `/v1/messages`). If an affordable candidate failed at its provider instead,
@@ -1943,6 +1948,11 @@ spend quotas), per-user budgets (`NEXUS_BUDGET_CAP_USD`),
    logs `model_price_unknown` (warning) once per model; set the model's catalog
    prices to route to it. If no candidate has a price, the request fails with
    HTTP 500 (`server_error`, code `model_price_unknown`).
+
+Prices apply to the token counts the provider reports. Gemini reports a
+thinking model's thoughts (`usageMetadata.thoughtsTokenCount`) apart from its
+answer (`candidatesTokenCount`) and bills them at the output rate, so nexus
+counts both as output tokens, in `usage` as well as in the billed cost.
 
 When the budget cap (`NEXUS_BUDGET_CAP_USD`) refuses every candidate, the
 request fails with HTTP 402 (`budget_exceeded`; `billing_error` on
