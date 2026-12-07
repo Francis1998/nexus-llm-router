@@ -28,6 +28,7 @@ import ipaddress
 import logging
 import socket
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
@@ -45,6 +46,15 @@ SIGNATURE_VERSION = "v1"
 USER_AGENT = "nexus-llm-router-budget-alerts/1"
 # Error text kept per delivery attempt (the receiver's status, or our own error).
 MAX_ERROR_CHARS = 300
+# Checked addresses tried per attempt when connecting fails (several A/AAAA records).
+MAX_ADDRESSES_PER_ATTEMPT = 3
+# DNS lookups and HTTP exchanges that outlived their deadline keep their daemon
+# thread until the OS gives up; at most this many may be outstanding at once.
+MAX_STALLED_THREADS = 8
+_DNS_LOOKUP_SLOTS = threading.BoundedSemaphore(MAX_STALLED_THREADS)
+_ATTEMPT_SLOTS = threading.BoundedSemaphore(MAX_STALLED_THREADS)
+# RFC 6052 well-known NAT64 prefix: the last 32 bits are the IPv4 destination.
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 
 Resolver = Callable[[str, int], Sequence[str]]
 
@@ -148,8 +158,9 @@ def is_refused_address(address: str) -> bool:
 
     Loopback, private (RFC 1918, unique-local), link-local (including the
     169.254.169.254 cloud metadata service), shared (CGNAT), reserved,
-    documentation, unspecified, and multicast addresses are refused;
-    IPv4-mapped IPv6 addresses are judged by their IPv4 address.
+    site-local (``fec0::/10``), documentation, unspecified, and multicast
+    addresses are refused; IPv4-mapped and NAT64 (``64:ff9b::/96``) IPv6
+    addresses are judged by the IPv4 address they carry.
 
     Args:
         address: IPv4 or IPv6 address text.
@@ -161,9 +172,14 @@ def is_refused_address(address: str) -> bool:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return not ip.is_global or ip.is_multicast
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_PREFIX:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    # is_global alone accepts IPv6 site-local (fec0::/10) and reserved (4000::/3) space.
+    site_local = isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local
+    return not ip.is_global or ip.is_multicast or ip.is_reserved or site_local
 
 
 def destination_label(url: str) -> str:
@@ -276,7 +292,9 @@ def resolve_with_deadline(
     """Run ``resolver`` in a daemon thread and give up after ``timeout`` seconds.
 
     ``getaddrinfo`` cannot be cancelled, so a hung lookup keeps its daemon
-    thread until it returns, but the delivery attempt does not wait for it.
+    thread until it returns, but the delivery attempt does not wait for it. At
+    most ``MAX_STALLED_THREADS`` lookups may be outstanding; beyond that a
+    lookup fails at once (a retryable error) instead of starting a thread.
 
     Args:
         resolver: Host resolver.
@@ -289,10 +307,14 @@ def resolve_with_deadline(
 
     Raises:
         TimeoutError: When the lookup takes longer than ``timeout``.
+        OSError: When too many earlier lookups are still outstanding.
         Exception: Whatever the resolver raised.
     """
     if timeout is None:
         return resolver(host, port)
+    slots = _DNS_LOOKUP_SLOTS
+    if not slots.acquire(blocking=False):
+        raise OSError(f"{MAX_STALLED_THREADS} DNS lookups are still outstanding; retrying later")
     outcome: list[Sequence[str]] = []
     failure: list[BaseException] = []
     done = threading.Event()
@@ -303,9 +325,14 @@ def resolve_with_deadline(
         except BaseException as error:  # handed to the waiting caller
             failure.append(error)
         finally:
+            slots.release()
             done.set()
 
-    threading.Thread(target=resolve, name="nexus-budget-alert-dns", daemon=True).start()
+    try:
+        threading.Thread(target=resolve, name="nexus-budget-alert-dns", daemon=True).start()
+    except BaseException:
+        slots.release()
+        raise
     if not done.wait(timeout):
         raise TimeoutError(f"DNS lookup of {host} timed out after {timeout:g} s")
     if failure:
@@ -355,8 +382,9 @@ def pinned_request(
     """Return the URL, extra headers, and extensions that connect to a checked address.
 
     The URL names the IP, while the ``Host`` header and the TLS SNI (which is
-    also the name the certificate is verified against) keep the original host,
-    so a DNS answer that changes after the check cannot redirect the attempt.
+    also the name the certificate is verified against) keep the original host
+    in its ASCII (IDNA) form, so a DNS answer that changes after the check
+    cannot redirect the attempt.
 
     Args:
         url: Validated webhook URL.
@@ -372,10 +400,20 @@ def pinned_request(
     host = f"[{ip}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
     netloc = host if parts.port is None else f"{host}:{parts.port}"
     target = urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    name = _ascii_host(parts.hostname or "")
+    host_header = name if parts.port is None else f"{name}:{parts.port}"
     extensions: dict[str, object] = (
-        {"sni_hostname": parts.hostname} if parts.scheme == "https" and parts.hostname else {}
+        {"sni_hostname": name} if parts.scheme == "https" and name else {}
     )
-    return target, {"host": parts.netloc.rsplit("@", 1)[-1]}, extensions
+    return target, {"host": host_header}, extensions
+
+
+def _ascii_host(host: str) -> str:
+    """Return a host name in its ASCII (IDNA) form; IP literals are bracketed for IPv6."""
+    if _is_ip_literal(host):
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        return f"[{ip}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+    return host.encode("idna").decode("ascii")
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,6 +495,11 @@ class WebhookSender:
             payload: Exact JSON body.
             timestamp: Unix seconds of this attempt (``webhook-timestamp``).
 
+        The host is resolved within the timeout and every address checked;
+        the attempt then connects to a checked address (the next one, up to
+        ``MAX_ADDRESSES_PER_ATTEMPT``, when connecting fails) and gives up on
+        an answer that has not arrived within twice the timeout.
+
         Returns:
             ``ok`` for a 2xx answer; otherwise the status or error, and whether
             a retry may succeed (a refused target never does).
@@ -482,9 +525,72 @@ class WebhookSender:
         except ValueError as error:  # UnicodeError: the host cannot be encoded for DNS
             message = f"webhook host cannot be resolved: {error}"
             return DeliveryResult(False, error=message[:MAX_ERROR_CHARS], retryable=False)
-        target, host_header, extensions = pinned_request(url, addresses)
         headers = webhook_headers(self._config.secret, message_id, timestamp, payload)
-        headers.update(host_header)
+        # Connecting and the response together get twice the timeout, across addresses.
+        deadline = time.monotonic() + 2 * self._config.timeout_seconds
+        candidates: list[Sequence[str]] = (
+            [[address] for address in addresses[:MAX_ADDRESSES_PER_ATTEMPT]] if addresses else [[]]
+        )
+        result = DeliveryResult(False, error="no address could be tried before the deadline")
+        for pinned in candidates:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            result, connected = self._exchange(url, pinned, headers, payload, remaining)
+            if connected:
+                return result
+        return result
+
+    def _exchange(
+        self,
+        url: str,
+        addresses: Sequence[str],
+        headers: dict[str, str],
+        payload: bytes,
+        deadline_seconds: float,
+    ) -> tuple[DeliveryResult, bool]:
+        """POST to one address under an overall deadline.
+
+        httpx's timeouts bound each read, not the whole response, so the
+        exchange runs in a daemon thread that is abandoned at the deadline (at
+        most ``MAX_STALLED_THREADS`` may be outstanding).
+
+        Returns:
+            The outcome, and whether the address answered or could not be
+            abandoned for another one (``False`` only when connecting failed).
+        """
+        slots = _ATTEMPT_SLOTS
+        if not slots.acquire(blocking=False):
+            message = f"{MAX_STALLED_THREADS} stalled webhook attempts are still outstanding"
+            return DeliveryResult(False, error=message), True
+        outcome: list[tuple[DeliveryResult, bool]] = []
+        done = threading.Event()
+
+        def exchange() -> None:
+            try:
+                outcome.append(self._post(url, addresses, headers, payload))
+            except Exception as error:  # reported to the waiting dispatcher
+                message = f"unexpected error: {type(error).__name__}"
+                outcome.append((DeliveryResult(False, error=message), True))
+            finally:
+                slots.release()
+                done.set()
+
+        try:
+            threading.Thread(target=exchange, name="nexus-budget-alert-post", daemon=True).start()
+        except BaseException:
+            slots.release()
+            raise
+        if not done.wait(deadline_seconds):
+            message = f"no answer within the attempt deadline ({deadline_seconds:.3g} s)"
+            return DeliveryResult(False, error=message), True
+        return outcome[0]
+
+    def _post(
+        self, url: str, addresses: Sequence[str], headers: dict[str, str], payload: bytes
+    ) -> tuple[DeliveryResult, bool]:
+        """Send the request to the pinned address and classify the outcome."""
+        target, host_header, extensions = pinned_request(url, addresses)
         sending = _SENDING_WEBHOOK.set(True)
         try:
             # trust_env=False: a proxy from the environment would resolve and
@@ -497,15 +603,25 @@ class WebhookSender:
                     trust_env=False,
                 ) as client,
                 client.stream(
-                    "POST", target, content=payload, headers=headers, extensions=extensions
+                    "POST",
+                    target,
+                    content=payload,
+                    headers=headers | host_header,
+                    extensions=extensions,
                 ) as response,
             ):
                 status = response.status_code
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            return DeliveryResult(False, error=_http_error(error)), False
         except httpx.HTTPError as error:
-            message = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
-            return DeliveryResult(False, error=message[:MAX_ERROR_CHARS])
+            return DeliveryResult(False, error=_http_error(error)), True
         finally:
             _SENDING_WEBHOOK.reset(sending)
         if 200 <= status < 300:
-            return DeliveryResult(True, status_code=status)
-        return DeliveryResult(False, status_code=status, error=f"HTTP {status}")
+            return DeliveryResult(True, status_code=status), True
+        return DeliveryResult(False, status_code=status, error=f"HTTP {status}"), True
+
+
+def _http_error(error: httpx.HTTPError) -> str:
+    message = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    return message[:MAX_ERROR_CHARS]

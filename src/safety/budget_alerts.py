@@ -1232,8 +1232,11 @@ class BudgetAlertService:
             "data": {"message": "Test event: nexus budget alert webhooks are configured."},
         }
         body = encode_payload(payload)
+        # Each destination is signed when it is sent: slow ones before it must not
+        # push its webhook-timestamp out of the receiver's tolerance.
         results = tuple(
-            (url, self._sender.send(url, event_id, body, int(now))) for url in self._config.urls
+            (url, self._sender.send(url, event_id, body, int(self._clock())))
+            for url in self._config.urls
         )
         for url, result in results:
             self._logger.info(
