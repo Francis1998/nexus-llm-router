@@ -494,7 +494,7 @@ max_tokens: requests that use tools need at least 16 output tokens (the OpenAI R
 | Audit log | `tool_count` (tools offered) and `tool_call_names` (tools the model called), never inputs or results. Lines of tool-free requests are unchanged. |
 | Logs | `routing_response` adds `tools_offered` and `tool_calls` (names). |
 | Feedback loop | `nexus.request_id` of a tool turn can be rated on `POST /v1/feedback` like any request. |
-| PII scrubbing (`NEXUS_ENABLE_PII_SCRUBBING`) | Scrubs replayed tool inputs and tool results leaf by leaf before dispatch, `is_error` results included (the `Error: ` prefix is kept, the rest is scrubbed as JSON). |
+| PII scrubbing (`NEXUS_ENABLE_PII_SCRUBBING`) | Scrubs replayed tool inputs and tool results leaf by leaf before dispatch, `is_error` results included (the `Error: ` prefix is kept, the rest is scrubbed as JSON). A result with several text blocks is joined and scrubbed as text: the email pattern catches `\u0040`-escaped addresses there, but other JSON escapes in text are not decoded (see [SAFETY.md](../../SAFETY.md#pii-scrubbing)). |
 | `POST /v1/messages/count_tokens` | Validates tools like `/v1/messages`, applies `NEXUS_MESSAGES_MODEL_MAP` for the key check, and counts tool definitions and replayed calls. |
 
 Real audit line of the streamed quickstart turn (mock providers):
