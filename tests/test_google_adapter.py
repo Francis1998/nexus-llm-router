@@ -255,10 +255,10 @@ THINKING_USAGE = {
 async def test_complete_counts_thinking_tokens_as_output(usage_metadata: dict[str, int]) -> None:
     """Gemini thinking tokens are output tokens, and Google bills them at the output rate.
 
-    ``candidatesTokenCount`` covers only the answer; thinking models (every Gemini
-    4 model, and Gemini 4 Neon thinks at ``high`` unless told otherwise) report
-    their thoughts in ``thoughtsTokenCount``. Reading only the answer count
-    under-billed every thinking response and under-reported its output tokens.
+    ``candidatesTokenCount`` covers only the answer; thinking models (Gemini 4 Neon
+    thinks at ``high`` unless told otherwise) report their thoughts in
+    ``thoughtsTokenCount``. Reading only the answer count under-billed every
+    thinking response and under-reported its output tokens.
     """
     adapter = GoogleGeminiAdapter(api_key="test-key", timeout_seconds=5.0)
 

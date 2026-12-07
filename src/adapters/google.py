@@ -67,6 +67,28 @@ def _extract_gemini_text(candidates: object) -> str:
     return "".join(segments)
 
 
+def _output_tokens(body: JsonObject) -> int:
+    """Return a response's billed output tokens: the answer plus the model's thinking.
+
+    ``candidatesTokenCount`` counts the answer only. Thinking models report their
+    thoughts in ``thoughtsTokenCount``, which Google bills at the output rate and
+    counts in ``totalTokenCount``. When ``totalTokenCount`` already equals the
+    prompt, tool-use prompt, and candidates counts, the candidates count includes
+    the thoughts, so they are not added twice.
+    """
+    candidates = nested_int(body, ["usageMetadata", "candidatesTokenCount"])
+    thoughts = nested_int(body, ["usageMetadata", "thoughtsTokenCount"])
+    total = nested_int(body, ["usageMetadata", "totalTokenCount"])
+    counted = (
+        nested_int(body, ["usageMetadata", "promptTokenCount"])
+        + nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
+        + candidates
+    )
+    if thoughts and total and total == counted:
+        return candidates
+    return candidates + thoughts
+
+
 class GoogleGeminiAdapter(BaseProviderAdapter):
     """Adapter for Google Gemini generateContent."""
 
@@ -130,7 +152,7 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
             stop_reason = candidates[0].get("finishReason")
         input_tokens = nested_int(body, ["usageMetadata", "promptTokenCount"])
-        output_tokens = nested_int(body, ["usageMetadata", "candidatesTokenCount"])
+        output_tokens = _output_tokens(body)
         return ProviderResponse(
             content=content,
             model=model,
