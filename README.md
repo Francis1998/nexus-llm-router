@@ -178,7 +178,7 @@ Each request moves `RECEIVED → CLASSIFIED → ROUTED → DISPATCHED → RESPON
 
 ## Current Model Stack
 
-Verified on 2026-11-24 against the provider docs:
+Verified on 2026-12-06 against the provider docs:
 [OpenAI models](https://developers.openai.com/api/docs/models) (including
 [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra),
 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol), and the
@@ -186,8 +186,10 @@ Verified on 2026-11-24 against the provider docs:
 [Anthropic models](https://platform.claude.com/docs/en/models/overview) and
 [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations),
 [Google models](https://aistudio.google.com/docs/models) (including
-[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon)) and
-[pricing](https://aistudio.google.com/docs/pricing), and
+[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon)),
+[pricing](https://aistudio.google.com/docs/pricing),
+[changelog](https://aistudio.google.com/docs/changelog) and
+[deprecations](https://aistudio.google.com/docs/deprecations), and
 [Kimi pricing](https://platform.kimi.ai/docs/pricing/chat).
 
 Default catalog (`src/router/config.py`), in catalog order:
@@ -198,7 +200,7 @@ Default catalog (`src/router/config.py`), in catalog order:
 | OpenAI balanced | `gpt-6-luna` | $0.10 / $0.50; 2x input and 1.5x output above 272K input tokens | 1,050,000 (max input 922,000) |
 | Anthropic safety (medical, legal) | `claude-opus-5-5` | $4 / $20 | 1,000,000 |
 | Anthropic fast | `claude-haiku-5-5` | $0.10 / $0.50; $0.50 / $2.50 above 100K prompt tokens | 1,000,000 |
-| Google pro | `gemini-4-argon` | $2 / $10 ($4 / $20 from 2026-12-01) | 1,048,576 |
+| Google pro (paid tier only) | `gemini-4-carbon` | $4 / $20 since 2026-12-01 ($2 / $10 introductory price before) | 1,048,576 |
 | Google flash | `gemini-3.8-flash` | $0.75 / $3.75 ($1.50 / $7.50 from 2027-01-01) | 1,048,576 |
 | Moonshot | `kimi-k3.1-pro` | $2 / $10 | 1,048,576 |
 | OpenAI everyday | `gpt-6.2-sol` | $2 / $10; 2x input and 1.5x output above 272K input tokens | 1,050,000 (max input 922,000) |
@@ -206,7 +208,8 @@ Default catalog (`src/router/config.py`), in catalog order:
 
 `GET /v1/models` lists these nine models. `rule-based` honors any of them that a
 request names, unless a domain or complexity rule claims the prompt first (see
-[Choosing a model](docs/guides/RESPONSES_API_GUIDE.md#choosing-a-model)). No
+[Choosing a model](docs/guides/RESPONSES_API_GUIDE.md#choosing-a-model)), and
+serves a request for the deprecated `gemini-4-argon` with `gemini-4-carbon`. No
 `rule-based` rule picks the OpenAI everyday or Google frontier entries on its own;
 other strategies weigh them like any catalog model.
 
@@ -220,19 +223,63 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 | `gpt-6.1-terra` | $1 / $5; 2x / 1.5x above 272K input tokens | 1,050,000 | |
 | `claude-fable-5-2` | $8 / $40 | 1,000,000 | For demanding reasoning and long-horizon agentic work; supersedes `claude-fable-5-1` ($10 / $50, still priced) |
 | `claude-sonnet-5-5` | $2 / $10 | 1,000,000 | |
-| `gemini-4-carbon` | $2 / $10 ($4 / $20 from 2026-12-01) | 1,048,576 | Google's strongest reasoning model |
 | `gemini-4-hydrogen` | $1.50 / $7.50 | 1,048,576 | Released 2026-11-12; Google's recommended upgrade from Gemini 3.8 Flash |
 | `gemini-3.5-flash-lite` | $0.30 / $2.50 | 1,048,576 | Google's fastest, lowest-cost model |
 | `kimi-k3.1-pro-highspeed` | $4 / $20 | 1,048,576 | |
 | `kimi-k3` | $3 / $15 | 1,048,576 | |
+
+They also price the deprecated `gemini-4-argon` ($4 / $20 since 2026-12-01, like
+Carbon) for catalogs that still list it.
+
+What changed on 2026-12-06 (model lifecycle):
+
+- **Gemini 4 Carbon replaces the deprecated Gemini 4 Argon as the Google pro
+  role.** Google deprecated `gemini-4-argon` on 2026-12-01. From 2026-12-15 the
+  Gemini API answers every request to it with `gemini-4-carbon` at Carbon rates,
+  with the same API schema and rate limits. Both list at $4 / $20 per 1M tokens
+  since Carbon's introductory price ended on 2026-11-30. Carbon is Google's
+  direct replacement, so the default catalog, `NEXUS_FAILOVER_PRIORITY`, and every
+  strategy that ranks the catalog now route to it, with Argon's quality prior
+  (0.95). Gemini 4 Neon, already in the catalog at $3 / $15, stays the faster,
+  lower-cost Google model. Like Neon, Carbon is served on Google's paid tier
+  only.
+- **Requests and settings that still name `gemini-4-argon` keep working.**
+  `rule-based` honors a request for it with Carbon ("explicit request for
+  gemini-4-argon honored by its catalog successor gemini-4-carbon"), at the same
+  price. A/B arms, canaries, and failover lists that name it route to Carbon
+  (logged as `former_catalog_model_setting`) instead of stopping the router from
+  starting. A catalog that still lists Argon has it forwarded unchanged on both
+  sides of 2026-12-15: Google switches it to Carbon at the same price, so nexus
+  does not rewrite it. Virtual keys can no longer list Argon: creating or
+  updating a key with it is refused, and a key that allows only Argon gets
+  `no_eligible_model`, so PATCH such keys to `gemini-4-carbon`.
+- **Thinking tokens are billed.** Carbon may spend more thinking tokens per
+  request than Argon. Google bills them as output, and nexus now counts them in
+  `completion_tokens`, the cost, budgets, and the spend ledger (it ignored
+  `thoughtsTokenCount` before). Nexus sets no thinking level and sends
+  `max_tokens` as `maxOutputTokens`, which thinking also uses: raise `max_tokens`
+  and `REQUEST_TIMEOUT_SECONDS` (default 30) if long Carbon answers come back
+  truncated or time out.
+- `ModelDeprecationGuard` warns on `gemini-4-argon` (replacement
+  `gemini-4-carbon`) and reports Google's own rerouting as `routed_to` /
+  `routed_on`: Argon to Carbon from 2026-12-15, and `gemini-2.5-pro` to
+  `gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite` from
+  2026-12-01. These never block, because Google still answers them;
+  `gemini-2.5-flash-lite` is not deprecated. Gemini 1.5 and 2.5 Pro now point at
+  `gemini-4-carbon`. The router logs the guard's verdict
+  (`deprecated_model_requested`) whenever a request names a deprecated model.
+- Anthropic retired Claude Sonnet 4.5 on 2026-11-30, so requests to
+  `claude-sonnet-4-5` fail, and the guard blocks it. Anthropic also removed fast
+  mode from Claude Opus 4.8 that day; nexus never forwards `speed`. Kimi K2.6 and
+  K2.7 Code still retire at the end of December 2026.
 
 What changed on 2026-11-24 (lifecycle only; the catalog and prices are unchanged):
 
 - Anthropic deprecated `claude-opus-4-5` (`claude-opus-4-5-20251101`) on
   2026-11-23; it retires from the Claude API on 2027-01-22 (replacement
   `claude-opus-5-5`). `claude-sonnet-4-5` (`claude-sonnet-4-5-20250929`,
-  deprecated 2026-09-30) retires on 2026-11-30 (replacement
-  `claude-sonnet-5-5`), and requests to it fail after that. Neither is in the
+  deprecated 2026-09-30) retired on 2026-11-30 (replacement
+  `claude-sonnet-5-5`), and requests to it fail. Neither is in the
   catalog or the price tables. `ModelDeprecationGuard` now warns on all four IDs
   and blocks each one from its retirement date (UTC), and blocks
   `claude-3-5-sonnet`, retired on 2025-10-28; see the
@@ -271,15 +318,12 @@ What changed on 2026-11-19:
   per 1M for 30 minutes; $20 and $5 for 12 hours), Batch (half price for GPT-6.2;
   $1.50 / $7.50 for Neon, also its Flex price), or Neon's Priority tier ($5.40 / $27).
 
-The other roles are unchanged:
+The other roles were unchanged on 2026-11-19:
 
-- Gemini 4 Argon stays the Google pro role: it has the same list price as Carbon,
-  Google positions it for lower token spend per turn, and it costs less than Neon
-  until its 2026-12-01 increase.
 - Hydrogen costs twice as much as Gemini 3.8 Flash until 3.8 Flash rises to $1.50 / $7.50 on 2027-01-01.
 - Claude Opus 5.5 is Anthropic's recommended starting point at half Fable 5.2's price.
 
-Gemini 2.5 Pro is deprecated: from 2026-12-01 Google answers it with Gemini 3.8 Flash. `ModelDeprecationGuard` points it at `gemini-4-argon`.
+Gemini 2.5 Pro and 2.5 Flash are deprecated: since 2026-12-01 Google answers them with Gemini 3.8 Flash and Gemini 3.5 Flash-Lite. `ModelDeprecationGuard` points them at `gemini-4-carbon` and `gemini-3.5-flash-lite`.
 
 Nexus never forwards sampling parameters, which these models reject or ignore; see [Provider parameter compatibility](CONFIGURATION.md#provider-parameter-compatibility).
 
@@ -764,4 +808,4 @@ Select a strategy with `X-Router-Strategy`:
 
 Apache-2.0 © [Francis1998](https://github.com/Francis1998)
 
-*Last updated: 2026-11-07*
+*Last updated: 2026-12-06*

@@ -46,7 +46,7 @@ NEXUS_AB_MODEL_B=claude-haiku-5-5
 NEXUS_AB_MODEL_A_WEIGHT=0.5
 ```
 
-Use `gpt-6.2-astra`, `claude-opus-5-5`, `gemini-4-argon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
+Use `gpt-6.2-astra`, `claude-opus-5-5`, `gemini-4-carbon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
 
 ## Weighted-Blend Routing Settings
 
@@ -766,7 +766,7 @@ be wasted. See
 ## Failover-Priority Routing
 
 The `failover-priority` strategy is LiteLLM-style ordered failover: it walks
-`NEXUS_FAILOVER_PRIORITY` (default GPT-6.2 Astra → Claude Opus 5.5 → Gemini 4 Argon →
+`NEXUS_FAILOVER_PRIORITY` (default GPT-6.2 Astra → Claude Opus 5.5 → Gemini 4 Carbon →
 Kimi K3.1 Pro) and selects the first model whose provider circuit is closed. Unhealthy
 providers are skipped; when every preference is unhealthy it still routes to the
 first listed catalog model. The fallback chain preserves the remaining priority
@@ -774,8 +774,14 @@ order. See
 [docs/guides/FAILOVER_PRIORITY_GUIDE.md](docs/guides/FAILOVER_PRIORITY_GUIDE.md).
 
 ```dotenv
-NEXUS_FAILOVER_PRIORITY=["gpt-6.2-astra","claude-opus-5-5","gemini-4-argon","kimi-k3.1-pro"]
+NEXUS_FAILOVER_PRIORITY=["gpt-6.2-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
 ```
+
+If this list, `NEXUS_AB_MODEL_A` / `NEXUS_AB_MODEL_B`, or `NEXUS_CANARY_MODEL` /
+`NEXUS_CANARY_STABLE_MODEL` still names the deprecated `gemini-4-argon`, the
+router uses `gemini-4-carbon`, its successor in the catalog, and logs
+`former_catalog_model_setting` when it starts (see
+[Former catalog models](#former-catalog-models)).
 
 ## Provider-Health Score Blend Routing
 The `provider-health-score-blend` strategy is LiteLLM/Portkey-style
@@ -974,48 +980,88 @@ The default catalog lives in `src/router/config.py` and includes:
 - OpenAI: `gpt-6.2-astra` (frontier), `gpt-6-luna` (balanced, lowest cost),
   `gpt-6.2-sol` (everyday)
 - Anthropic: `claude-opus-5-5` (safety / medical / legal), `claude-haiku-5-5` (fast)
-- Google: `gemini-4-argon` (pro), `gemini-3.8-flash` (flash), `gemini-4-neon`
-  (frontier, paid tier only)
+- Google: `gemini-4-carbon` (pro, paid tier only), `gemini-3.8-flash` (flash),
+  `gemini-4-neon` (frontier, paid tier only)
 - Moonshot: `kimi-k3.1-pro`
 
-Costs are provider list prices verified on 2026-11-24 (GPT-6.2 / GPT-6, Claude 5.5,
-Gemini 4 Argon / Neon / 3.8 Flash, Kimi K3.1) and context windows come from the
+Costs are provider list prices verified on 2026-12-06 (GPT-6.2 / GPT-6, Claude 5.5,
+Gemini 4 Carbon / Neon / 3.8 Flash, Kimi K3.1) and context windows come from the
 provider model pages. Announced changes take effect on their date without a
-redeploy (see "Dated list prices" below): Gemini 4 Argon rises to $4 / $20 per 1M
-tokens on 2026-12-01 and Gemini 3.8 Flash to $1.50 / $7.50 on 2027-01-01
-(re-verified 2026-11-27). Update the catalog and the adapter price tables together
-when a list price changes without notice.
+redeploy (see "Dated list prices" below): Gemini 4 Carbon rose to $4 / $20 per 1M
+tokens on 2026-12-01, when its introductory price ended, and Gemini 3.8 Flash rises
+to $1.50 / $7.50 on 2027-01-01. Update the catalog and the adapter price tables
+together when a list price changes without notice.
+
+Gemini 4 Carbon took over the Google pro role from Gemini 4 Argon on 2026-12-06,
+with Argon's quality prior (0.95). Google deprecated Argon on 2026-12-01 and, from
+2026-12-15, answers every `gemini-4-argon` request with Carbon at Carbon rates,
+with the same API schema and rate limits; both list at $4 / $20 per 1M tokens.
+Carbon is Google's direct replacement; Gemini 4 Neon, already in the catalog, is
+the faster, lower-cost choice Google also points to.
 
 GPT-6.2 Astra ($8 / $40 per 1M) supersedes GPT-6 Astra ($10 / $50) as the frontier
 role, and GPT-6.2 Sol ($2 / $10) supersedes GPT-6.1 Sol at the same price. Gemini 4
-Neon ($3 / $15) is frontier-level and sits between Hydrogen and Carbon. It is
-served on Google's paid tier only, so remove it from the catalog when
-`GOOGLE_API_KEY` is a free-tier key. GPT-6.2 Sol (quality prior 0.92) and Neon
+Neon ($3 / $15) is frontier-level and sits between Hydrogen and Carbon. Neon and
+Carbon are served on Google's paid tier only, so remove them from the catalog
+when `GOOGLE_API_KEY` is a free-tier key. GPT-6.2 Sol (quality prior 0.92) and Neon
 (0.94) follow the seven role models: they are routable and pinnable, but no
 `rule-based` rule picks them.
 
 Adapter price tables (`src/adapters/*.py`) also cover current models outside the
 default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
-`claude-sonnet-5-5` ($2 / $10), `gemini-4-carbon` ($2 / $10, rising to $4 / $20 on
-2026-12-01), `gemini-4-hydrogen` ($1.50 / $7.50), `gemini-3.5-flash-lite`
-($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and `kimi-k3` ($3 / $15).
-`gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and `claude-fable-5-1`
-($10 / $50) are superseded but still served and priced; `ModelDeprecationGuard`
-does not flag them. Gemini 4 Hydrogen is Google's recommended upgrade from Gemini
-3.8 Flash. The flash role stays on 3.8 Flash while Hydrogen costs twice as much;
-their prices converge on 2027-01-01. Gemini 2.5 Pro is deprecated: from 2026-12-01
-Google serves it with Gemini 3.8 Flash at 3.8 Flash rates.
+`claude-sonnet-5-5` ($2 / $10), `gemini-4-hydrogen` ($1.50 / $7.50),
+`gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
+`kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
+`claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
+`ModelDeprecationGuard` does not flag them. The deprecated `gemini-4-argon`
+($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini 4
+Hydrogen is Google's recommended upgrade from Gemini 3.8 Flash. The flash role
+stays on 3.8 Flash while Hydrogen costs twice as much; their prices converge on
+2027-01-01. Gemini 2.5 Pro and 2.5 Flash are deprecated: since 2026-12-01 Google
+serves them with Gemini 3.8 Flash and Gemini 3.5 Flash-Lite at those models'
+rates. Gemini 2.5 Flash-Lite is not deprecated.
 
-Anthropic retires `claude-sonnet-4-5` (deprecated 2026-09-30) from the Claude API
-on 2026-11-30 and `claude-opus-4-5` (deprecated 2026-11-23) on 2027-01-22, after
-which requests to them fail. Neither is in the catalog or the adapter price
+Anthropic retired `claude-sonnet-4-5` (deprecated 2026-09-30) from the Claude API
+on 2026-11-30 and retires `claude-opus-4-5` (deprecated 2026-11-23) on 2027-01-22;
+requests to a retired model fail. Neither is in the catalog or the adapter price
 tables; `ModelDeprecationGuard` warns on both (and their dated IDs) until those
 dates and blocks them from then on (see the
 [Model deprecation guard guide](docs/guides/MODEL_DEPRECATION_GUARD_GUIDE.md)).
 OpenAI's Healthcare model configurations (`gpt-6.2-sol-healthcare` and three
 others, released 2026-11-24) run only on the Responses API, so nexus does not
-route them: the OpenAI adapter calls Chat Completions.
+route them: the OpenAI adapter calls Chat Completions. Anthropic removed fast
+mode (`speed: "fast"`) from Claude Opus 4.8 on 2026-11-30; nexus never forwards
+`speed`.
+
+### Former catalog models
+
+`router.model_ids.CATALOG_SUCCESSORS` maps models that left the default catalog
+to the catalog model that took over their role at the same list price. Today it
+holds one entry, `gemini-4-argon` → `gemini-4-carbon`, and nexus applies it
+wherever Argon may still be named:
+
+| Where Argon is named | What nexus does |
+|---|---|
+| A request's `model` (Chat Completions, Responses, Messages) | `rule-based` honors it with `gemini-4-carbon` when the catalog does not list Argon, unless a domain or complexity rule claims the prompt first; the rationale says "explicit request for gemini-4-argon honored by its catalog successor gemini-4-carbon" |
+| `NEXUS_FAILOVER_PRIORITY`, `NEXUS_AB_MODEL_A` / `_B`, `NEXUS_CANARY_MODEL` / `NEXUS_CANARY_STABLE_MODEL` | Uses `gemini-4-carbon` instead of failing to build the strategies, and logs `former_catalog_model_setting` |
+| A custom catalog passed to `NexusRouter` that lists Argon | Forwards `gemini-4-argon` unchanged, billed at $4 / $20 from 2026-12-01 with Argon's capability and context-window entries |
+| A virtual key's `models` | Refused on create and update (not in the catalog); a key that allows only Argon gets `no_eligible_model`, so PATCH it to `gemini-4-carbon` |
+
+The 2026-12-15 switch happens at Google, not in nexus. Google answers
+`gemini-4-argon` with Carbon at Carbon's rates, which equal Argon's, so nexus
+keeps forwarding the id of a catalog that lists it and billing $4 / $20 rather
+than rewriting it; the audit log keeps the id clients send, which helps find
+clients to migrate. Whenever a request names a deprecated model, the router logs
+`deprecated_model_requested` with `ModelDeprecationGuard`'s verdict, read from
+the router's clock; from 2026-12-15 its `routed_to` is `gemini-4-carbon`.
+
+Carbon may spend more thinking tokens per request than Argon did. Google bills
+thinking tokens (`thoughtsTokenCount`) as output, and nexus counts them in
+`completion_tokens`, the cost, budgets, and the spend ledger. Nexus sets no
+thinking level, and thinking shares `maxOutputTokens` (the request's
+`max_tokens`) with the answer: raise `max_tokens`, and `REQUEST_TIMEOUT_SECONDS`
+(default 30), if long Carbon answers come back truncated or time out.
 
 Provider limits that affect routing and spend:
 
@@ -1051,7 +1097,7 @@ those fields through all three APIs to GPT-6.2.
 | OpenAI GPT-6.2 Astra / Sol | reasoning effort `none` is rejected (use `low` instead of `none` or `minimal`); remove `temperature`, `top_p`, `logprobs`, `top_logprobs`; tool calling only through the Responses API; no Flex processing | `model`, `messages`, `max_completion_tokens` |
 | OpenAI GPT-6 | remove `temperature`, `top_p`, `logprobs`, `top_logprobs` unless reasoning effort is `none`; Astra and 6.1 Sol never support `none` | `model`, `messages`, `max_completion_tokens` (`max_tokens` only for legacy GPT-4.x / 3.5) |
 | Anthropic Claude 5.5 / Fable 5.2 / Fable 5.1 | non-default `temperature`, `top_p`, or `top_k` returns HTTP 400 on every request (any value from API version `2026-10-21`); use `output_config.effort` instead | `model`, `max_tokens`, `messages`, optional `system` |
-| Google Gemini 4 Carbon / Argon / Neon / Hydrogen, 3.8 Flash | remove `temperature`, `topP`, `topK` (ignored if sent); Neon thinks at `high` unless a thinking level is set (nexus sets none) | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
+| Google Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); Neon thinks at `high` unless a thinking level is set (nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
 | Moonshot Kimi K3.x | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed | `model`, `messages`, `max_completion_tokens` |
 
 Each model has quality, cost, domain, and realtime-support priors. Replace or extend the catalog when onboarding provider-specific SKUs.
@@ -1120,7 +1166,7 @@ an entry, and long-prompt tiers, are unchanged.
 
 A request's prices are fixed once, when the router starts routing it: routing,
 the budget estimate, every fallback attempt, and billing use the prices in effect
-at that instant. An Argon request routed at 23:59:59 UTC on 2026-11-30 is billed
+at that instant. A Carbon request routed at 23:59:59 UTC on 2026-11-30 is billed
 $2 / $10 per 1M even if the answer arrives after midnight; the next request pays
 $4 / $20. The clock is `datetime.now(UTC)`. Embedders and tests can pass
 `NexusRouter(..., clock=...)` (a callable returning a timezone-aware `datetime`),
@@ -1135,7 +1181,7 @@ price until then:
 
 ```python
 ScheduledPrice(
-    model="gemini-4-argon",
+    model="gemini-4-carbon",
     effective_from=datetime(2026, 12, 1, tzinfo=UTC),
     input_cost_per_1k=0.004,
     output_cost_per_1k=0.020,
@@ -1216,7 +1262,7 @@ NEXUS_AB_MODEL_B=claude-haiku-5-5
 NEXUS_AB_MODEL_A_WEIGHT=0.5
 ```
 
-Use `gpt-6.2-astra`, `claude-opus-5-5`, `gemini-4-argon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
+Use `gpt-6.2-astra`, `claude-opus-5-5`, `gemini-4-carbon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
 
 ## Weighted-Blend Routing Settings
 
@@ -1648,7 +1694,7 @@ be wasted. See
 ## Failover-Priority Routing
 
 The `failover-priority` strategy is LiteLLM-style ordered failover: it walks
-`NEXUS_FAILOVER_PRIORITY` (default GPT-6.2 Astra → Claude Opus 5.5 → Gemini 4 Argon →
+`NEXUS_FAILOVER_PRIORITY` (default GPT-6.2 Astra → Claude Opus 5.5 → Gemini 4 Carbon →
 Kimi K3.1 Pro) and selects the first model whose provider circuit is closed. Unhealthy
 providers are skipped; when every preference is unhealthy it still routes to the
 first listed catalog model. The fallback chain preserves the remaining priority
@@ -1656,8 +1702,14 @@ order. See
 [docs/guides/FAILOVER_PRIORITY_GUIDE.md](docs/guides/FAILOVER_PRIORITY_GUIDE.md).
 
 ```dotenv
-NEXUS_FAILOVER_PRIORITY=["gpt-6.2-astra","claude-opus-5-5","gemini-4-argon","kimi-k3.1-pro"]
+NEXUS_FAILOVER_PRIORITY=["gpt-6.2-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
 ```
+
+If this list, `NEXUS_AB_MODEL_A` / `NEXUS_AB_MODEL_B`, or `NEXUS_CANARY_MODEL` /
+`NEXUS_CANARY_STABLE_MODEL` still names the deprecated `gemini-4-argon`, the
+router uses `gemini-4-carbon`, its successor in the catalog, and logs
+`former_catalog_model_setting` when it starts (see
+[Former catalog models](#former-catalog-models)).
 
 ## Provider-Health Score Blend Routing
 The `provider-health-score-blend` strategy is LiteLLM/Portkey-style
@@ -1843,48 +1895,88 @@ The default catalog lives in `src/router/config.py` and includes:
 - OpenAI: `gpt-6.2-astra` (frontier), `gpt-6-luna` (balanced, lowest cost),
   `gpt-6.2-sol` (everyday)
 - Anthropic: `claude-opus-5-5` (safety / medical / legal), `claude-haiku-5-5` (fast)
-- Google: `gemini-4-argon` (pro), `gemini-3.8-flash` (flash), `gemini-4-neon`
-  (frontier, paid tier only)
+- Google: `gemini-4-carbon` (pro, paid tier only), `gemini-3.8-flash` (flash),
+  `gemini-4-neon` (frontier, paid tier only)
 - Moonshot: `kimi-k3.1-pro`
 
-Costs are provider list prices verified on 2026-11-24 (GPT-6.2 / GPT-6, Claude 5.5,
-Gemini 4 Argon / Neon / 3.8 Flash, Kimi K3.1) and context windows come from the
+Costs are provider list prices verified on 2026-12-06 (GPT-6.2 / GPT-6, Claude 5.5,
+Gemini 4 Carbon / Neon / 3.8 Flash, Kimi K3.1) and context windows come from the
 provider model pages. Announced changes take effect on their date without a
-redeploy (see "Dated list prices" below): Gemini 4 Argon rises to $4 / $20 per 1M
-tokens on 2026-12-01 and Gemini 3.8 Flash to $1.50 / $7.50 on 2027-01-01
-(re-verified 2026-11-27). Update the catalog and the adapter price tables together
-when a list price changes without notice.
+redeploy (see "Dated list prices" below): Gemini 4 Carbon rose to $4 / $20 per 1M
+tokens on 2026-12-01, when its introductory price ended, and Gemini 3.8 Flash rises
+to $1.50 / $7.50 on 2027-01-01. Update the catalog and the adapter price tables
+together when a list price changes without notice.
+
+Gemini 4 Carbon took over the Google pro role from Gemini 4 Argon on 2026-12-06,
+with Argon's quality prior (0.95). Google deprecated Argon on 2026-12-01 and, from
+2026-12-15, answers every `gemini-4-argon` request with Carbon at Carbon rates,
+with the same API schema and rate limits; both list at $4 / $20 per 1M tokens.
+Carbon is Google's direct replacement; Gemini 4 Neon, already in the catalog, is
+the faster, lower-cost choice Google also points to.
 
 GPT-6.2 Astra ($8 / $40 per 1M) supersedes GPT-6 Astra ($10 / $50) as the frontier
 role, and GPT-6.2 Sol ($2 / $10) supersedes GPT-6.1 Sol at the same price. Gemini 4
-Neon ($3 / $15) is frontier-level and sits between Hydrogen and Carbon. It is
-served on Google's paid tier only, so remove it from the catalog when
-`GOOGLE_API_KEY` is a free-tier key. GPT-6.2 Sol (quality prior 0.92) and Neon
+Neon ($3 / $15) is frontier-level and sits between Hydrogen and Carbon. Neon and
+Carbon are served on Google's paid tier only, so remove them from the catalog
+when `GOOGLE_API_KEY` is a free-tier key. GPT-6.2 Sol (quality prior 0.92) and Neon
 (0.94) follow the seven role models: they are routable and pinnable, but no
 `rule-based` rule picks them.
 
 Adapter price tables (`src/adapters/*.py`) also cover current models outside the
 default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
-`claude-sonnet-5-5` ($2 / $10), `gemini-4-carbon` ($2 / $10, rising to $4 / $20 on
-2026-12-01), `gemini-4-hydrogen` ($1.50 / $7.50), `gemini-3.5-flash-lite`
-($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and `kimi-k3` ($3 / $15).
-`gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and `claude-fable-5-1`
-($10 / $50) are superseded but still served and priced; `ModelDeprecationGuard`
-does not flag them. Gemini 4 Hydrogen is Google's recommended upgrade from Gemini
-3.8 Flash. The flash role stays on 3.8 Flash while Hydrogen costs twice as much;
-their prices converge on 2027-01-01. Gemini 2.5 Pro is deprecated: from 2026-12-01
-Google serves it with Gemini 3.8 Flash at 3.8 Flash rates.
+`claude-sonnet-5-5` ($2 / $10), `gemini-4-hydrogen` ($1.50 / $7.50),
+`gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
+`kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
+`claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
+`ModelDeprecationGuard` does not flag them. The deprecated `gemini-4-argon`
+($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini 4
+Hydrogen is Google's recommended upgrade from Gemini 3.8 Flash. The flash role
+stays on 3.8 Flash while Hydrogen costs twice as much; their prices converge on
+2027-01-01. Gemini 2.5 Pro and 2.5 Flash are deprecated: since 2026-12-01 Google
+serves them with Gemini 3.8 Flash and Gemini 3.5 Flash-Lite at those models'
+rates. Gemini 2.5 Flash-Lite is not deprecated.
 
-Anthropic retires `claude-sonnet-4-5` (deprecated 2026-09-30) from the Claude API
-on 2026-11-30 and `claude-opus-4-5` (deprecated 2026-11-23) on 2027-01-22, after
-which requests to them fail. Neither is in the catalog or the adapter price
+Anthropic retired `claude-sonnet-4-5` (deprecated 2026-09-30) from the Claude API
+on 2026-11-30 and retires `claude-opus-4-5` (deprecated 2026-11-23) on 2027-01-22;
+requests to a retired model fail. Neither is in the catalog or the adapter price
 tables; `ModelDeprecationGuard` warns on both (and their dated IDs) until those
 dates and blocks them from then on (see the
 [Model deprecation guard guide](docs/guides/MODEL_DEPRECATION_GUARD_GUIDE.md)).
 OpenAI's Healthcare model configurations (`gpt-6.2-sol-healthcare` and three
 others, released 2026-11-24) run only on the Responses API, so nexus does not
-route them: the OpenAI adapter calls Chat Completions.
+route them: the OpenAI adapter calls Chat Completions. Anthropic removed fast
+mode (`speed: "fast"`) from Claude Opus 4.8 on 2026-11-30; nexus never forwards
+`speed`.
+
+### Former catalog models
+
+`router.model_ids.CATALOG_SUCCESSORS` maps models that left the default catalog
+to the catalog model that took over their role at the same list price. Today it
+holds one entry, `gemini-4-argon` → `gemini-4-carbon`, and nexus applies it
+wherever Argon may still be named:
+
+| Where Argon is named | What nexus does |
+|---|---|
+| A request's `model` (Chat Completions, Responses, Messages) | `rule-based` honors it with `gemini-4-carbon` when the catalog does not list Argon, unless a domain or complexity rule claims the prompt first; the rationale says "explicit request for gemini-4-argon honored by its catalog successor gemini-4-carbon" |
+| `NEXUS_FAILOVER_PRIORITY`, `NEXUS_AB_MODEL_A` / `_B`, `NEXUS_CANARY_MODEL` / `NEXUS_CANARY_STABLE_MODEL` | Uses `gemini-4-carbon` instead of failing to build the strategies, and logs `former_catalog_model_setting` |
+| A custom catalog passed to `NexusRouter` that lists Argon | Forwards `gemini-4-argon` unchanged, billed at $4 / $20 from 2026-12-01 with Argon's capability and context-window entries |
+| A virtual key's `models` | Refused on create and update (not in the catalog); a key that allows only Argon gets `no_eligible_model`, so PATCH it to `gemini-4-carbon` |
+
+The 2026-12-15 switch happens at Google, not in nexus. Google answers
+`gemini-4-argon` with Carbon at Carbon's rates, which equal Argon's, so nexus
+keeps forwarding the id of a catalog that lists it and billing $4 / $20 rather
+than rewriting it; the audit log keeps the id clients send, which helps find
+clients to migrate. Whenever a request names a deprecated model, the router logs
+`deprecated_model_requested` with `ModelDeprecationGuard`'s verdict, read from
+the router's clock; from 2026-12-15 its `routed_to` is `gemini-4-carbon`.
+
+Carbon may spend more thinking tokens per request than Argon did. Google bills
+thinking tokens (`thoughtsTokenCount`) as output, and nexus counts them in
+`completion_tokens`, the cost, budgets, and the spend ledger. Nexus sets no
+thinking level, and thinking shares `maxOutputTokens` (the request's
+`max_tokens`) with the answer: raise `max_tokens`, and `REQUEST_TIMEOUT_SECONDS`
+(default 30), if long Carbon answers come back truncated or time out.
 
 Provider limits that affect routing and spend:
 
@@ -1920,7 +2012,7 @@ those fields through all three APIs to GPT-6.2.
 | OpenAI GPT-6.2 Astra / Sol | reasoning effort `none` is rejected (use `low` instead of `none` or `minimal`); remove `temperature`, `top_p`, `logprobs`, `top_logprobs`; tool calling only through the Responses API; no Flex processing | `model`, `messages`, `max_completion_tokens` |
 | OpenAI GPT-6 | remove `temperature`, `top_p`, `logprobs`, `top_logprobs` unless reasoning effort is `none`; Astra and 6.1 Sol never support `none` | `model`, `messages`, `max_completion_tokens` (`max_tokens` only for legacy GPT-4.x / 3.5) |
 | Anthropic Claude 5.5 / Fable 5.2 / Fable 5.1 | non-default `temperature`, `top_p`, or `top_k` returns HTTP 400 on every request (any value from API version `2026-10-21`); use `output_config.effort` instead | `model`, `max_tokens`, `messages`, optional `system` |
-| Google Gemini 4 Carbon / Argon / Neon / Hydrogen, 3.8 Flash | remove `temperature`, `topP`, `topK` (ignored if sent); Neon thinks at `high` unless a thinking level is set (nexus sets none) | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
+| Google Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); Neon thinks at `high` unless a thinking level is set (nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
 | Moonshot Kimi K3.x | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed | `model`, `messages`, `max_completion_tokens` |
 
 Each model has quality, cost, domain, and realtime-support priors. Replace or extend the catalog when onboarding provider-specific SKUs.
@@ -1989,7 +2081,7 @@ an entry, and long-prompt tiers, are unchanged.
 
 A request's prices are fixed once, when the router starts routing it: routing,
 the budget estimate, every fallback attempt, and billing use the prices in effect
-at that instant. An Argon request routed at 23:59:59 UTC on 2026-11-30 is billed
+at that instant. A Carbon request routed at 23:59:59 UTC on 2026-11-30 is billed
 $2 / $10 per 1M even if the answer arrives after midnight; the next request pays
 $4 / $20. The clock is `datetime.now(UTC)`. Embedders and tests can pass
 `NexusRouter(..., clock=...)` (a callable returning a timezone-aware `datetime`),
@@ -2004,7 +2096,7 @@ price until then:
 
 ```python
 ScheduledPrice(
-    model="gemini-4-argon",
+    model="gemini-4-carbon",
     effective_from=datetime(2026, 12, 1, tzinfo=UTC),
     input_cost_per_1k=0.004,
     output_cost_per_1k=0.020,
