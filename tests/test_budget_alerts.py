@@ -36,6 +36,7 @@ from safety.alert_webhooks import (
 )
 from safety.budget_alerts import (
     EXHAUSTED,
+    ORPHAN_GRACE_SECONDS,
     SOFT_LIMIT_CROSSED,
     THRESHOLD_CROSSED,
     BudgetAlertService,
@@ -555,7 +556,7 @@ def test_redirects_are_not_followed(tmp_path: Path) -> None:
 
 
 def test_a_destination_removed_from_the_settings_is_never_called(tmp_path: Path) -> None:
-    """Queued deliveries to a URL that is no longer configured fail without a request."""
+    """A URL that is no longer configured is left alone for the grace period, then failed."""
     harness = Harness(tmp_path)
     key = harness.key(alert_thresholds=[50])
     harness.settle(key, 0.5)
@@ -567,7 +568,10 @@ def test_a_destination_removed_from_the_settings_is_never_called(tmp_path: Path)
         clock=harness.clock,
         background=False,
     )
-    assert dispatcher.deliver_due() == 1
+    assert dispatcher.deliver_due() == 0
+    assert harness.store.history(key.key_id)[0][0].deliveries[0].status == "pending"
+    harness.clock.now += ORPHAN_GRACE_SECONDS
+    assert dispatcher.deliver_due() == 0
     assert harness.receiver.requests == []
     delivery = harness.store.history(key.key_id)[0][0].deliveries[0]
     assert delivery.status == "failed"
@@ -946,6 +950,7 @@ def test_queued_deliveries_fail_after_every_destination_is_removed(tmp_path: Pat
     harness = Harness(tmp_path)
     key = harness.key(alert_thresholds=[50])
     harness.settle(key, 0.6)
+    harness.clock.now += ORPHAN_GRACE_SECONDS
     dispatcher = WebhookDispatcher(
         harness.store, webhook_config(urls=()), clock=harness.clock, idle_seconds=0.05
     )

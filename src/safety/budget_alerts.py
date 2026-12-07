@@ -59,6 +59,9 @@ _KNOWN_DEDUPE_KEYS_CAP = 10_000
 # Evaluations waiting for the worker; beyond this they are dropped (and logged): the
 # next settlement of the key evaluates its whole window spend again.
 _MAX_QUEUED_EVALUATIONS = 10_000
+# A pending delivery to a URL this worker does not have is left to the workers that
+# do (a rolling configuration change) for this long, then failed as removed.
+ORPHAN_GRACE_SECONDS = 3_600.0
 
 ExhaustedReason = Literal["budget_reached", "insufficient_budget"]
 DeliveryStatus = Literal["pending", "delivered", "failed"]
@@ -443,7 +446,14 @@ class BudgetAlertStore:
         ]
         return alerts, total
 
-    def claim_due(self, now: float, *, limit: int, lease_seconds: float) -> list[ClaimedDelivery]:
+    def claim_due(
+        self,
+        now: float,
+        *,
+        limit: int,
+        lease_seconds: float,
+        urls: Sequence[str] | None = None,
+    ) -> list[ClaimedDelivery]:
         """Lease pending deliveries that are due, so no other dispatcher sends them.
 
         Each lease gets a fresh token; :meth:`record_attempt` only accepts the
@@ -453,22 +463,25 @@ class BudgetAlertStore:
             now: Unix timestamp.
             limit: Most deliveries to lease.
             lease_seconds: How long the lease lasts (longer than one attempt).
+            urls: Only deliveries to these destinations (the caller's own);
+                ``None`` claims any destination.
 
         Returns:
             The leased deliveries, oldest due first.
         """
+        if urls is not None and not urls:
+            return []
+        owned, owned_params = _url_filter("d.url", urls)
         with self._session(write=True) as connection:
             rows = connection.execute(
-                """
-                SELECT d.delivery_id, d.event_id, d.url, d.attempts, e.payload
-                FROM budget_alert_deliveries AS d
-                JOIN budget_alert_events AS e ON e.event_id = d.event_id
-                WHERE d.status = 'pending' AND d.next_attempt_at <= ?
-                    AND (d.lease_until IS NULL OR d.lease_until <= ?)
-                ORDER BY d.next_attempt_at, d.delivery_id
-                LIMIT ?
-                """,
-                (now, now, max(1, limit)),
+                "SELECT d.delivery_id, d.event_id, d.url, d.attempts, e.payload "  # noqa: S608  # nosec B608
+                "FROM budget_alert_deliveries AS d "
+                "JOIN budget_alert_events AS e ON e.event_id = d.event_id "
+                "WHERE d.status = 'pending' AND d.next_attempt_at <= ? "
+                "AND (d.lease_until IS NULL OR d.lease_until <= ?)"
+                + owned
+                + " ORDER BY d.next_attempt_at, d.delivery_id LIMIT ?",
+                (now, now, *owned_params, max(1, limit)),
             ).fetchall()
             claims = [
                 ClaimedDelivery(
@@ -547,15 +560,69 @@ class BudgetAlertStore:
             )
         return status
 
-    def next_due(self) -> float | None:
-        """Return when the earliest pending delivery is due, or ``None``."""
+    def next_due(self, urls: Sequence[str] | None = None) -> float | None:
+        """Return when the earliest pending delivery is due, or ``None``.
+
+        Args:
+            urls: Only deliveries to these destinations; ``None`` means all.
+        """
+        if urls is not None and not urls:
+            return None
+        owned, owned_params = _url_filter("url", urls)
         with self._session() as connection:
             # A delivery leased by another dispatcher is not due before its lease ends.
             row = connection.execute(
-                "SELECT MIN(MAX(next_attempt_at, COALESCE(lease_until, next_attempt_at))) "
-                "FROM budget_alert_deliveries WHERE status = 'pending'"
+                "SELECT MIN(MAX(next_attempt_at, COALESCE(lease_until, next_attempt_at))) "  # noqa: S608  # nosec B608
+                "FROM budget_alert_deliveries WHERE status = 'pending'" + owned,
+                owned_params,
             ).fetchone()
         return None if row is None or row[0] is None else float(row[0])
+
+    def fail_orphans(self, now: float, urls: Sequence[str], *, grace_seconds: float) -> list[str]:
+        """Fail pending deliveries to destinations outside ``urls`` idle for ``grace_seconds``.
+
+        During a rolling configuration change another worker may own such a
+        destination, so it gets the grace period to deliver first.
+
+        Args:
+            now: Unix timestamp.
+            urls: The caller's destinations.
+            grace_seconds: How long a delivery must have been idle.
+
+        Returns:
+            The ids of the events whose delivery was failed.
+        """
+        foreign, foreign_params = _url_filter("url", urls, negate=True)
+        cutoff = now - grace_seconds
+        with self._session(write=True) as connection:
+            rows = connection.execute(
+                "SELECT delivery_id, event_id FROM budget_alert_deliveries "  # noqa: S608  # nosec B608
+                "WHERE status = 'pending' AND updated_at <= ? "
+                "AND (lease_until IS NULL OR lease_until <= ?)" + foreign,
+                (cutoff, now, *foreign_params),
+            ).fetchall()
+            connection.executemany(
+                "UPDATE budget_alert_deliveries SET status = 'failed', next_attempt_at = NULL, "
+                "lease_until = NULL, lease_token = NULL, last_error = ?, updated_at = ? "
+                "WHERE delivery_id = ? AND status = 'pending'",
+                [(_ORPHAN_ERROR, now, int(row["delivery_id"])) for row in rows],
+            )
+        return [str(row["event_id"]) for row in rows]
+
+
+_ORPHAN_ERROR = "destination is no longer in NEXUS_BUDGET_ALERT_WEBHOOK_URLS"
+
+
+def _url_filter(
+    column: str, urls: Sequence[str] | None, *, negate: bool = False
+) -> tuple[str, tuple[str, ...]]:
+    """Return an ``AND column [NOT] IN (...)`` clause (only a fixed column name is formatted)."""
+    if urls is None:
+        return "", ()
+    if not urls:
+        return (" AND 1 = 1", ()) if negate else (" AND 1 = 0", ())
+    marks = ", ".join("?" for _ in urls)
+    return f" AND {column} {'NOT IN' if negate else 'IN'} ({marks})", tuple(urls)
 
 
 def _row_to_delivery(row: sqlite3.Row) -> AlertDelivery:
@@ -620,9 +687,11 @@ class WebhookDispatcher:
     each other's results. A failed attempt is
     retried after ``retry_base_seconds * 2 ** (attempts - 1)`` (capped at
     ``retry_max_seconds``) until ``max_attempts``, then the delivery is
-    ``failed``. Deliveries to a URL that is no longer configured fail without
-    a request. The receiver de-duplicates by ``webhook-id`` if a lease expires
-    mid-attempt (at-least-once delivery).
+    ``failed``. A dispatcher only claims deliveries to its own destinations;
+    one to a URL it does not have is left to the workers that do (a rolling
+    configuration change) and failed without a request once it has been idle
+    for ``ORPHAN_GRACE_SECONDS``. The receiver de-duplicates by ``webhook-id``
+    if a lease expires mid-attempt (at-least-once delivery).
     """
 
     def __init__(
@@ -670,9 +739,17 @@ class WebhookDispatcher:
         # An attempt spends at most the timeout on DNS, then on connecting and on the
         # response; the lease outlasts all three.
         lease = self._config.timeout_seconds * 3 + 30.0
+        urls = self._config.urls
+        for event_id in self._store.fail_orphans(
+            self._clock(), urls, grace_seconds=ORPHAN_GRACE_SECONDS
+        ):
+            budget_alert_deliveries_total.labels("failed").inc()
+            self._logger.warning(
+                "budget_alert_delivery", event_id=event_id, status="failed", error=_ORPHAN_ERROR
+            )
         attempted = 0
         while attempted < self._batch_size:
-            claimed = self._store.claim_due(self._clock(), limit=1, lease_seconds=lease)
+            claimed = self._store.claim_due(self._clock(), limit=1, lease_seconds=lease, urls=urls)
             if not claimed:
                 break
             delivery = claimed[0]
@@ -703,11 +780,7 @@ class WebhookDispatcher:
     def _attempt(self, delivery: ClaimedDelivery) -> DeliveryResult:
         """Send one leased delivery; an unexpected error is a retryable failure."""
         if delivery.url not in self._config.urls:
-            return DeliveryResult(
-                False,
-                error="destination is no longer in NEXUS_BUDGET_ALERT_WEBHOOK_URLS",
-                retryable=False,
-            )
+            return DeliveryResult(False, error=_ORPHAN_ERROR, retryable=False)
         try:
             return self._sender.send(
                 delivery.url, delivery.event_id, delivery.payload, int(self._clock())
@@ -765,7 +838,7 @@ class WebhookDispatcher:
                 self._wake.wait(delay)
 
     def _idle_delay(self) -> float:
-        due = self._store.next_due()
+        due = self._store.next_due(self._config.urls)
         if due is None:
             return self._idle_seconds
         return min(self._idle_seconds, max(due - self._clock(), 0.1))
