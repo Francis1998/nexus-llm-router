@@ -20,8 +20,9 @@ class MockProviderAdapter(BaseProviderAdapter):
     otherwise the first declared tool, with arguments built from its JSON
     Schema (see :func:`schema_example_arguments`). With ``tool_choice: "auto"``
     a conversation that ends with tool results gets a text answer quoting them
-    instead (system messages after the results do not change that). Like every
-    adapter, the mock never executes a tool.
+    instead (system messages after the results, and text sent in the same turn
+    as them, do not change that). Like every adapter, the mock never executes a
+    tool.
     """
 
     def __init__(self, provider_name: str, fail: bool = False, output_tokens: int = 16) -> None:
@@ -192,13 +193,17 @@ def _trailing_tool_results(messages: list[ChatMessage]) -> list[tuple[str, str]]
     """Return ``(function name, result preview)`` for the tool messages ending the conversation.
 
     System messages after the results (reminders a client such as Claude Code
-    appends after a ``tool_result`` turn) do not hide them.
+    appends after a ``tool_result`` turn) do not hide them, nor does one user
+    message right after them: an Anthropic user turn that carries
+    ``tool_result`` blocks and then text arrives as tool messages plus that text.
     """
     names_by_id = {
         call.id: call.function.name for message in messages for call in message.tool_calls or ()
     }
     end = len(messages)
     while end and messages[end - 1].role == "system":
+        end -= 1
+    if end >= 2 and messages[end - 1].role == "user" and messages[end - 2].role == "tool":
         end -= 1
     results: list[tuple[str, str]] = []
     for message in reversed(messages[:end]):
