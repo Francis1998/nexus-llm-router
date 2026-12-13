@@ -105,15 +105,16 @@ _GPT_6_ASTRA_CAPABILITIES = frozenset(
 
 
 def test_superseded_gpt_6_astra_keeps_its_capabilities() -> None:
-    """GPT-6 Astra is superseded by GPT-6.2 Astra but still served.
+    """GPT-6.2 Astra and GPT-6 Astra are superseded by GPT-6.3 Astra but still served.
 
-    Moving the frontier role constant to ``gpt-6.2-astra`` must not drop the
-    older model's entries: operators who keep ``gpt-6-astra`` in a custom
-    catalog rely on them for ``/v1/models`` capabilities, the capability gate
-    and context-window fitting.
+    Moving the frontier role constant to ``gpt-6.3-astra`` must not drop the
+    older models' entries: operators who keep ``gpt-6.2-astra`` or ``gpt-6-astra``
+    in a custom catalog rely on them for ``/v1/models`` capabilities, the
+    capability gate and context-window fitting.
     """
     from router.strategies import _KNOWN_MODEL_CONTEXT_WINDOWS, known_model_capabilities
 
-    assert known_model_capabilities("gpt-6-astra") == _GPT_6_ASTRA_CAPABILITIES
-    assert ModelCapabilityCatalog().get("gpt-6-astra") == _GPT_6_ASTRA_CAPABILITIES
-    assert _KNOWN_MODEL_CONTEXT_WINDOWS.get("gpt-6-astra") == 1_050_000
+    for model in ("gpt-6.2-astra", "gpt-6-astra"):
+        assert known_model_capabilities(model) == _GPT_6_ASTRA_CAPABILITIES
+        assert ModelCapabilityCatalog().get(model) == _GPT_6_ASTRA_CAPABILITIES
+        assert _KNOWN_MODEL_CONTEXT_WINDOWS.get(model) == 1_050_000

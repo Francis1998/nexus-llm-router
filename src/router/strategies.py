@@ -23,6 +23,7 @@ from router.model_ids import (
     OPENAI_BALANCED_MODEL,
     OPENAI_EVERYDAY_MODEL,
     OPENAI_FRONTIER_MODEL,
+    OPENAI_SUPERSEDED_FRONTIER_6_2_ID,
     OPENAI_SUPERSEDED_FRONTIER_ID,
     resolve_catalog_model,
 )
@@ -131,7 +132,7 @@ class RuleBasedStrategy(RoutingStrategy):
             )
         if signals.domain_tag is DomainTag.CODE and signals.complexity_score >= 0.55:
             return self._decision(
-                OPENAI_FRONTIER_MODEL, "complex code prompt favors GPT-6.2 Astra quality"
+                OPENAI_FRONTIER_MODEL, "complex code prompt favors GPT-6.3 Astra quality"
             )
         if (
             signals.complexity_score <= 0.35
@@ -477,7 +478,7 @@ class ModelTier(StrEnum):
 
 # GPT-6 point releases keep their family's tier: Astra (flagship) and Sol (everyday
 # workhorse) are frontier in every release (gpt-6-astra, gpt-6.1-sol, gpt-6.2-astra,
-# gpt-6.2-sol, ...), Terra stays mid, and Luna is economy.
+# gpt-6.2-sol, gpt-6.3-astra, ...), Terra stays mid, and Luna is economy.
 _GPT6_FRONTIER_FAMILY = re.compile(r"\bgpt-6(?:\.\d+)?-(?:astra|sol)\b")
 
 
@@ -489,7 +490,7 @@ def infer_model_tier(model_name: str) -> ModelTier:
     than frontier. Mid markers come next so a generation's workhorse model, such
     as ``gemini-4-hydrogen``, is not caught by that generation's frontier marker.
     GPT-6 Astra and Sol match by family, so a point release such as
-    ``gpt-6.2-astra`` is frontier without a new marker.
+    ``gpt-6.3-astra`` is frontier without a new marker.
     """
     normalized = model_name.lower()
     economy_markers = ("-mini", "nano", "flash", "haiku-light", "-lite", "lite-", "-luna")
@@ -10495,8 +10496,8 @@ class ProviderSuccessFloorStrategy(RoutingStrategy):
 
 
 _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
-    # GPT-6.2 Astra, like GPT-6 Astra: text + image input only, no Realtime API, and
-    # no logprobs (GPT-6.2 rejects reasoning effort ``none``, which logprobs need).
+    # GPT-6.3 Astra (and superseded GPT-6.2 / GPT-6 Astra): no Realtime API and no
+    # logprobs (GPT-6.2/6.3 reject reasoning effort ``none``, which logprobs need).
     OPENAI_FRONTIER_MODEL: frozenset(
         {
             "agents_api",
@@ -10513,8 +10514,26 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
             "webhook",
         }
     ),
-    # GPT-6 Astra: superseded by GPT-6.2 Astra but still served, so operators can keep
-    # pinning it in a custom catalog with the capabilities it always had.
+    # GPT-6.2 Astra: superseded by GPT-6.3 Astra but still served, so operators can
+    # keep pinning it in a custom catalog with the capabilities it always had.
+    OPENAI_SUPERSEDED_FRONTIER_6_2_ID: frozenset(
+        {
+            "agents_api",
+            "background_mode",
+            "deep_research",
+            "json",
+            "long_context",
+            "mcp",
+            "memory_tool",
+            "parallel_tool_calls",
+            "streaming",
+            "tools",
+            "vision",
+            "webhook",
+        }
+    ),
+    # GPT-6 Astra: superseded by GPT-6.2 / GPT-6.3 Astra but still served, so
+    # operators can keep pinning it in a custom catalog with the capabilities it had.
     OPENAI_SUPERSEDED_FRONTIER_ID: frozenset(
         {
             "agents_api",
@@ -10592,6 +10611,7 @@ def known_model_capabilities(model: str) -> frozenset[str]:
 
 _KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     OPENAI_FRONTIER_MODEL: 1_050_000,
+    OPENAI_SUPERSEDED_FRONTIER_6_2_ID: 1_050_000,
     OPENAI_SUPERSEDED_FRONTIER_ID: 1_050_000,
     OPENAI_BALANCED_MODEL: 1_050_000,
     OPENAI_EVERYDAY_MODEL: 1_050_000,

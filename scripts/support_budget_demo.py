@@ -114,7 +114,7 @@ def report(calls: dict[str, httpx.Response], directory: Path) -> None:
     if (
         faq["model"] != "gpt-6-luna"
         or faq["usage"]["completion_tokens"] != 8
-        or escalation["model"] != "gpt-6.2-astra"
+        or escalation["model"] != "gpt-6.3-astra"
         or refusal.get("detail") != "budget cap exceeded for support-demo"
         or abs(spend["total_cost_usd"] - sum(row["token_cost"] for row in audit)) > 1e-9
     ):

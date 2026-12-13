@@ -35,7 +35,7 @@ from safety.idempotency import IdempotencyStore
 from safety.spend_ledger import SpendLedger
 from safety.tenant_rate_limiter import TenantRateLimiter
 
-GPT_6_2_MODELS = ("gpt-6.2-astra", "gpt-6.2-sol")
+GPT_6_2_MODELS = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol")
 GEMINI_4_MODELS = ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen")
 OPENAI_PAYLOAD_KEYS = {"model", "messages", "max_completion_tokens"}
 NEVER_SENT_TO_GPT_6_2 = {
@@ -167,7 +167,7 @@ async def test_openai_adapter_sends_only_model_messages_and_max_completion_token
         (
             "/v1/chat/completions",
             {
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "messages": [{"role": "user", "content": GENERAL_PROMPT}],
                 "temperature": 0.0,
                 "reasoning_effort": "minimal",
@@ -176,7 +176,7 @@ async def test_openai_adapter_sends_only_model_messages_and_max_completion_token
         (
             "/v1/responses",
             {
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": GENERAL_PROMPT,
                 "temperature": 0.3,
                 "top_p": 0.9,

@@ -59,7 +59,7 @@ NEXUS_AB_MODEL_B=claude-haiku-5-5
 NEXUS_AB_MODEL_A_WEIGHT=0.5
 ```
 
-Use `gpt-6.2-astra`, `claude-opus-5-5`, `gemini-4-carbon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
+Use `gpt-6.3-astra`, `claude-opus-5-5`, `gemini-4-carbon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
 
 ## Weighted-Blend Routing Settings
 
@@ -159,7 +159,7 @@ its share of live traffic.
 
 ```dotenv
 NEXUS_CANARY_STABLE_MODEL=gpt-6-luna
-NEXUS_CANARY_MODEL=gpt-6.2-astra
+NEXUS_CANARY_MODEL=gpt-6.3-astra
 NEXUS_CANARY_WEIGHT=0.1
 ```
 
@@ -178,7 +178,7 @@ same `NEXUS_CANARY_*` settings as `canary`.
 
 ```dotenv
 NEXUS_CANARY_STABLE_MODEL=gpt-6-luna
-NEXUS_CANARY_MODEL=gpt-6.2-astra
+NEXUS_CANARY_MODEL=gpt-6.3-astra
 NEXUS_CANARY_WEIGHT=0.1
 ```
 
@@ -787,7 +787,7 @@ order. See
 [docs/guides/FAILOVER_PRIORITY_GUIDE.md](docs/guides/FAILOVER_PRIORITY_GUIDE.md).
 
 ```dotenv
-NEXUS_FAILOVER_PRIORITY=["gpt-6.2-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
+NEXUS_FAILOVER_PRIORITY=["gpt-6.3-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
 ```
 
 If this list, `NEXUS_AB_MODEL_A` / `NEXUS_AB_MODEL_B`, or `NEXUS_CANARY_MODEL` /
@@ -990,7 +990,7 @@ If the header is absent, Nexus uses `NEXUS_DEFAULT_STRATEGY`.
 
 The default catalog lives in `src/router/config.py` and includes:
 
-- OpenAI: `gpt-6.2-astra` (frontier), `gpt-6-luna` (balanced, lowest cost),
+- OpenAI: `gpt-6.3-astra` (frontier), `gpt-6-luna` (balanced, lowest cost),
   `gpt-6.2-sol` (everyday)
 - Anthropic: `claude-opus-5-5` (safety / medical / legal), `claude-haiku-5-5` (fast)
 - Google: `gemini-4-carbon` (pro, paid tier only), `gemini-3.8-flash` (flash),
@@ -1276,7 +1276,7 @@ NEXUS_AB_MODEL_B=claude-haiku-5-5
 NEXUS_AB_MODEL_A_WEIGHT=0.5
 ```
 
-Use `gpt-6.2-astra`, `claude-opus-5-5`, `gemini-4-carbon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
+Use `gpt-6.3-astra`, `claude-opus-5-5`, `gemini-4-carbon`, or `kimi-k3.1-pro` for higher-quality evaluation arms when the experiment budget allows it.
 
 ## Weighted-Blend Routing Settings
 
@@ -1376,7 +1376,7 @@ its share of live traffic.
 
 ```dotenv
 NEXUS_CANARY_STABLE_MODEL=gpt-6-luna
-NEXUS_CANARY_MODEL=gpt-6.2-astra
+NEXUS_CANARY_MODEL=gpt-6.3-astra
 NEXUS_CANARY_WEIGHT=0.1
 ```
 
@@ -1395,7 +1395,7 @@ same `NEXUS_CANARY_*` settings as `canary`.
 
 ```dotenv
 NEXUS_CANARY_STABLE_MODEL=gpt-6-luna
-NEXUS_CANARY_MODEL=gpt-6.2-astra
+NEXUS_CANARY_MODEL=gpt-6.3-astra
 NEXUS_CANARY_WEIGHT=0.1
 ```
 
@@ -1716,7 +1716,7 @@ order. See
 [docs/guides/FAILOVER_PRIORITY_GUIDE.md](docs/guides/FAILOVER_PRIORITY_GUIDE.md).
 
 ```dotenv
-NEXUS_FAILOVER_PRIORITY=["gpt-6.2-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
+NEXUS_FAILOVER_PRIORITY=["gpt-6.3-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
 ```
 
 If this list, `NEXUS_AB_MODEL_A` / `NEXUS_AB_MODEL_B`, or `NEXUS_CANARY_MODEL` /
@@ -1906,7 +1906,7 @@ If the header is absent, Nexus uses `NEXUS_DEFAULT_STRATEGY`.
 
 The default catalog lives in `src/router/config.py` and includes:
 
-- OpenAI: `gpt-6.2-astra` (frontier), `gpt-6-luna` (balanced, lowest cost),
+- OpenAI: `gpt-6.3-astra` (frontier), `gpt-6-luna` (balanced, lowest cost),
   `gpt-6.2-sol` (everyday)
 - Anthropic: `claude-opus-5-5` (safety / medical / legal), `claude-haiku-5-5` (fast)
 - Google: `gemini-4-carbon` (pro, paid tier only), `gemini-3.8-flash` (flash),

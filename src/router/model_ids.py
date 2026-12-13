@@ -1,20 +1,22 @@
 """Canonical provider model IDs for the built-in catalog and routing policy.
 
-Refreshed for the December 2026 line-ups (verified 2026-12-06): OpenAI GPT-6.2 /
-GPT-6, Anthropic Claude 5.5, Google Gemini 4 / 3.8, and Kimi K3.1. Strategies
-and the default catalog import from here so README, routing rules, and adapter
-cost tables stay aligned.
+Refreshed for the December 2026 line-ups (verified 2026-12-13): OpenAI GPT-6.3 /
+GPT-6.2 / GPT-6, Anthropic Claude 5.5 / Fable 5.2, Google Gemini 4 / 3.8, and
+Kimi K3.1. Strategies and the default catalog import from here so README,
+routing rules, and adapter cost tables stay aligned.
 """
 
 from collections.abc import Container, Mapping
 
-OPENAI_FRONTIER_MODEL = "gpt-6.2-astra"
+OPENAI_FRONTIER_MODEL = "gpt-6.3-astra"
 OPENAI_BALANCED_MODEL = "gpt-6-luna"
 OPENAI_EVERYDAY_MODEL = "gpt-6.2-sol"
-# Superseded by GPT-6.2 Astra (2026-11-17) but still served by OpenAI. Not a catalog
-# role (``*_MODEL`` constants are the default catalog's roles); kept as its own
-# constant so capability and context-window entries survive role changes for
-# operators who pin it in a custom catalog.
+# Superseded by GPT-6.3 Astra (verified 2026-12-13) / GPT-6.2 Astra (2026-11-17)
+# but still served by OpenAI. Not catalog roles (``*_MODEL`` constants are the
+# default catalog's roles); kept as their own constants so capability and
+# context-window entries survive role changes for operators who pin them in a
+# custom catalog.
+OPENAI_SUPERSEDED_FRONTIER_6_2_ID = "gpt-6.2-astra"
 OPENAI_SUPERSEDED_FRONTIER_ID = "gpt-6-astra"
 ANTHROPIC_SAFETY_MODEL = "claude-opus-5-5"
 ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
@@ -30,7 +32,10 @@ GEMINI_DEPRECATED_PRO_ID = "gemini-4-argon"
 
 # Former default-catalog models that nexus still accepts, mapped to the catalog
 # model that took over their role at the same list price.
-CATALOG_SUCCESSORS: Mapping[str, str] = {GEMINI_DEPRECATED_PRO_ID: GEMINI_PRO_MODEL}
+CATALOG_SUCCESSORS: Mapping[str, str] = {
+    GEMINI_DEPRECATED_PRO_ID: GEMINI_PRO_MODEL,
+    OPENAI_SUPERSEDED_FRONTIER_6_2_ID: OPENAI_FRONTIER_MODEL,
+}
 
 # Provider limits shared by the catalog and adapter cost tables (2026-11-19).
 # GPT-6 and GPT-6.2 models accept at most 922K input tokens of their 1.05M

@@ -37,7 +37,7 @@ def run(base_url: str) -> None:
     )
     print(f"  nexus strategy={nexus['routing_strategy']} rationale={nexus['rationale']!r}")
 
-    with client.messages.stream(model="gpt-6.2-astra", max_tokens=256, messages=messages) as stream:
+    with client.messages.stream(model="gpt-6.3-astra", max_tokens=256, messages=messages) as stream:
         text = "".join(stream.text_stream)
         final = stream.get_final_message()
     print(f"stream: text_stream={text!r} stop={final.stop_reason} out={final.usage.output_tokens}")

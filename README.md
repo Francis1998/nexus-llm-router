@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2414%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2415%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -20,7 +20,7 @@ python scripts/support_budget_demo.py --output demo-runs/support
 ```text
 FAQ: gpt-6-luna | LP objective minimized estimated cost $0.000005 with quality floor 0.72
 Retry: same completion | 8 output tokens
-Escalation: gpt-6.2-astra | complex code prompt favors GPT-6.2 Astra quality
+Escalation: gpt-6.3-astra | complex code prompt favors GPT-6.3 Astra quality
 Long draft: HTTP 402 | budget cap exceeded for support-demo
 Spend: 2 completions | $0.000079 (mock)
 Evidence: demo-runs/support/receipt.json + demo-runs/support/migrations/audit-log.jsonl
@@ -156,25 +156,26 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 
 ## Current Model Stack
 
-Verified on 2026-12-06 against the provider docs:
+Verified on 2026-12-13 against the provider docs:
 [OpenAI models](https://developers.openai.com/api/docs/models) (including
-[GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra),
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol), and the
-[Using GPT-6.2 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)),
+[Using the latest model guide](https://developers.openai.com/api/docs/guides/latest-model)),
 [Anthropic models](https://platform.claude.com/docs/en/models/overview) and
 [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations),
 [Google models](https://aistudio.google.com/docs/models) (including
-[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon)),
+[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon) and
+[Gemini 4 Hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen)),
 [pricing](https://aistudio.google.com/docs/pricing),
 [changelog](https://aistudio.google.com/docs/changelog) and
 [deprecations](https://aistudio.google.com/docs/deprecations), and
-[Kimi pricing](https://platform.kimi.ai/docs/pricing/chat).
+[Kimi models](https://platform.kimi.ai/docs/models).
 
 Default catalog (`src/router/config.py`), in catalog order:
 
 | Catalog role | Model | List price per 1M tokens (input / output) | Context window |
 | --- | --- | --- | --- |
-| OpenAI frontier | `gpt-6.2-astra` | $8 / $40; 2x input and 1.5x output above 272K input tokens | 1,050,000 (max input 922,000) |
+| OpenAI frontier | `gpt-6.3-astra` | $8 / $40; 2x input and 1.5x output above 272K input tokens | 1,050,000 (max input 922,000) |
 | OpenAI balanced | `gpt-6-luna` | $0.10 / $0.50; 2x input and 1.5x output above 272K input tokens | 1,050,000 (max input 922,000) |
 | Anthropic safety (medical, legal) | `claude-opus-5-5` | $4 / $20 | 1,000,000 |
 | Anthropic fast | `claude-haiku-5-5` | $0.10 / $0.50; $0.50 / $2.50 above 100K prompt tokens | 1,000,000 |
@@ -196,7 +197,8 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 
 | Model | List price per 1M tokens (input / output) | Context window | Notes |
 | --- | --- | --- | --- |
-| `gpt-6-astra` | $10 / $50; 2x / 1.5x above 272K input tokens | 1,050,000 | Superseded by `gpt-6.2-astra`; still served and priced |
+| `gpt-6.2-astra` | $8 / $40; 2x / 1.5x above 272K input tokens | 1,050,000 | Superseded by `gpt-6.3-astra`; still served, priced, and mapped via `CATALOG_SUCCESSORS` |
+| `gpt-6-astra` | $10 / $50; 2x / 1.5x above 272K input tokens | 1,050,000 | Superseded by `gpt-6.3-astra`; still served and priced |
 | `gpt-6.1-sol` | $2 / $10; 2x / 1.5x above 272K input tokens | 1,050,000 | Superseded by `gpt-6.2-sol`; still served and priced |
 | `gpt-6.1-terra` | $1 / $5; 2x / 1.5x above 272K input tokens | 1,050,000 | |
 | `claude-fable-5-2` | $8 / $40 | 1,000,000 | For demanding reasoning and long-horizon agentic work; supersedes `claude-fable-5-1` ($10 / $50, still priced) |
@@ -208,6 +210,17 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 
 They also price the deprecated `gemini-4-argon` ($4 / $20 since 2026-12-01, like
 Carbon) for catalogs that still list it.
+
+What changed on 2026-12-13 (model stack refresh):
+
+- **GPT-6.3 Astra (`gpt-6.3-astra`) succeeds GPT-6.2 Astra as the OpenAI frontier role.**
+  Verified against OpenAI's live model docs on 2026-12-13: same $8 / $40 per 1M
+  standard pricing ($16 / $60 above 272K input tokens), 1,050,000 context window
+  (922,000 max input, 128,000 max output), with persistent reasoning support on the
+  Responses API. `gpt-6.2-astra` stays priced, retains its built-in capabilities
+  for custom catalogs (`OPENAI_SUPERSEDED_FRONTIER_6_2_ID`), and resolves to
+  `gpt-6.3-astra` via `CATALOG_SUCCESSORS` so existing `.env` files and pinned
+  requests continue working without error.
 
 What changed on 2026-12-06 (model lifecycle):
 
@@ -800,4 +813,4 @@ Select a strategy with `X-Router-Strategy`:
 
 Apache-2.0 © [Francis1998](https://github.com/Francis1998)
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-13*
