@@ -2,7 +2,7 @@
 
 Text-only requests use Chat Completions. Requests that offer tools or replay
 tool calls use the Responses API, which every GPT-6.x model supports and
-GPT-6.2 requires for tool calling.
+GPT-6.2 / GPT-6.3 require for tool calling.
 """
 
 from collections.abc import AsyncIterator
@@ -45,10 +45,11 @@ class OpenAIAdapter(BaseProviderAdapter):
         """
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
-        # USD per 1K tokens (input, output); GPT-6.x list prices as of 2026-11-19.
-        # GPT-6.2 Astra and Sol supersede GPT-6 Astra and GPT-6.1 Sol, which stay
-        # priced for existing callers.
+        # USD per 1K tokens (input, output); GPT-6.x list prices verified 2026-12-13.
+        # GPT-6.3 Astra supersedes GPT-6.2 Astra (and GPT-6 Astra), and GPT-6.2 Sol
+        # supersedes GPT-6.1 Sol; older SKUs stay priced for existing callers.
         self._costs: dict[str, tuple[float, float]] = {
+            "gpt-6.3-astra": (0.008, 0.040),
             "gpt-6.2-astra": (0.008, 0.040),
             "gpt-6.2-sol": (0.002, 0.010),
             "gpt-6-astra": (0.010, 0.050),

@@ -130,12 +130,12 @@ def test_models_expose_nexus_pricing_limits_and_capabilities(client: ClientFacto
 
 
 def test_models_list_the_2026_11_19_releases(client: ClientFactory) -> None:
-    """GPT-6.2 Astra / Sol and Gemini 4 Neon are listed (and pinnable) with list prices."""
+    """GPT-6.3 Astra, GPT-6.2 Sol and Gemini 4 Neon are listed (and pinnable) with list prices."""
     models = _by_id(client().get("/v1/models").json())
 
-    assert {"gpt-6.2-astra", "gpt-6.2-sol", "gemini-4-neon"} <= models.keys()
+    assert {"gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"} <= models.keys()
     # Superseded but still served: priced by the adapter, no longer a catalog default.
-    assert {"gpt-6-astra", "gpt-6.1-sol"}.isdisjoint(models)
+    assert {"gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"}.isdisjoint(models)
     sol = models["gpt-6.2-sol"]["nexus"]
     assert sol["provider"] == "openai"
     assert (sol["context_window"], sol["max_input_tokens"]) == (1_050_000, 922_000)

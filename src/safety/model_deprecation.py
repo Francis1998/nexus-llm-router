@@ -74,11 +74,12 @@ def _claude_entry(
 
 
 # Small curated seed of legacy aliases → current SKUs (December 2026 line-ups,
-# lifecycle verified 2026-12-06). Distinct from ``router.model_ids`` catalog
+# lifecycle verified 2026-12-13). Distinct from ``router.model_ids`` catalog
 # sync — this is a safety guard for callers still sending retired IDs, not a
 # capability catalog refresh. Superseded models that their provider still serves
-# (gpt-6-astra → gpt-6.2-astra, gpt-6.1-sol → gpt-6.2-sol, claude-fable-5-1 →
-# claude-fable-5-2) are not deprecated, so they are deliberately absent.
+# (gpt-6.2-astra / gpt-6-astra → gpt-6.3-astra, gpt-6.1-sol → gpt-6.2-sol,
+# claude-fable-5-1 → claude-fable-5-2) are not deprecated, so they are
+# deliberately absent.
 #
 # The dated entries below warn until their retirement date and block from it.
 # Claude dates are the Claude API's (Anthropic-operated platforms); partner

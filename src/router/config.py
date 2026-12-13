@@ -290,7 +290,7 @@ def default_model_catalog() -> dict[str, ModelCandidate]:
     """Return the built-in model catalog with cost and quality priors.
 
     Costs are provider list prices per 1K tokens (input, output), re-verified
-    on 2026-12-06; context windows come from the provider model pages. Quality
+    on 2026-12-13; context windows come from the provider model pages. Quality
     scores are per-role routing priors. GPT-6.x models accept at most 922K input
     tokens of their 1.05M window and bill the whole request at 2x input / 1.5x
     output above 272K input tokens; Claude Haiku 5.5 bills $0.50 / $2.50 per 1M
@@ -300,12 +300,14 @@ def default_model_catalog() -> dict[str, ModelCandidate]:
     2026-12-01 and Gemini 3.8 Flash rises to $1.50 / $7.50 on 2027-01-01 that
     way. Update this catalog and the adapter price tables, which bill
     completions, together when a price changes without a schedule entry. Gemini
-    4 Carbon and Neon are served on Google's paid tier only. Gemini 4 Carbon
-    took over the Google pro role from Gemini 4 Argon, which Google deprecated
-    on 2026-12-01 (``router.model_ids.CATALOG_SUCCESSORS``). The adapters also
-    price current models outside the catalog (for example Claude Fable 5.2,
-    Gemini 4 Hydrogen, and the superseded GPT-6 Astra and GPT-6.1 Sol), and the
-    deprecated Gemini 4 Argon, for operators who add them to the catalog.
+    4 Carbon and Neon are served on Google's paid tier only. GPT-6.3 Astra took
+    over the OpenAI frontier role from GPT-6.2 Astra at the same $8 / $40 list
+    price, and Gemini 4 Carbon took over the Google pro role from Gemini 4 Argon,
+    which Google deprecated on 2026-12-01 (``router.model_ids.CATALOG_SUCCESSORS``).
+    The adapters also price current models outside the catalog (for example
+    Claude Fable 5.2, Gemini 4 Hydrogen, and the superseded GPT-6.2 Astra, GPT-6
+    Astra and GPT-6.1 Sol), and the deprecated Gemini 4 Argon, for operators who
+    add them to the catalog.
 
     Returns:
         Mapping of model names to model candidates.

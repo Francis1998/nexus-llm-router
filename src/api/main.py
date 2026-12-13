@@ -709,7 +709,7 @@ async def retrieve_model(model_id: str, request: Request) -> ModelObject | JSONR
     404 as well.
 
     Args:
-        model_id: Model identifier such as ``gpt-6.2-astra``.
+        model_id: Model identifier such as ``gpt-6.3-astra``.
         request: FastAPI request object.
 
     Returns:

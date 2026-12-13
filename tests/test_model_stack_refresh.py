@@ -46,7 +46,7 @@ from safety.circuit_breaker import CircuitBreakerRegistry
 from safety.model_deprecation import ModelDeprecationGuard
 
 CURRENT_MODELS = {
-    "openai": ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"),
+    "openai": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"),
     "anthropic": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
     "google": (
         "gemini-4-carbon",
@@ -61,7 +61,7 @@ CURRENT_MODELS = {
 # Gemini 4 Argon is deprecated (2026-12-01) but answered with Gemini 4 Carbon from
 # 2026-12-15 at Carbon's price, so it stays priced for catalogs that still list it.
 SUPERSEDED_MODELS = {
-    "openai": ("gpt-6-astra", "gpt-6.1-sol"),
+    "openai": ("gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"),
     "anthropic": ("claude-fable-5-1",),
     "google": ("gemini-4-argon",),
 }
@@ -71,9 +71,10 @@ PRICED_MODELS = [
     for provider, models in models_by_provider.items()
     for model in models
 ]
-# USD per 1M tokens (input, output) from the provider pricing pages on 2026-11-19.
-# Gemini 4 Carbon and Argon rise to $4 / $20 on 2026-12-01.
+# USD per 1M tokens (input, output) verified against provider pricing pages on 2026-12-13.
+# Gemini 4 Carbon and Argon rose to $4 / $20 on 2026-12-01 (via PRICE_SCHEDULE).
 LIST_PRICES: dict[str, tuple[float, float]] = {
+    "gpt-6.3-astra": (8.0, 40.0),
     "gpt-6.2-astra": (8.0, 40.0),
     "gpt-6.2-sol": (2.0, 10.0),
     "gpt-6-astra": (10.0, 50.0),
@@ -166,6 +167,9 @@ async def _captured_payload(
         ("gpt-6.2-astra", ModelTier.FRONTIER),
         ("gpt-6.2-sol", ModelTier.FRONTIER),
         ("openai/gpt-6.2-astra", ModelTier.FRONTIER),
+        # 2026-12-13 lineup: GPT-6.3 Astra supersedes GPT-6.2 Astra as OpenAI's flagship.
+        ("gpt-6.3-astra", ModelTier.FRONTIER),
+        ("openai/gpt-6.3-astra", ModelTier.FRONTIER),
         ("gemini-4-neon", ModelTier.FRONTIER),
     ],
 )
@@ -223,7 +227,7 @@ def test_gemini_4_carbon_replaces_the_deprecated_argon_in_every_default() -> Non
 
     assert GEMINI_PRO_MODEL == "gemini-4-carbon"
     assert settings.failover_priority == [
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "claude-opus-5-5",
         "gemini-4-carbon",
         "kimi-k3.1-pro",
@@ -276,13 +280,68 @@ async def test_settings_that_still_name_gemini_4_argon_route_to_carbon(tmp_path:
     ]
 
 
+async def test_settings_that_still_name_gpt_6_2_astra_route_to_gpt_6_3_astra(
+    tmp_path: Path,
+) -> None:
+    """A ``.env`` pinning ``gpt-6.2-astra`` still starts and routes to ``gpt-6.3-astra``."""
+    settings = RouterSettings(
+        _env_file=None,
+        audit_log_path=str(tmp_path / "audit-log.jsonl"),
+        spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
+        feedback_path=str(tmp_path / "feedback.sqlite3"),
+        canary_model="gpt-6.2-astra",
+        failover_priority=["gpt-6.2-astra", "claude-opus-5-5"],
+    )
+    providers = ("openai", "anthropic", "google", "moonshot")
+    registry = AdapterRegistry({provider: MockProviderAdapter(provider) for provider in providers})
+
+    with capture_logs() as logs:
+        router = NexusRouter(settings, registry)
+    response = await router.complete(
+        RouterRequest(
+            request_id="astra-62-settings",
+            messages=[
+                ChatMessage(
+                    content=(
+                        "Design a multi-region failover strategy for a payments platform: "
+                        "compare active-active, active-passive, and pilot-light architectures, "
+                        "analyze cost, latency, and consistency trade-offs, and recommend one "
+                        "with a phased rollout plan."
+                    )
+                )
+            ],
+            requested_model="gpt-6.2-astra",
+            strategy=RoutingStrategyName.RULE_BASED,
+        )
+    )
+    failover = await router.complete(
+        RouterRequest(
+            request_id="astra-62-failover",
+            messages=[ChatMessage(content="Draft a reply.")],
+            strategy=RoutingStrategyName.FAILOVER_PRIORITY,
+        )
+    )
+
+    assert response.model_used == "gpt-6.3-astra"
+    assert failover.model_used == "gpt-6.3-astra"
+    substitutions = sorted(
+        (entry["setting"], entry["model"], entry["successor"])
+        for entry in logs
+        if entry["event"] == "former_catalog_model_setting"
+    )
+    assert substitutions == [
+        ("NEXUS_CANARY_MODEL", "gpt-6.2-astra", "gpt-6.3-astra"),
+        ("NEXUS_FAILOVER_PRIORITY", "gpt-6.2-astra", "gpt-6.3-astra"),
+    ]
+
+
 def test_default_catalog_routes_to_current_models_with_matching_prices() -> None:
     """Catalog cost priors must equal the adapter price tables for every default model."""
     adapters = _adapters()
     catalog = default_model_catalog()
 
     assert set(catalog) == {
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6-luna",
         "claude-opus-5-5",
@@ -349,13 +408,15 @@ def test_deprecation_guard_points_retired_models_at_current_replacements(
 
 
 @pytest.mark.parametrize(
-    "model", ["gpt-6-astra", "gpt-6.1-sol", "claude-fable-5-1", "gemini-3.8-flash"]
+    "model",
+    ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "claude-fable-5-1", "gemini-3.8-flash"],
 )
 def test_deprecation_guard_does_not_flag_superseded_models(model: str) -> None:
     """Superseded models the provider still serves stay supported.
 
-    GPT-6 Astra and GPT-6.1 Sol (superseded by GPT-6.2 Astra / Sol), Fable 5.1
-    (superseded by 5.2) and 3.8 Flash (upgradable to Hydrogen).
+    GPT-6.2 Astra and GPT-6 Astra (superseded by GPT-6.3 Astra), GPT-6.1 Sol
+    (superseded by GPT-6.2 Sol), Fable 5.1 (superseded by 5.2) and 3.8 Flash
+    (upgradable to Hydrogen).
     """
     verdict = ModelDeprecationGuard().check(model)
 
@@ -365,6 +426,7 @@ def test_deprecation_guard_does_not_flag_superseded_models(model: str) -> None:
 
 # (provider, model, threshold, base $/1M (in, out), long-prompt $/1M (in, out))
 LONG_PROMPT_TIERS = [
+    ("openai", "gpt-6.3-astra", 272_000, (8.0, 40.0), (16.0, 60.0)),
     ("openai", "gpt-6.2-astra", 272_000, (8.0, 40.0), (16.0, 60.0)),
     ("openai", "gpt-6.2-sol", 272_000, (2.0, 10.0), (4.0, 15.0)),
     ("openai", "gpt-6-astra", 272_000, (10.0, 50.0), (20.0, 75.0)),

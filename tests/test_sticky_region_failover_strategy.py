@@ -3,6 +3,8 @@
 from router.config import RouterSettings, default_model_catalog
 from router.model_ids import (
     MOONSHOT_BALANCED_MODEL,
+    OPENAI_BALANCED_MODEL,
+    OPENAI_EVERYDAY_MODEL,
     OPENAI_FRONTIER_MODEL,
 )
 from router.schemas import (
@@ -112,7 +114,11 @@ def test_sticky_region_failover_advances_when_preferred_region_unhealthy() -> No
     decision = strategy.choose(_request(region="eu"), _signals())
 
     assert decision.provider == "openai"
-    assert decision.chosen_model in {OPENAI_FRONTIER_MODEL, "gpt-4.1-mini"}
+    assert decision.chosen_model in {
+        OPENAI_FRONTIER_MODEL,
+        OPENAI_BALANCED_MODEL,
+        OPENAI_EVERYDAY_MODEL,
+    }
     assert "us" in decision.rationale or "fallback" in decision.rationale
 
 
