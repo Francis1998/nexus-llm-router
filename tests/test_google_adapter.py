@@ -342,3 +342,132 @@ def test_chat_completion_usage_and_spend_include_gemini_thinking(
     spend = router.spend_ledger.summary()
     assert spend.request_count == 1
     assert spend.total_cost_usd == pytest.approx(billed)
+
+
+TOOL_PROMPT_USAGE = {
+    "promptTokenCount": 1000,
+    "toolUsePromptTokenCount": 400,
+    "candidatesTokenCount": 100,
+    "thoughtsTokenCount": 500,
+    "totalTokenCount": 2000,
+}
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("usage_metadata", "expected_input", "expected_output"),
+    [
+        pytest.param(TOOL_PROMPT_USAGE, 1400, 600, id="tool-prompt-reported-apart"),
+        pytest.param(
+            {name: count for name, count in TOOL_PROMPT_USAGE.items() if name != "totalTokenCount"},
+            1400,
+            600,
+            id="tool-prompt-no-total-count",
+        ),
+        pytest.param(
+            TOOL_PROMPT_USAGE | {"candidatesTokenCount": 600},
+            1400,
+            600,
+            id="tool-prompt-with-thoughts-inside-candidates",
+        ),
+        pytest.param(
+            {
+                "promptTokenCount": 1400,
+                "toolUsePromptTokenCount": 400,
+                "candidatesTokenCount": 100,
+                "thoughtsTokenCount": 500,
+                "totalTokenCount": 2000,
+            },
+            1400,
+            600,
+            id="tool-prompt-already-inside-prompt",
+        ),
+        pytest.param(
+            {
+                "promptTokenCount": 1400,
+                "toolUsePromptTokenCount": 400,
+                "candidatesTokenCount": 600,
+                "thoughtsTokenCount": 500,
+                "totalTokenCount": 2000,
+            },
+            1400,
+            600,
+            id="both-tool-and-thoughts-already-included",
+        ),
+    ],
+)
+async def test_complete_counts_tool_use_prompt_tokens_as_input(
+    usage_metadata: dict[str, int], expected_input: int, expected_output: int
+) -> None:
+    """Gemini tool-use prompt tokens are input tokens billed at the input rate.
+
+    ``promptTokenCount`` covers only the caller's prompt; when Gemini executes
+    tools or grounding it reports internal tool-result prompts in
+    ``toolUsePromptTokenCount`` and includes them in ``totalTokenCount``.
+    Reading only ``promptTokenCount`` under-reported ``input_tokens`` and
+    under-billed every tool-use response.
+    """
+    adapter = GoogleGeminiAdapter(api_key="test-key", timeout_seconds=5.0)
+
+    with patch("adapters.google.httpx.AsyncClient", _gemini_client_factory([], usage_metadata)):
+        result = await adapter.complete(
+            GEMINI_FRONTIER_MODEL, [ChatMessage(role="user", content="Hi.")], max_tokens=8000
+        )
+
+    assert result.input_tokens == expected_input
+    assert result.output_tokens == expected_output
+    assert result.cost_usd == pytest.approx(
+        adapter.estimate_cost(GEMINI_FRONTIER_MODEL, expected_input, expected_output)
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_chat_completion_usage_and_spend_include_gemini_tool_use_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """A chat completion billed by Gemini reports and records toolUsePromptTokenCount."""
+    settings = RouterSettings(
+        audit_log_path=str(tmp_path / "audit-log.jsonl"),
+        spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
+        idempotency_path=str(tmp_path / "idempotency.sqlite3"),
+        feedback_path=str(tmp_path / "feedback.sqlite3"),
+        failover_priority=[GEMINI_FRONTIER_MODEL],
+    )
+    adapter = GoogleGeminiAdapter(api_key="test-key", timeout_seconds=5.0)
+    registry = AdapterRegistry({"google": adapter})
+    router = NexusRouter(settings, registry)
+    guards = GatewayGuardService(
+        idempotency_store=IdempotencyStore(settings.idempotency_path),
+        tenant_rate_limiter=TenantRateLimiter(capacity=60, refill_per_second=1.0),
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "get_adapter_registry", lambda: registry)
+    monkeypatch.setattr(main, "get_router", lambda: router)
+    monkeypatch.setattr(main, "get_response_cache", lambda: ResponseCache(enabled=False))
+    monkeypatch.setattr(main, "get_gateway_guards", lambda: guards)
+
+    with patch("adapters.google.httpx.AsyncClient", _gemini_client_factory([], TOOL_PROMPT_USAGE)):
+        response = TestClient(main.app).post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "Check the weather."}],
+                "max_tokens": 8000,
+                "stream": stream,
+            },
+            headers={"X-Router-Strategy": "failover-priority"},
+        )
+
+    assert response.status_code == 200
+    billed = adapter.estimate_cost(GEMINI_FRONTIER_MODEL, 1400, 600)
+    if not stream:
+        body = response.json()
+        assert body["usage"] == {
+            "prompt_tokens": 1400,
+            "completion_tokens": 600,
+            "total_tokens": 2000,
+        }
+        assert body["router"]["cost_usd"] == pytest.approx(billed)
+    spend = router.spend_ledger.summary()
+    assert spend.request_count == 1
+    assert spend.total_cost_usd == pytest.approx(billed)
+
