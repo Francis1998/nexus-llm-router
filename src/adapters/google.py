@@ -73,20 +73,36 @@ def _output_tokens(body: JsonObject) -> int:
     ``candidatesTokenCount`` counts the answer only. Thinking models report their
     thoughts in ``thoughtsTokenCount``, which Google bills at the output rate and
     counts in ``totalTokenCount``. When ``totalTokenCount`` already equals the
-    prompt, tool-use prompt, and candidates counts, the candidates count includes
-    the thoughts, so they are not added twice.
+    prompt (with or without ``toolUsePromptTokenCount``) plus candidates counts,
+    the candidates count already includes the thoughts, so they are not added
+    twice.
     """
+    prompt = nested_int(body, ["usageMetadata", "promptTokenCount"])
+    tool_prompt = nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
     candidates = nested_int(body, ["usageMetadata", "candidatesTokenCount"])
     thoughts = nested_int(body, ["usageMetadata", "thoughtsTokenCount"])
     total = nested_int(body, ["usageMetadata", "totalTokenCount"])
-    counted = (
-        nested_int(body, ["usageMetadata", "promptTokenCount"])
-        + nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
-        + candidates
-    )
-    if thoughts and total and total == counted:
+    if thoughts and total and total in (prompt + tool_prompt + candidates, prompt + candidates):
         return candidates
     return candidates + thoughts
+
+
+def _input_tokens(body: JsonObject, output_tokens: int) -> int:
+    """Return a response's billed input tokens: the prompt plus tool-use prompts.
+
+    ``promptTokenCount`` covers the caller's prompt. When Gemini executes tools
+    or grounding it feeds results back as internal tool-use prompts and reports
+    them in ``toolUsePromptTokenCount``, which Google bills at the input rate
+    and counts in ``totalTokenCount``. When ``totalTokenCount`` already equals
+    ``promptTokenCount + output_tokens`` (without adding ``toolUsePromptTokenCount``),
+    the prompt count already includes them, so they are not added twice.
+    """
+    prompt = nested_int(body, ["usageMetadata", "promptTokenCount"])
+    tool_prompt = nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
+    total = nested_int(body, ["usageMetadata", "totalTokenCount"])
+    if tool_prompt and total and total == prompt + output_tokens:
+        return prompt
+    return prompt + tool_prompt
 
 
 class GoogleGeminiAdapter(BaseProviderAdapter):
@@ -153,8 +169,8 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         stop_reason: object = None
         if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
             stop_reason = candidates[0].get("finishReason")
-        input_tokens = nested_int(body, ["usageMetadata", "promptTokenCount"])
         output_tokens = _output_tokens(body)
+        input_tokens = _input_tokens(body, output_tokens)
         return ProviderResponse(
             content=content,
             model=model,
