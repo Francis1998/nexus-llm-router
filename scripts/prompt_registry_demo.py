@@ -22,13 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from create_demo_gif import save_gif  # noqa: E402
+from render_transcript_gif import FRAME_MS, parse_transcript, render_frames  # noqa: E402
+
 import api.main as main  # noqa: E402
 from adapters.base import BaseProviderAdapter  # noqa: E402
 from adapters.mock import MockProviderAdapter  # noqa: E402
 from adapters.registry import AdapterRegistry  # noqa: E402
 from cache.response_cache import ResponseCache  # noqa: E402
-from create_demo_gif import save_gif  # noqa: E402
-from render_transcript_gif import FRAME_MS, parse_transcript, render_frames  # noqa: E402
 from router.config import RouterSettings  # noqa: E402
 from router.engine import NexusRouter  # noqa: E402
 from router.prompt_registry import PromptRegistry  # noqa: E402

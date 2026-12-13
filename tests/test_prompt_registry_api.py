@@ -26,7 +26,7 @@ from safety.spend_ledger import SpendLedger
 from safety.tenant_rate_limiter import TenantRateLimiter
 from safety.virtual_keys import KeyRateLimiter, VirtualKeyStore
 
-MASTER_SECRET = "nexus-master-secret-for-prompt-registry-tests"
+MASTER_SECRET = "nexus-master-secret-for-prompt-registry-tests"  # noqa: S105
 MASTER_HEADERS = {"Authorization": f"Bearer {MASTER_SECRET}"}
 
 
@@ -291,7 +291,11 @@ def test_prompt_streaming_and_error_handling(gateway: HarnessFactory) -> None:
     assert del_lbl.json()["labels"] == {}
     del_prompt = app.client.delete("/v1/prompts/support-triage")
     assert del_prompt.status_code == 200
-    assert del_prompt.json() == {"object": "prompt.deleted", "id": "support-triage", "deleted": True}
+    assert del_prompt.json() == {
+        "object": "prompt.deleted",
+        "id": "support-triage",
+        "deleted": True,
+    }
 
 
 def test_virtual_keys_auth_and_model_allowlist_cannot_be_bypassed_by_prompt(
