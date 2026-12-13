@@ -23,6 +23,7 @@ from adapters.registry import AdapterRegistry, build_adapter_registry
 from api import anthropic_messages, anthropic_tools
 from api import feedback as feedback_api
 from api import keys as keys_api
+from api import prompts as prompts_api
 from api.alerts import ALERTS_TEST_PATH, KEY_ALERTS_PATH, AlertAdmin, AlertEventType
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
 from api.errors import (
@@ -45,6 +46,20 @@ from api.keys import (
     KeyUpdateRequest,
 )
 from api.models import model_object
+from api.prompts import (
+    MAX_PROMPTS_PAGE_SIZE,
+    PROMPT_LABEL_PATH,
+    PROMPT_PATH,
+    PROMPT_RENDER_PATH,
+    PROMPT_VERSION_PATH,
+    PROMPT_VERSIONS_PATH,
+    PROMPTS_PATH,
+    PromptAdmin,
+    PromptCreateRequest,
+    PromptLabelSetRequest,
+    PromptRenderRequest,
+    PromptVersionCreateRequest,
+)
 from api.responses import (
     RESPONSES_PATH,
     complete_response,
@@ -93,6 +108,7 @@ from router.audit import AuditLog
 from router.config import RouterSettings, load_settings
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
+from router.prompt_registry import PromptRegistry, RenderedPrompt
 from router.schemas import (
     ChatMessage,
     KeyLimits,
@@ -206,6 +222,24 @@ def get_spend_ledger() -> SpendLedger:
         Spend ledger instance.
     """
     return SpendLedger(get_settings().spend_ledger_path)
+
+
+@lru_cache(maxsize=1)
+def get_prompt_registry() -> PromptRegistry:
+    """Return the durable versioned prompt template registry.
+
+    Returns:
+        Prompt registry instance at ``NEXUS_PROMPTS_PATH``.
+    """
+    return PromptRegistry(get_settings().prompts_path)
+
+
+def get_prompt_admin() -> PromptAdmin:
+    """Return the prompt admin service behind ``/v1/prompts``."""
+    return PromptAdmin(
+        registry=get_prompt_registry(),
+        catalog=get_router().model_catalog,
+    )
 
 
 def get_feedback_store() -> FeedbackStore:
@@ -731,6 +765,51 @@ async def retrieve_model(model_id: str, request: Request) -> ModelObject | JSONR
     return model_object(candidate, health[candidate.provider])
 
 
+def _resolve_chat_prompt(
+    payload: ChatCompletionRequest, request: Request
+) -> RenderedPrompt | None:
+    """Resolve ``prompt_id`` on ``/v1/chat/completions`` when provided.
+
+    Authenticates first in ``virtual_keys`` mode so unauthenticated callers
+    cannot probe prompt existence.
+    """
+    if payload.prompt_id is None:
+        if (
+            payload.prompt_version is not None
+            or payload.prompt_label is not None
+            or payload.prompt_variables is not None
+        ):
+            raise GatewayError(
+                status.HTTP_400_BAD_REQUEST,
+                "prompt_version, prompt_label, and prompt_variables require prompt_id.",
+                code="invalid_value",
+                param="prompt_id",
+            )
+        return None
+    _key_access(request)
+    try:
+        return get_prompt_registry().render(
+            payload.prompt_id,
+            payload.prompt_variables,
+            version=payload.prompt_version,
+            label=payload.prompt_label,
+            extra_messages=payload.messages,
+        )
+    except Exception as error:
+        raise prompts_api.map_registry_error(error) from error
+
+
+def _prompt_headers(rendered: RenderedPrompt | None) -> dict[str, str]:
+    """Return response provenance headers when a completion used a registered prompt."""
+    if rendered is None:
+        return {}
+    return {
+        "X-Nexus-Prompt-Id": rendered.prompt_id,
+        "X-Nexus-Prompt-Version": str(rendered.version),
+        "X-Nexus-Prompt-Digest": rendered.digest,
+    }
+
+
 @app.post("/v1/chat/completions", response_model=None)
 async def chat_completions(
     payload: ChatCompletionRequest,
@@ -754,19 +833,52 @@ async def chat_completions(
     Raises:
         HTTPException: If routing fails or safety controls reject the request.
     """
-    if (invalid := conversation_error(payload.messages, "messages")) is not None:
+    try:
+        rendered_prompt = _resolve_chat_prompt(payload, request)
+    except GatewayError as exception:
+        return _openai_error(exception)
+    effective_messages = (
+        list(rendered_prompt.messages) if rendered_prompt is not None else payload.messages
+    )
+    effective_model = (
+        payload.model
+        if payload.model is not None
+        else (rendered_prompt.model if rendered_prompt is not None else None)
+    )
+    effective_max_tokens = (
+        payload.max_tokens
+        if "max_tokens" in payload.model_fields_set
+        else (
+            rendered_prompt.max_tokens
+            if rendered_prompt is not None and rendered_prompt.max_tokens is not None
+            else payload.max_tokens
+        )
+    )
+    effective_temperature = (
+        payload.temperature
+        if "temperature" in payload.model_fields_set
+        else (
+            rendered_prompt.temperature
+            if rendered_prompt is not None and rendered_prompt.temperature is not None
+            else payload.temperature
+        )
+    )
+    if (invalid := conversation_error(effective_messages, "messages")) is not None:
         return JSONResponse(status_code=invalid.status_code, content=invalid.to_openai_body())
     if (invalid := tool_request_error(payload)) is not None:
         return JSONResponse(status_code=invalid.status_code, content=invalid.to_openai_body())
     try:
         strategy = _parse_strategy(x_router_strategy)
+        if strategy is None and rendered_prompt is not None:
+            strategy = rendered_prompt.strategy
         caller = _admit_caller(
-            request, x_tenant_id, payload.user, model=payload.model, metered=True
+            request, x_tenant_id, payload.user, model=effective_model, metered=True
         )
     except GatewayError as exception:
         raise HTTPException(exception.status_code, detail=exception.message) from exception
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
+    prompt_headers = _prompt_headers(rendered_prompt)
     if idempotency_key:
         scoped_key = _idempotency_scope(idempotency_key, _CHAT_COMPLETIONS_PATH)
         existing: IdempotencyRecord | None
@@ -786,30 +898,40 @@ async def chat_completions(
             return JSONResponse(
                 content=json.loads(existing.response_json),
                 status_code=existing.status_code,
+                headers=prompt_headers,
             )
     try:
         router_request = RouterRequest(
             request_id=uuid4().hex,
-            messages=payload.messages,
+            messages=effective_messages,
             api_key_id=caller.api_key_id,
             key_limits=caller.key_limits,
             tenant_id=caller.tenant_id,
             user_id=caller.principal,
             session_id=payload.user or "default",
-            requested_model=payload.model,
+            requested_model=effective_model,
             strategy=strategy,
-            max_tokens=payload.max_tokens,
+            max_tokens=effective_max_tokens,
             stream=payload.stream,
             tool_config=payload.tool_config(),
+            prompt_id=rendered_prompt.prompt_id if rendered_prompt is not None else None,
+            prompt_version=rendered_prompt.version if rendered_prompt is not None else None,
+            prompt_digest=rendered_prompt.digest if rendered_prompt is not None else None,
         )
         if payload.stream:
             if router_request.uses_tools:
-                return await _stream_tool_completion(router_request)
-            return _stream_chat_completion(router_request)
+                stream_response = await _stream_tool_completion(router_request)
+            else:
+                stream_response = _stream_chat_completion(router_request)
+            if prompt_headers:
+                stream_response.headers.update(prompt_headers)
+            return stream_response
 
         try:
             router_response = await _complete_cached(
-                router_request, temperature=payload.temperature, tenant=caller.cache_namespace
+                router_request,
+                temperature=effective_temperature,
+                tenant=caller.cache_namespace,
             )
         except GatewayError as exception:
             raise _chat_error(exception) from exception
@@ -820,6 +942,8 @@ async def chat_completions(
         if reservation is not None:
             guards.release_idempotency(reservation)
         raise
+    if prompt_headers:
+        return JSONResponse(content=completion.model_dump(mode="json"), headers=prompt_headers)
     return completion
 
 
@@ -859,6 +983,15 @@ async def request_validation_error_handler(
             except GatewayError as denied:
                 return _openai_error(denied)
         return _openai_error(keys_api.validation_error(exception.errors()))
+    if prompts_api.is_prompts_path(path):
+        try:
+            if request.method in {"POST", "PUT", "DELETE"} and not path.endswith("/render"):
+                _require_master_key_when_enforced(request)
+            else:
+                _key_access(request)
+        except GatewayError as denied:
+            return _openai_error(denied)
+        return _openai_error(prompts_api.validation_error(exception.errors()))
     if path == _CHAT_COMPLETIONS_PATH:
         tool_error = tool_validation_error(exception.errors())
         if tool_error is not None:
@@ -1809,3 +1942,151 @@ def send_test_alert() -> JSONResponse:
         destinations=len(result.deliveries),
     )
     return JSONResponse(content=result.model_dump(mode="json"))
+
+
+@app.post(
+    PROMPTS_PATH,
+    response_model=None,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_require_master_key_when_enforced)],
+)
+def create_prompt(payload: PromptCreateRequest) -> JSONResponse:
+    """Register a new versioned prompt template with its immutable ``v1``."""
+    try:
+        published = get_prompt_admin().create(payload)
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info(
+        "prompt_created",
+        prompt_id=published.prompt.id,
+        version=published.version.version,
+        digest=published.version.digest,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content=published.model_dump(mode="json"),
+    )
+
+
+@app.get(PROMPTS_PATH, response_model=None)
+def list_prompts(
+    request: Request,
+    tag: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_PROMPTS_PAGE_SIZE)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> JSONResponse:
+    """List registered prompt templates with active labels and latest version."""
+    try:
+        _key_access(request)
+        page = get_prompt_admin().list_prompts(tag=tag, limit=limit, offset=offset)
+    except GatewayError as error:
+        return _openai_error(error)
+    return JSONResponse(content=page.model_dump(mode="json"))
+
+
+@app.get(PROMPT_PATH, response_model=None)
+def retrieve_prompt(prompt_id: str, request: Request) -> JSONResponse:
+    """Return one prompt's metadata, active labels, and all published versions."""
+    try:
+        _key_access(request)
+        detail = get_prompt_admin().get(prompt_id)
+    except GatewayError as error:
+        return _openai_error(error)
+    return JSONResponse(content=detail.model_dump(mode="json"))
+
+
+@app.post(
+    PROMPT_VERSIONS_PATH,
+    response_model=None,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_require_master_key_when_enforced)],
+)
+def publish_prompt_version(
+    prompt_id: str, payload: PromptVersionCreateRequest
+) -> JSONResponse:
+    """Publish a new immutable version (``v(N+1)``) of an existing prompt."""
+    try:
+        published = get_prompt_admin().publish_version(prompt_id, payload)
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info(
+        "prompt_version_published",
+        prompt_id=published.prompt.id,
+        version=published.version.version,
+        digest=published.version.digest,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content=published.model_dump(mode="json"),
+    )
+
+
+@app.get(PROMPT_VERSION_PATH, response_model=None)
+def retrieve_prompt_version(prompt_id: str, version: int, request: Request) -> JSONResponse:
+    """Return one exact immutable version of a registered prompt."""
+    try:
+        _key_access(request)
+        found = get_prompt_admin().get_version(prompt_id, version)
+    except GatewayError as error:
+        return _openai_error(error)
+    return JSONResponse(content=found.model_dump(mode="json"))
+
+
+@app.put(
+    PROMPT_LABEL_PATH,
+    response_model=None,
+    dependencies=[Depends(_require_master_key_when_enforced)],
+)
+def set_prompt_label(
+    prompt_id: str, label: str, payload: PromptLabelSetRequest
+) -> JSONResponse:
+    """Promote or roll back an environment label (such as ``production``) to ``version``."""
+    try:
+        updated = get_prompt_admin().set_label(prompt_id, label, payload.version)
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info("prompt_label_set", prompt_id=prompt_id, label=label, version=payload.version)
+    return JSONResponse(content=updated.model_dump(mode="json"))
+
+
+@app.delete(
+    PROMPT_LABEL_PATH,
+    response_model=None,
+    dependencies=[Depends(_require_master_key_when_enforced)],
+)
+def delete_prompt_label(prompt_id: str, label: str) -> JSONResponse:
+    """Remove an environment label from a prompt."""
+    try:
+        updated = get_prompt_admin().delete_label(prompt_id, label)
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info("prompt_label_deleted", prompt_id=prompt_id, label=label)
+    return JSONResponse(content=updated.model_dump(mode="json"))
+
+
+@app.post(PROMPT_RENDER_PATH, response_model=None)
+def render_prompt(
+    prompt_id: str, payload: PromptRenderRequest, request: Request
+) -> JSONResponse:
+    """Dry-run render a prompt version with variables without calling an LLM."""
+    try:
+        _key_access(request)
+        rendered = get_prompt_admin().render(prompt_id, payload)
+    except GatewayError as error:
+        return _openai_error(error)
+    return JSONResponse(content=rendered.model_dump(mode="json"))
+
+
+@app.delete(
+    PROMPT_PATH,
+    response_model=None,
+    dependencies=[Depends(_require_master_key_when_enforced)],
+)
+def delete_prompt(prompt_id: str) -> JSONResponse:
+    """Delete a prompt along with all of its versions and environment labels."""
+    try:
+        deleted = get_prompt_admin().delete(prompt_id)
+    except GatewayError as error:
+        return _openai_error(error)
+    _logger.info("prompt_deleted", prompt_id=prompt_id)
+    return JSONResponse(content=deleted.model_dump(mode="json"))

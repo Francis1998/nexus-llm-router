@@ -1161,6 +1161,9 @@ class NexusRouter:
             domain=domain,
             tool_count=len(request.tool_config.tools) if request.tool_config else None,
             tool_call_names=tool_call_names,
+            prompt_id=request.prompt_id,
+            prompt_version=request.prompt_version,
+            prompt_digest=request.prompt_digest,
         )
         self._append_audit(audit_record)
         self._register_for_feedback(audit_record)

@@ -2979,7 +2979,13 @@ NEXUS_FEEDBACK_PATH=migrations/feedback.sqlite3
 NEXUS_FEEDBACK_METRIC=quality
 NEXUS_FEEDBACK_MIN_SAMPLES=20
 NEXUS_FEEDBACK_WINDOW_SECONDS=2592000
+NEXUS_PROMPTS_PATH=migrations/prompts.sqlite3
 ```
+
+`NEXUS_PROMPTS_PATH` is the SQLite file backing the Versioned Prompt Registry
+(`/v1/prompts` and `prompt_id` on `POST /v1/chat/completions`), storing prompts,
+immutable versions, SHA-256 digests, and environment labels in WAL mode (see
+[Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md)).
 
 `NEXUS_FEEDBACK_PATH` is the SQLite file holding the request index (one row per
 completed request: id, key fingerprint, tenant, model, provider, strategy,

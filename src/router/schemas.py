@@ -377,6 +377,9 @@ class RouterRequest(BaseModel):
     stream: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     tool_config: ToolConfig | None = None
+    prompt_id: str | None = None
+    prompt_version: int | None = None
+    prompt_digest: str | None = None
 
     @property
     def prompt_text(self) -> str:
@@ -575,12 +578,21 @@ class AuditRecord(BaseModel):
     domain: DomainTag | None = None
     tool_count: int | None = None
     tool_call_names: list[str] | None = None
+    prompt_id: str | None = None
+    prompt_version: int | None = None
+    prompt_digest: str | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_tool_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Keep audit lines of tool-free requests unchanged by dropping unset tool fields."""
+        """Keep audit lines unchanged by dropping unset tool and prompt fields."""
         data: dict[str, Any] = handler(self)
-        for key in ("tool_count", "tool_call_names"):
+        for key in (
+            "tool_count",
+            "tool_call_names",
+            "prompt_id",
+            "prompt_version",
+            "prompt_digest",
+        ):
             if data.get(key) is None:
                 data.pop(key, None)
         return data

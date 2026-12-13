@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2417%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2425%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -98,6 +98,7 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | Routing | 125 strategies chosen per request with `X-Router-Strategy` (default `rule-based`), from cost-optimal and latency-aware to token-budget, long-context, A/B, canary, and feedback-aware routing | [Routing Strategies](#routing-strategies), [CONFIGURATION.md](CONFIGURATION.md) |
 | Virtual keys | Admin-issued gateway keys (`sk-nexus-...`, stored as HMAC-SHA-256 hashes) with per-key USD budgets that reset per fixed UTC window, model allowlists the router and every fallback respect, RPM limits, expiry, tenant binding, blocking, rotation, and audit-preserving revocation; `NEXUS_AUTH_MODE=virtual_keys` enforces them on every model endpoint, `/v1/keys` manages them with the master key, `GET /v1/key/info` shows a key its own spend and reset time | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
 | Budget alerts | Per-key soft budgets and alert thresholds (default 50 / 80 / 95 % of the hard budget) plus the first 402 per budget window become `budget.*` events recorded once per key and window, audit-logged, and delivered to Standard Webhooks signed endpoints with exponential-backoff retries and an SSRF guard; `GET /v1/keys/{key_id}/alerts` shows delivery status, `POST /v1/alerts/test` sends a signed test event; off by default (`NEXUS_BUDGET_ALERTS_ENABLED`) | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
+| Prompt registry | Durable SQLite registry (`/v1/prompts`) of versioned prompt templates with immutable integer versions, SHA-256 content digests, single-pass injection-safe `{{variable}}` substitution, environment labels (`production`, `staging`) for zero-deploy promotion and instant rollback, dry-run `/render`, and first-class `prompt_id` execution on `/v1/chat/completions` with audit provenance and `X-Nexus-Prompt-*` headers | [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) |
 | Tool calling | OpenAI `tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, and `role: "tool"` results on `POST /v1/chat/completions` (streaming too), translated for OpenAI (Responses API), Anthropic, Gemini, Kimi, and the mock provider; tool requests only route to tool-capable models (400 `tool_calling_unsupported` otherwise), and nexus never executes tools | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) |
 | Claude Code gateway | Anthropic tool use on `POST /v1/messages`: `tools`, `tool_choice` (`auto` / `any` / `tool` / `none`), `tool_use` / `tool_result` blocks, and mid-conversation `system` messages, routed to tool-capable models of every provider (Claude Opus 5.5, GPT-6.2 Sol, Gemini 4 Neon, Kimi K3.1 Pro) behind virtual keys and budgets; synthesized `input_json_delta` streaming, `count_tokens` with tools, and `NEXUS_MESSAGES_MODEL_MAP` to map Claude Code's model ids to any provider | [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md) |
 | Feedback loop | `POST /v1/feedback` rates a completed request by its `request_id` (tenant-scoped, idempotent), `GET /v1/feedback/summary` reports Wilson and normal-approximation intervals per model, strategy, domain, or provider, and `feedback-aware` routes by Thompson sampling with a seeded, replayable draw | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) |
@@ -146,6 +147,7 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 | rate answers and route by user feedback | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) |
 | give each team its own API key, budget, and model list | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
 | get a signed webhook before a key runs out of budget | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
+| manage versioned prompt templates with labels & rollback | [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) |
 | configure strategies, budgets, limits, and models | [CONFIGURATION.md](CONFIGURATION.md) |
 | understand the request lifecycle | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | review guardrails and the security policy | [SAFETY.md](SAFETY.md), [SECURITY.md](SECURITY.md) |
@@ -513,6 +515,9 @@ Soft rate-limit avoidance demo:
 - **PromptInjectionGateway**: pre-route allow/redact/block injection control — see `docs/guides/PROMPT_INJECTION_GATEWAY_GUIDE.md`
 - **Virtual keys** (`NEXUS_AUTH_MODE=virtual_keys`, `/v1/keys`, `GET /v1/key/info`): admin-issued gateway keys with per-key budgets per UTC window (`1h`, `1d`, `1mo`, ...), model allowlists enforced in routing and fallbacks, RPM limits, expiry, tenant binding, blocking, rotation, and revocation; spend and audit records carry the key id, never the secret — see `docs/guides/VIRTUAL_KEYS_GUIDE.md`
 - **Budget alerts** (`NEXUS_BUDGET_ALERTS_ENABLED`, `GET /v1/keys/{key_id}/alerts`, `POST /v1/alerts/test`): per-key `soft_budget_usd` and `alert_thresholds`; `budget.threshold_crossed`, `budget.soft_limit_crossed`, and `budget.exhausted` (first 402 per window) recorded exactly once per key and budget window in SQLite, audit-logged, counted in Prometheus, and delivered from an outbox to Standard Webhooks signed endpoints (`webhook-id`, `webhook-timestamp`, `webhook-signature`) with exponential-backoff retries; https-only, public-address targets — see `docs/guides/BUDGET_ALERTS_GUIDE.md`
+- **Versioned Prompt Registry** (`NEXUS_PROMPTS_PATH`, `/v1/prompts`, `prompt_id` on `/v1/chat/completions`): immutable prompt versions with SHA-256 digests, single-pass `{{variable}}` rendering, environment label promotion/rollback (`production`, `staging`), dry-run `/render`, virtual-key allowlist enforcement, `X-Nexus-Prompt-*` response headers, and durable audit provenance — see `docs/guides/PROMPT_REGISTRY_GUIDE.md`
+
+![nexus-llm-router Versioned Prompt Registry demo](assets/demo/prompt-registry.gif)
 
 ### Advisors and guards
 
@@ -756,6 +761,7 @@ Select a strategy with `X-Router-Strategy`:
 | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) | Request feedback API, Wilson/normal summaries, and `feedback-aware` Thompson-sampling routing |
 | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) | Admin-issued gateway keys with per-key budgets and windows, model allowlists, RPM limits, expiry, rotation, and revocation, enforced on every model endpoint |
 | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) | Soft budgets and threshold alerts for virtual keys, delivered once per window as signed Standard Webhooks with retries, history, a test event, and an SSRF guard |
+| [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) | Durable SQLite versioned prompt templates (`/v1/prompts`), environment labels & instant rollback, dry-run rendering, and first-class `prompt_id` execution on `/v1/chat/completions` with SHA-256 audit provenance |
 | [Use cases](docs/guides/USE_CASES.md) | Three end-to-end scenarios (cost control, OpenAI SDK migration with tenant guards, regulated domains) with real output |
 | [Advisor catalog](docs/ADVISOR_CATALOG.md) | Every advisor entry with its guide and module |
 | [Epsilon-greedy guide](docs/guides/EPSILON_GREEDY_GUIDE.md) | Explore/exploit routing walkthrough |

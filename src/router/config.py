@@ -195,6 +195,7 @@ class RouterSettings(BaseSettings):
     # catalog models of any provider; JSON object in NEXUS_MESSAGES_MODEL_MAP.
     messages_model_map: dict[str, str] = Field(default_factory=dict)
     feedback_path: str = "migrations/feedback.sqlite3"
+    prompts_path: str = "migrations/prompts.sqlite3"
     feedback_metric: Annotated[str, Field(pattern=METRIC_PATTERN)] = "quality"
     feedback_min_samples: Annotated[int, Field(ge=1)] = 20
     feedback_window_seconds: Annotated[float, Field(gt=0.0)] = DEFAULT_FEEDBACK_WINDOW_SECONDS
