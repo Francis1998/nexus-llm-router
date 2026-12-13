@@ -47,7 +47,24 @@ class ChatCompletionRequest(BaseModel):
     """
 
     model: str | None = None
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = Field(default_factory=list)
+    prompt_id: str | None = Field(
+        default=None,
+        description="Registered prompt template id to render via /v1/prompts.",
+    )
+    prompt_version: StrictInt | None = Field(
+        default=None,
+        ge=1,
+        description="Optional immutable version number of prompt_id to render.",
+    )
+    prompt_label: str | None = Field(
+        default=None,
+        description="Optional environment label (e.g. production) of prompt_id to render.",
+    )
+    prompt_variables: dict[str, str] | None = Field(
+        default=None,
+        description="Template variable values for {{placeholder}} substitution.",
+    )
     max_tokens: int = Field(
         default=DEFAULT_MAX_TOKENS,
         ge=1,
