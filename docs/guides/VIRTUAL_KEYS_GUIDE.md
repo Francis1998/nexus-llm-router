@@ -400,9 +400,10 @@ current window. Use `1mo` rather than `30d` for calendar months.
   [roadmap](#limitations-and-roadmap).
 - **Ledger write failures:** if recording a response's cost fails (a locked
   or full disk), the answer is still returned and the row is kept in memory.
-  The key's next request that can spend retries the write first and gets a
-  503 `spend_unsettled` while it keeps failing, so a broken ledger never lets
-  a key spend on stale totals. Rows kept in memory are lost if the process
+  The key's next metered request on that worker retries the write first.
+  While a retry is in progress or still failing, other metered requests for
+  that key on the same worker get 503 `spend_unsettled` rather than using a
+  stale balance. Rows kept in memory are lost if the process
   restarts before they are written (the `spend_ledger_write_failed` warning
   carries the request id, key id, and cost for reconciliation).
 - The global `NEXUS_BUDGET_CAP_USD` guardrail still applies on top of key
