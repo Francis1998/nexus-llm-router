@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from router.engine import (
+    InvalidModelGroupError,
     NoEligibleModelError,
     ProviderRejectedRequestError,
     ResponseRecordingError,
@@ -152,6 +153,8 @@ def routing_error(
         return GatewayError(
             402, str(exception), error_type="budget_exceeded", code="budget_exceeded"
         )
+    if isinstance(exception, InvalidModelGroupError):
+        return GatewayError(400, str(exception), code="invalid_model_group", param="model")
     if isinstance(exception, NoEligibleModelError):
         return GatewayError(
             403, str(exception), error_type="permission_error", code="no_eligible_model"

@@ -3893,6 +3893,8 @@ class FailoverPriorityStrategy(RoutingStrategy):
         model_catalog: Mapping[str, ModelCandidate],
         provider_health: ProviderHealth,
         failover_priority: list[str],
+        *,
+        group_name: str | None = None,
     ) -> None:
         """Initialize failover-priority strategy.
 
@@ -3900,6 +3902,7 @@ class FailoverPriorityStrategy(RoutingStrategy):
             model_catalog: Available model candidates by model name.
             provider_health: Live provider health view (circuit breaker).
             failover_priority: Ordered preferred model names.
+            group_name: Optional named pool to include in the audit rationale.
 
         Raises:
             ValueError: If the priority list is empty or contains no catalog models.
@@ -3915,10 +3918,12 @@ class FailoverPriorityStrategy(RoutingStrategy):
             )
         self._provider_health = provider_health
         self._failover_priority = resolved
+        self._group_name = group_name
 
     def choose(self, request: RouterRequest, signals: TaskSignals) -> RoutingDecision:
         """Choose the first healthy model in the configured priority order."""
         del request, signals  # preference order is explicit; signals unused
+        prefix = f"{self._group_name}: " if self._group_name else ""
         healthy = [
             model
             for model in self._failover_priority
@@ -3930,14 +3935,14 @@ class FailoverPriorityStrategy(RoutingStrategy):
                 f"failover-priority selected first healthy preference "
                 f"{selected_model} (provider {self._model_catalog[selected_model].provider})"
             )
-            return self._decision(selected_model, rationale)
+            return self._decision(selected_model, prefix + rationale)
 
         selected_model = self._failover_priority[0]
         rationale = (
             "failover-priority found no healthy preference; "
             f"routed to first listed model {selected_model}"
         )
-        return self._decision(selected_model, rationale)
+        return self._decision(selected_model, prefix + rationale)
 
     def _fallback_chain(self, chosen_model: str) -> list[str]:
         """Preserve remaining priority order after the chosen model.

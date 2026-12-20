@@ -458,6 +458,139 @@ def test_fallbacks_never_reach_a_disallowed_model(gateway: Callable[..., Gateway
     assert fallback.json()["model"] not in {"gpt-6.2-sol", "gpt-6-luna"}
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    ["chat", "responses", "messages", "chat-stream", "responses-stream", "messages-stream"],
+)
+def test_model_group_fails_over_and_audits_only_its_members(
+    gateway: Callable[..., Gateway], endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NEXUS_MODEL_GROUPS", '{"support":["gpt-6-luna","kimi-k3.1-pro"]}')
+    gw = gateway(auth_mode="open", failing=("openai",))
+    _, path, body = ENDPOINTS[endpoint]
+    assert body is not None
+    response = gw.client.post(path, json=body | {"model": "group:support"})
+    assert response.status_code == 200, response.text
+    assert "kimi-k3.1-pro" in response.text
+    assert gw.calls == ["gpt-6-luna", "kimi-k3.1-pro"]
+    row = json.loads(Path(gw.settings.audit_log_path).read_text())
+    assert row["chosen_model"] == "kimi-k3.1-pro"
+    assert row["routing_strategy"] == "failover-priority"
+    assert "group:support" in row["rationale"]
+    assert row["state"] == "RESPONDED"
+    assert gw.ledger.summary().by_model == {"kimi-k3.1-pro": row["token_cost"]}
+
+
+def test_model_group_never_backfills_from_other_allowed_models(
+    gateway: Callable[..., Gateway],
+) -> None:
+    gw = gateway(
+        model_groups={"support": ["gpt-6-luna", "kimi-k3.1-pro"]}, failing=("moonshot",)
+    )
+    headers = _bearer(gw.create_key(models=["kimi-k3.1-pro", "claude-opus-5-5"])["key"])
+    response = gw.client.post(
+        "/v1/responses", json=RESPONSES | {"model": "group:support"}, headers=headers
+    )
+    assert response.status_code == 503, response.text
+    assert gw.calls == ["kimi-k3.1-pro"]
+
+
+@pytest.mark.parametrize("endpoint", ["chat-stream", "responses", "messages", "count-tokens"])
+def test_model_group_rejections_precede_replay_streaming_and_metering(
+    gateway: Callable[..., Gateway], endpoint: str
+) -> None:
+    gw = gateway(model_groups={"support": ["gpt-6-luna"]})
+    key = gw.create_key(models=["kimi-k3.1-pro"], rpm_limit=1)
+    headers = _bearer(key["key"]) | {"Idempotency-Key": "retry"}
+    _, path, body = ENDPOINTS[endpoint]
+    assert body is not None
+    for name, status in [("group:unknown", 400), ("group:support", 403)]:
+        rejected = gw.client.post(path, json=body | {"model": name}, headers=headers)
+        assert rejected.status_code == status, rejected.text
+    assert gw.calls == []
+    accepted = gw.client.post("/v1/chat/completions", json=CHAT, headers=headers)
+    assert accepted.status_code == 200, accepted.text
+
+
+def test_model_group_replays_follow_the_effective_pool(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = gateway(model_groups={"support": ["gpt-6-luna", "kimi-k3.1-pro"], "qa": ["gemini-4-neon"]})
+    cache = ResponseCache()
+    monkeypatch.setattr(main, "get_response_cache", lambda: cache)
+    key = gw.create_key()
+    headers = _bearer(key["key"]) | {"Idempotency-Key": "retry"}
+
+    def send(model: str) -> httpx.Response:
+        return gw.client.post("/v1/chat/completions", json=CHAT | {"model": model}, headers=headers)
+
+    first = send("group:support")
+    assert first.json()["model"] == "gpt-6-luna"
+    assert send("group:support").json() == first.json()
+    assert send("group:qa").json()["model"] == "gemini-4-neon"
+    changed = gw.client.patch(
+        f"/v1/keys/{key['id']}", json={"models": ["kimi-k3.1-pro"]}, headers=MASTER
+    )
+    assert changed.status_code == 200
+    assert send("group:support").json()["model"] == "kimi-k3.1-pro"
+    assert send("group:qa").status_code == 403
+    assert gw.calls == ["gpt-6-luna", "gemini-4-neon", "kimi-k3.1-pro"]
+
+
+def test_model_group_uses_its_effective_strategy_for_cache_lookups(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = gateway(model_groups={"support": ["gemini-4-neon"]})
+    cache = ResponseCache()
+    monkeypatch.setattr(main, "get_response_cache", lambda: cache)
+    body = CHAT | {"model": "group:support"}
+    for headers in [MASTER, MASTER | {"X-Router-Strategy": "failover-priority"}]:
+        result = gw.client.post("/v1/chat/completions", json=body, headers=headers)
+        assert result.json()["model"] == "gemini-4-neon"
+    assert gw.calls == ["gemini-4-neon"]
+
+
+def test_model_group_refuses_conflicting_strategy_and_respects_budget(
+    gateway: Callable[..., Gateway],
+) -> None:
+    gw = gateway(model_groups={"review": ["claude-opus-5-5"]})
+    headers = _bearer(gw.create_key(max_budget_usd=0.0001)["key"])
+    body = RESPONSES | {"model": "group:review"}
+    conflict = gw.client.post(
+        "/v1/responses", json=body, headers=headers | {"X-Router-Strategy": "cost-optimal"}
+    )
+    assert conflict.status_code == 400, conflict.text
+    refused = gw.client.post("/v1/responses", json=body, headers=headers)
+    assert refused.status_code == 402, refused.text
+    assert gw.calls == []
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        {"bad name": ["gpt-6-luna"]},
+        {"support": []},
+        {"support": ["gpt-6-luna", "gpt-6-luna"]},
+        {"support": ["gpt-6-luna", "missing"]},
+        {"support": ["group:qa"], "qa": ["gpt-6-luna"]},
+        {"large": ["gpt-6-luna", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3.1-pro", "gpt-6.3-astra"]},
+    ],
+)
+def test_invalid_model_groups_fail_at_startup(
+    gateway: Callable[..., Gateway], groups: dict[str, list[str]]
+) -> None:
+    with pytest.raises(ValueError, match="model_groups|NEXUS_MODEL_GROUPS"):
+        gateway(model_groups=groups)
+
+
+@pytest.mark.parametrize(
+    "mapping", [{"group:support": "gpt-6-luna"}, {"claude-local": "group:support"}]
+)
+def test_messages_map_cannot_shadow_or_redirect_to_a_model_group(mapping: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="NEXUS_MESSAGES_MODEL_MAP"):
+        RouterSettings(messages_model_map=mapping)
+
+
 def test_a_key_whose_models_left_the_catalog_gets_no_eligible_model(
     gateway: Callable[..., Gateway],
 ) -> None:
