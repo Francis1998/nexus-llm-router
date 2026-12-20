@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,7 @@ from router.engine import NexusRouter
 from router.schemas import ChatMessage, ProviderResponse
 from safety.gateway_guards import GatewayGuardService
 from safety.idempotency import IdempotencyStore
-from safety.spend_ledger import SpendLedger
+from safety.spend_ledger import SpendLedger, SpendRecord
 from safety.tenant_rate_limiter import TenantRateLimiter
 from safety.virtual_keys import KeyRateLimiter, VirtualKeyStore, budget_window
 
@@ -717,6 +719,48 @@ def test_unrecorded_spend_blocks_the_key_until_it_is_settled(
     settled = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
     assert settled.status_code == 200, settled.text
     assert gw.ledger.key_spend(key["id"])[1] == 2
+
+
+def test_key_stays_blocked_while_a_spend_retry_is_in_flight(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry that has not committed yet cannot make the key's budget available."""
+    gw = gateway()
+    key = gw.create_key(max_budget_usd=SPEND_EVENT["cost_usd"])
+    headers = _bearer(key["key"])
+    ledger = main.get_router().spend_ledger
+    connect = ledger._connect
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_connect", lambda: _FailingInserts(connect()))
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            ledger.record(**SPEND_EVENT, api_key_id=key["id"], retain_on_failure=True)
+
+    entered, release = threading.Event(), threading.Event()
+    insert = ledger._insert
+
+    def pause_first_retry(record: SpendRecord) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        insert(record)
+
+    monkeypatch.setattr(ledger, "_insert", pause_first_retry)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retry = pool.submit(ledger.settle)
+        try:
+            assert entered.wait(10)
+            blocked = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
+            assert blocked.status_code == 503, blocked.text
+            assert _error(blocked) == ("server_error", "spend_unsettled")
+        finally:
+            release.set()
+        retry.result()
+
+    exhausted = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
+    assert exhausted.status_code == 402, exhausted.text
+    assert _error(exhausted) == ("budget_exceeded", "budget_exceeded")
+    assert gw.ledger.key_spend(key["id"]) == (SPEND_EVENT["cost_usd"], 1)
+    assert gw.calls == []
 
 
 def test_end_user_ids_cannot_spell_another_cache_namespace(
