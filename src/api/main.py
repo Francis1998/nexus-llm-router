@@ -147,6 +147,8 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     shutdown; undelivered alerts stay queued for the next start.
     """
     settings = get_settings()
+    if settings.model_groups:
+        get_router()  # Validate every group member against the active catalog before serving.
     if settings.auth_mode == "virtual_keys":
         get_virtual_key_store()
         if settings.key_hash_pepper is None:
@@ -471,6 +473,8 @@ class _Caller:
     end_user: str | None
     tenant_id: str | None
     key_limits: KeyLimits | None = None
+    group_scope: tuple[str, ...] = ()
+    strategy: RoutingStrategyName | None = None
 
     @property
     def principal(self) -> str:
@@ -496,6 +500,7 @@ class _Caller:
                 self.tenant_id or "",
                 self.principal,
                 None if allowed is None else sorted(allowed),
+                *self.group_scope,
             ]
         )
 
@@ -507,9 +512,12 @@ class _Caller:
         caller that made the original request. ``X-Tenant-Id`` and end-user ids are
         client-chosen and can repeat across API keys, so they narrow the key's scope
         but never replace it. JSON keeps every caller's scope distinct, whatever the
-        tenant and end-user ids contain.
+        tenant and end-user ids contain. A group replay also requires the same
+        name and ordered list of models still eligible for this caller.
         """
-        return json.dumps([self.api_key_id, self.tenant_id or "", self.end_user or ""])
+        return json.dumps(
+            [self.api_key_id, self.tenant_id or "", self.end_user or "", *self.group_scope]
+        )
 
 
 def _parse_strategy(header: str | None) -> RoutingStrategyName | None:
@@ -534,6 +542,7 @@ def _admit_caller(
     *,
     x_api_key: bool = False,
     model: str | None = None,
+    strategy: RoutingStrategyName | None = None,
     metered: bool = False,
 ) -> _Caller:
     """Identify the API key and enforce the optional hard tenant rate limit.
@@ -550,6 +559,7 @@ def _admit_caller(
         x_api_key: Whether ``open`` mode also fingerprints ``x-api-key``
             (``/v1/messages*``, ``/v1/feedback*``).
         model: Model the request names (checked against the key's allowlist).
+        strategy: Explicit strategy, if any, to check against a named group.
         metered: Whether the request may spend (budget and RPM limits apply).
 
     Returns:
@@ -561,19 +571,29 @@ def _admit_caller(
             request.headers.get("authorization"),
             request.headers.get("x-api-key"),
             model=model,
+            strategy=strategy,
             tenant_id=tenant_id,
             metered=metered,
         )
         api_key_id, key_limits = access.api_key_id, access.limits
+        group_scope = access.group_scope
         tenant_id = access.tenant(tenant_id)
-    elif x_api_key:
-        api_key_id = _anthropic_api_key_id(request)
     else:
         # Never use the raw Authorization header as an identifier: it would leak the
         # secret into error details, the spend ledger, and idempotency/cache tenants.
-        api_key_id = fingerprint_api_key(request.headers.get("authorization"))
+        api_key_id = (
+            _anthropic_api_key_id(request)
+            if x_api_key
+            else fingerprint_api_key(request.headers.get("authorization"))
+        )
+        group_scope = keys_api.admit_model_group(get_settings(), model, strategy=strategy)
     caller = _Caller(
-        api_key_id=api_key_id, end_user=end_user, tenant_id=tenant_id, key_limits=key_limits
+        api_key_id=api_key_id,
+        end_user=end_user,
+        tenant_id=tenant_id,
+        key_limits=key_limits,
+        group_scope=group_scope,
+        strategy=RoutingStrategyName.FAILOVER_PRIORITY if group_scope else strategy,
     )
     # Hard tenant limit only when X-Tenant-Id is present (backward compatible).
     if tenant_id:
@@ -872,7 +892,12 @@ async def chat_completions(
         if strategy is None and rendered_prompt is not None:
             strategy = rendered_prompt.strategy
         caller = _admit_caller(
-            request, x_tenant_id, payload.user, model=effective_model, metered=True
+            request,
+            x_tenant_id,
+            payload.user,
+            model=effective_model,
+            strategy=strategy,
+            metered=True,
         )
     except GatewayError as exception:
         raise HTTPException(exception.status_code, detail=exception.message) from exception
@@ -910,7 +935,7 @@ async def chat_completions(
             user_id=caller.principal,
             session_id=payload.user or "default",
             requested_model=effective_model,
-            strategy=strategy,
+            strategy=caller.strategy,
             max_tokens=effective_max_tokens,
             stream=payload.stream,
             tool_config=payload.tool_config(),
@@ -1099,7 +1124,9 @@ async def _create_response(
     messages = to_router_messages(payload)
     strategy = _parse_strategy(x_router_strategy)
     end_user = payload.safety_identifier or payload.user
-    caller = _admit_caller(request, x_tenant_id, end_user, model=payload.model, metered=True)
+    caller = _admit_caller(
+        request, x_tenant_id, end_user, model=payload.model, strategy=strategy, metered=True
+    )
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
     if idempotency_key and not payload.stream:
@@ -1113,9 +1140,7 @@ async def _create_response(
             )
         reservation = claim
     try:
-        return await _route_response(
-            payload, messages, strategy, caller, end_user, guards, reservation
-        )
+        return await _route_response(payload, messages, caller, end_user, guards, reservation)
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
@@ -1125,7 +1150,6 @@ async def _create_response(
 async def _route_response(
     payload: ResponseCreateRequest,
     messages: list[ChatMessage],
-    strategy: RoutingStrategyName | None,
     caller: _Caller,
     end_user: str | None,
     guards: GatewayGuardService,
@@ -1141,7 +1165,7 @@ async def _route_response(
         user_id=caller.principal,
         session_id=end_user or "default",
         requested_model=payload.model,
-        strategy=strategy,
+        strategy=caller.strategy,
         max_tokens=payload.max_output_tokens or DEFAULT_MAX_TOKENS,
         stream=bool(payload.stream),
     )
@@ -1261,7 +1285,7 @@ async def _create_message(
     model = _messages_model(payload.model)
     end_user = payload.metadata.user_id if payload.metadata else None
     caller = _admit_caller(
-        request, x_tenant_id, end_user, x_api_key=True, model=model, metered=True
+        request, x_tenant_id, end_user, x_api_key=True, model=model, strategy=strategy, metered=True
     )
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
@@ -1277,7 +1301,7 @@ async def _create_message(
         reservation = claim
     try:
         return await _route_message(
-            _RoutedMessage(payload, model, messages, tools), strategy, caller, guards, reservation
+            _RoutedMessage(payload, model, messages, tools), caller, guards, reservation
         )
     except BaseException:
         if reservation is not None:
@@ -1321,7 +1345,6 @@ def _messages_model(requested: str) -> str:
 
 async def _route_message(
     routed: _RoutedMessage,
-    strategy: RoutingStrategyName | None,
     caller: _Caller,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
@@ -1337,7 +1360,7 @@ async def _route_message(
         user_id=caller.principal,
         session_id=caller.end_user or "default",
         requested_model=routed.model,
-        strategy=strategy,
+        strategy=caller.strategy,
         max_tokens=payload.max_tokens,
         stream=payload.stream,
         tool_config=routed.tools,
@@ -1415,8 +1438,10 @@ async def count_message_tokens(
         anthropic_messages.reject_unsupported(payload)
         tools = anthropic_tools.tool_config(payload)
         messages = anthropic_messages.to_router_messages(payload, tools)
-        if _key_access(request, model=_messages_model(payload.model)) is None:
+        model = _messages_model(payload.model)
+        if _key_access(request, model=model) is None:
             _anthropic_api_key_id(request)
+            keys_api.admit_model_group(get_settings(), model)
     except GatewayError as exception:
         return JSONResponse(
             status_code=exception.status_code, content=exception.to_anthropic_body()

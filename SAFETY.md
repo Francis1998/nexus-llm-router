@@ -102,6 +102,10 @@ reach a model endpoint (see
   Routing and fallbacks never leave the allowlist, and candidates whose cost
   forecast exceeds the key's remaining budget are skipped like the global
   budget guardrail's refusals (no provider failure is recorded).
+- **Named model groups.** A [group](docs/guides/MODEL_GROUPS_GUIDE.md) narrows
+  a request, never grants access. An empty intersection with the key's model
+  list returns 403 before metering or replay. To enforce a model policy even
+  when the caller omits the group, set the key's allowlist to concrete IDs.
 - **Accounting failures fail closed.** When a virtual key's spend cannot be
   written to the ledger, the answer is returned, the row is retained, and the
   key's next metered request retries it, getting 503 `spend_unsettled` until

@@ -40,6 +40,10 @@ from safety.virtual_keys import DEFAULT_ALERT_THRESHOLDS, check_alert_thresholds
 MASTER_KEY_MIN_LENGTH = 16
 KEY_HASH_PEPPER_MIN_LENGTH = 16
 MESSAGES_MODEL_MAP_MAX_ENTRIES = 64
+MODEL_GROUP_PREFIX = "group:"
+GroupName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")]
+# FailoverPriorityStrategy has room for a primary and three fallbacks.
+GroupMembers = Annotated[list[str], Field(min_length=1, max_length=4)]
 
 
 class ProviderSettings(BaseSettings):
@@ -194,6 +198,7 @@ class RouterSettings(BaseSettings):
     # ``/v1/messages`` model aliases, e.g. the Claude ids Claude Code sends mapped to
     # catalog models of any provider; JSON object in NEXUS_MESSAGES_MODEL_MAP.
     messages_model_map: dict[str, str] = Field(default_factory=dict)
+    model_groups: dict[GroupName, GroupMembers] = Field(default_factory=dict)
     feedback_path: str = "migrations/feedback.sqlite3"
     prompts_path: str = "migrations/prompts.sqlite3"
     feedback_metric: Annotated[str, Field(pattern=METRIC_PATTERN)] = "quality"
@@ -232,6 +237,8 @@ class RouterSettings(BaseSettings):
                 f"NEXUS_MESSAGES_MODEL_MAP accepts at most {MESSAGES_MODEL_MAP_MAX_ENTRIES} entries"
             )
         for source, target in model_map.items():
+            if source.startswith(MODEL_GROUP_PREFIX) or target.startswith(MODEL_GROUP_PREFIX):
+                raise ValueError("NEXUS_MESSAGES_MODEL_MAP cannot use reserved group: names")
             if not source.strip() or not target.strip():
                 raise ValueError("NEXUS_MESSAGES_MODEL_MAP model ids must be non-empty strings")
             if target in model_map:
@@ -240,6 +247,17 @@ class RouterSettings(BaseSettings):
                     "itself; map every id straight to a catalog model"
                 )
         return model_map
+
+    @field_validator("model_groups")
+    @classmethod
+    def _check_model_groups(cls, groups: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Each attempt in a named group must be a distinct, concrete model."""
+        for name, members in groups.items():
+            if len(set(members)) != len(members):
+                raise ValueError(f"NEXUS_MODEL_GROUPS group '{name}' repeats a model")
+            if any(not model.strip() or model.startswith(MODEL_GROUP_PREFIX) for model in members):
+                raise ValueError(f"NEXUS_MODEL_GROUPS group '{name}' needs concrete model ids")
+        return groups
 
     @model_validator(mode="after")
     def _require_master_key_for_virtual_keys(self) -> Self:

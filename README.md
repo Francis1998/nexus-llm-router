@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2425%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2433%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -96,6 +96,7 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | --- | --- | --- |
 | OpenAI- and Anthropic-compatible API | `POST /v1/chat/completions` (with SSE streaming), `POST /v1/responses` (OpenAI Responses API and its SSE event stream), `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages API with client tool use and Anthropic SSE events), `GET /v1/models` (model discovery with pricing, limits, and health), `GET`/`POST /v1/spend`, `GET /health`, `GET /metrics` | [Responses API guide](docs/guides/RESPONSES_API_GUIDE.md), [Anthropic Messages API guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md), [Models API guide](docs/guides/MODELS_API_GUIDE.md), [SSE streaming guide](docs/guides/SSE_STREAMING_GUIDE.md) |
 | Routing | 125 strategies chosen per request with `X-Router-Strategy` (default `rule-based`), from cost-optimal and latency-aware to token-budget, long-context, A/B, canary, and feedback-aware routing | [Routing Strategies](#routing-strategies), [CONFIGURATION.md](CONFIGURATION.md) |
+| Named model groups | Send `model: "group:support"` on Chat, Responses or Messages. Operators can change the preferred model and its fallbacks without editing clients. Every attempt stays inside both the group and the key's allowlist. | [Setup and recorded failover demo](docs/guides/MODEL_GROUPS_GUIDE.md) |
 | Virtual keys | Admin-issued gateway keys (`sk-nexus-...`, stored as HMAC-SHA-256 hashes) with per-key USD budgets that reset per fixed UTC window, model allowlists the router and every fallback respect, RPM limits, expiry, tenant binding, blocking, rotation, and audit-preserving revocation; `NEXUS_AUTH_MODE=virtual_keys` enforces them on every model endpoint, `/v1/keys` manages them with the master key, `GET /v1/key/info` shows a key its own spend and reset time | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
 | Budget alerts | Per-key soft budgets and alert thresholds (default 50 / 80 / 95 % of the hard budget) plus the first 402 per budget window become `budget.*` events recorded once per key and window, audit-logged, and delivered to Standard Webhooks signed endpoints with exponential-backoff retries and an SSRF guard; `GET /v1/keys/{key_id}/alerts` shows delivery status, `POST /v1/alerts/test` sends a signed test event; off by default (`NEXUS_BUDGET_ALERTS_ENABLED`) | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
 | Prompt registry | Durable SQLite registry (`/v1/prompts`) of versioned prompt templates with immutable integer versions, SHA-256 content digests, single-pass injection-safe `{{variable}}` substitution, environment labels (`production`, `staging`) for zero-deploy promotion and instant rollback, dry-run `/render`, and first-class `prompt_id` execution on `/v1/chat/completions` with audit provenance and `X-Nexus-Prompt-*` headers | [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) |
@@ -819,4 +820,4 @@ Select a strategy with `X-Router-Strategy`:
 
 Apache-2.0 © [Francis1998](https://github.com/Francis1998)
 
-*Last updated: 2026-12-13*
+*Last updated: 2026-12-19*

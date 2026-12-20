@@ -90,6 +90,8 @@ ANTHROPIC_BASE_URL=http://localhost:8000 ANTHROPIC_AUTH_TOKEN=<your-nexus-key> \
 For SDK calls, streaming and supported fields, see the [OpenAI SDK
 example](docs/guides/RESPONSES_API_GUIDE.md#official-openai-python-sdk) and
 [Anthropic Messages guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md).
+To give those clients a stable model name with a bounded fallback list, try
+the [named model groups demo](docs/guides/MODEL_GROUPS_GUIDE.md).
 To opt into networked inference instead, stop the mock server, configure your own
 provider keys, and [run the live gateway](README.md#run-with-real-providers).
 

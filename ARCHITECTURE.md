@@ -52,6 +52,13 @@ two `RESPONDED` rows and a pre-dispatch refusal in one run.
 
 Strategies return `RoutingDecision`, which includes selected model, provider, strategy, rationale, and fallback chain.
 
+For [named model groups](docs/guides/MODEL_GROUPS_GUIDE.md), admission resolves
+`group:<name>` against the key's allowlist before replay. The engine repeats
+that intersection for direct callers and builds a request-local
+`FailoverPriorityStrategy` over only those members. The shared catalog and
+global priority list are unchanged. The group is in the rationale; the audit
+and spend records identify the concrete model that answered.
+
 Before the strategy decides, the engine logs `ModelDeprecationGuard`'s verdict
 (`deprecated_model_requested`) when the request names a deprecated model; the
 log never changes the decision. A model that left the default catalog

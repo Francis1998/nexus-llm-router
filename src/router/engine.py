@@ -21,6 +21,7 @@ from router.analyzer import RequestAnalyzer
 from router.audit import AuditLog
 from router.capability_catalog import ModelCapabilityCatalog
 from router.config import (
+    MODEL_GROUP_PREFIX,
     Clock,
     RouterSettings,
     catalog_at,
@@ -40,12 +41,14 @@ from router.schemas import (
     RouterRequest,
     RouterResponse,
     RoutingDecision,
+    RoutingStrategyName,
     ToolConfig,
 )
 from router.state import RequestState, RoutingStateMachine
 from router.strategies import (
     CanaryShadowSplitStats,
     CostAnomalyStats,
+    FailoverPriorityStrategy,
     FamilySpendWindow,
     InflightStats,
     LatencySlopeStats,
@@ -163,7 +166,31 @@ class KeySpendListener(Protocol):
 
 
 class NoEligibleModelError(RoutingFailedError):
-    """Raised when none of the request's API-key models is in the routable catalog."""
+    """Raised when the request's API key permits no eligible model."""
+
+
+class InvalidModelGroupError(RoutingFailedError):
+    """The requested group is unknown or conflicts with the requested strategy."""
+
+
+def resolve_model_group(
+    settings: RouterSettings,
+    model: str | None,
+    allowed: frozenset[str] | None,
+    strategy: RoutingStrategyName | None = None,
+) -> tuple[str, ...]:
+    """Return eligible group members in preference order, or () for ordinary model hints."""
+    if model is None or not model.startswith(MODEL_GROUP_PREFIX):
+        return ()
+    members = settings.model_groups.get(model.removeprefix(MODEL_GROUP_PREFIX))
+    if not members:
+        raise InvalidModelGroupError("Unknown model group. Use a configured group:<name>.")
+    if strategy not in (None, RoutingStrategyName.FAILOVER_PRIORITY):
+        raise InvalidModelGroupError("Model groups require the failover-priority strategy.")
+    eligible = tuple(member for member in members if allowed is None or member in allowed)
+    if not eligible:
+        raise NoEligibleModelError("This API key may not use any model in the requested group.")
+    return eligible
 
 
 class ResponseRecordingError(RoutingFailedError):
@@ -215,6 +242,12 @@ class NexusRouter:
         self._analyzer = analyzer or RequestAnalyzer()
         self._clock = clock or utc_now
         self._list_catalog = dict(model_catalog or default_model_catalog())
+        for name, members in settings.model_groups.items():
+            for model in members:
+                if model not in self._list_catalog:
+                    raise ValueError(
+                        f"NEXUS_MODEL_GROUPS group '{name}' names '{model}' outside the catalog"
+                    )
         # Shared with the routing strategies and re-priced in place per request.
         self._model_catalog = catalog_at(self._list_catalog, self._clock())
         self._capability_catalog = (
@@ -534,6 +567,21 @@ class NexusRouter:
         """
         return self._circuit_breakers.is_available(provider)
 
+    def _strategy_for(self, request: RouterRequest) -> RoutingStrategy:
+        """Filter a named pool before ranking so key restrictions never add outside spares."""
+        allowed = request.key_limits.allowed_models if request.key_limits else None
+        members = resolve_model_group(
+            self._settings, request.requested_model, allowed, request.strategy
+        )
+        if members:
+            return FailoverPriorityStrategy(
+                self._model_catalog,
+                self._circuit_breakers,
+                list(members),
+                group_name=request.requested_model,
+            )
+        return self._strategies[request.strategy or self._settings.default_strategy]
+
     async def complete(self, request: RouterRequest) -> RouterResponse:
         """Route and dispatch a completion request.
 
@@ -553,12 +601,13 @@ class NexusRouter:
         state_machine = RoutingStateMachine()
         started_at = time.perf_counter()
         self._rate_limiter.assert_allowed(request.api_key_id)
-        strategy_name = request.strategy or self._settings.default_strategy
-        router_requests_total.labels(strategy_name.value, state_machine.current_state.value).inc()
+        strategy = self._strategy_for(request)
+        router_requests_total.labels(
+            strategy.strategy_name.value, state_machine.current_state.value
+        ).inc()
 
         signals = self._analyzer.analyze(request)
         state_machine.transition(RequestState.CLASSIFIED)
-        strategy = self._strategies[strategy_name]
         priced_at, catalog = self._price_catalog()
         self._warn_if_deprecated(request)
         decision = self._restrict_to_key_models(request, strategy.choose(request, signals))
@@ -732,12 +781,13 @@ class NexusRouter:
         state_machine = RoutingStateMachine()
         started_at = time.perf_counter()
         self._rate_limiter.assert_allowed(request.api_key_id)
-        strategy_name = request.strategy or self._settings.default_strategy
-        router_requests_total.labels(strategy_name.value, state_machine.current_state.value).inc()
+        strategy = self._strategy_for(request)
+        router_requests_total.labels(
+            strategy.strategy_name.value, state_machine.current_state.value
+        ).inc()
 
         signals = self._analyzer.analyze(request)
         state_machine.transition(RequestState.CLASSIFIED)
-        strategy = self._strategies[strategy_name]
         priced_at, catalog = self._price_catalog()
         self._warn_if_deprecated(request)
         decision = self._restrict_to_key_models(request, strategy.choose(request, signals))

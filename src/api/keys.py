@@ -20,9 +20,10 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from api.errors import GatewayError
+from api.errors import GatewayError, routing_error
 from router.config import RouterSettings
-from router.schemas import KeyLimits, ModelCandidate
+from router.engine import InvalidModelGroupError, NoEligibleModelError, resolve_model_group
+from router.schemas import KeyLimits, ModelCandidate, RoutingStrategyName
 from safety.budget_alerts import BudgetAlertService, next_threshold
 from safety.key_fingerprint import ConflictingCredentialsError, presented_credential
 from safety.spend_ledger import SpendLedger
@@ -355,6 +356,7 @@ class KeyAccess:
     api_key_id: str
     key: VirtualKey | None = None
     limits: KeyLimits | None = None
+    group_scope: tuple[str, ...] = ()
 
     @property
     def is_master(self) -> bool:
@@ -379,6 +381,20 @@ class KeyAccess:
             GatewayError: 403 ``tenant_mismatch`` when the header names another tenant.
         """
         return _resolve_tenant(self.key, requested)
+
+
+def admit_model_group(
+    settings: RouterSettings,
+    model: str | None,
+    allowed: frozenset[str] | None = None,
+    strategy: RoutingStrategyName | None = None,
+) -> tuple[str, ...]:
+    """Validate before metering or replay; bind replays to the name and eligible pool."""
+    try:
+        members = resolve_model_group(settings, model, allowed, strategy)
+    except (InvalidModelGroupError, NoEligibleModelError) as error:
+        raise routing_error(error) from error
+    return (model, *members) if model and members else ()
 
 
 def _resolve_tenant(key: VirtualKey | None, requested: str | None) -> str | None:
@@ -466,6 +482,7 @@ class KeyGate:
         x_api_key: str | None = None,
         *,
         model: str | None = None,
+        strategy: RoutingStrategyName | None = None,
         tenant_id: str | None = None,
         metered: bool = False,
     ) -> KeyAccess:
@@ -477,14 +494,15 @@ class KeyGate:
         endpoints (the ones that call a provider) earlier spend whose ledger
         write failed (503 until it is settled), the budget window (402), and
         the RPM limit (429), so refused requests never use up the RPM limit. A
-        ``model`` that is not a catalog
-        model (such as ``auto``) stays a routing hint, as in ``open`` mode: the
-        router then picks among the key's allowed models.
+        ``group:`` name requires a configured pool with at least one allowed
+        member. Other non-catalog names (such as ``auto``) stay routing hints,
+        as in ``open`` mode: the router then picks among the key's allowed models.
 
         Args:
             authorization: ``Authorization`` header value.
             x_api_key: ``x-api-key`` header value.
             model: Model the request names, if any.
+            strategy: Explicit strategy, if any, to check against a named group.
             tenant_id: ``X-Tenant-Id`` header value, if any.
             metered: Whether the request may spend (budget and RPM apply).
 
@@ -496,10 +514,14 @@ class KeyGate:
         """
         credential = self._credential(authorization, x_api_key)
         if self._is_master(credential):
-            return KeyAccess(api_key_id=MASTER_KEY_ID)
+            return KeyAccess(
+                api_key_id=MASTER_KEY_ID,
+                group_scope=admit_model_group(self._settings, model, strategy=strategy),
+            )
         key = self._authenticate(credential)
         _resolve_tenant(key, tenant_id)
         allowed = key.allowed_models or None
+        group_scope = admit_model_group(self._settings, model, allowed, strategy)
         if allowed is not None:
             if model and model in self._catalog and model not in allowed:
                 raise model_not_allowed(model, allowed)
@@ -525,7 +547,7 @@ class KeyGate:
                     code="rate_limit_exceeded",
                 ) from error
         limits = KeyLimits(allowed_models=allowed, remaining_budget_usd=remaining)
-        return KeyAccess(api_key_id=key.key_id, key=key, limits=limits)
+        return KeyAccess(api_key_id=key.key_id, key=key, limits=limits, group_scope=group_scope)
 
     def _assert_settled(self, key: VirtualKey) -> None:
         """Refuse new spend while an earlier request's spend is missing from the ledger.

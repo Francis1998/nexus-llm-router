@@ -2815,6 +2815,19 @@ NEXUS_SEMANTIC_FUZZY_CACHE_MAX_ENTRIES=256
 Entries are namespaced by tenant + model and expire after the TTL. See
 [docs/guides/SEMANTIC_FUZZY_CACHE_GUIDE.md](docs/guides/SEMANTIC_FUZZY_CACHE_GUIDE.md).
 
+## Named model groups
+
+```dotenv
+NEXUS_MODEL_GROUPS={"support":["gpt-6.3-astra","kimi-k3.1-pro"],"review":["gpt-6.3-astra"]}
+```
+
+Default `{}`. Restart the gateway, then send `"model":"group:support"` on
+Chat, Responses or Messages. Each name maps to one to four distinct current
+catalog IDs. The group uses `failover-priority` instead of the server default;
+other explicit strategies are rejected. `group:` is reserved, including in
+`NEXUS_MESSAGES_MODEL_MAP`. See the [model groups guide](docs/guides/MODEL_GROUPS_GUIDE.md)
+for key restrictions, replay behavior and a mock-only walkthrough.
+
 ## Anthropic Messages Tool Use and Model Map
 
 `POST /v1/messages` routes Anthropic client tool use (`tools`, `tool_choice`,
