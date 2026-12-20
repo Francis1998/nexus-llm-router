@@ -778,13 +778,13 @@ be wasted. See
 
 ## Failover-Priority Routing
 
-The `failover-priority` strategy is LiteLLM-style ordered failover: it walks
-`NEXUS_FAILOVER_PRIORITY` (default GPT-6.2 Astra → Claude Opus 5.5 → Gemini 4 Carbon →
-Kimi K3.1 Pro) and selects the first model whose provider circuit is closed. Unhealthy
-providers are skipped; when every preference is unhealthy it still routes to the
-first listed catalog model. The fallback chain preserves the remaining priority
-order. See
-[docs/guides/FAILOVER_PRIORITY_GUIDE.md](docs/guides/FAILOVER_PRIORITY_GUIDE.md).
+`failover-priority` selects the first model in `NEXUS_FAILOVER_PRIORITY` whose
+provider circuit allows a call. The default order is GPT-6.3 Astra → Claude Opus
+5.5 → Gemini 4 Carbon → Kimi K3.1 Pro. The engine can reorder up to three backups
+by provider health. If all circuits are open, the strategy still selects the
+first listed catalog model, but dispatch skips open circuits. Run the
+[offline failover drill](docs/guides/FAILOVER_PRIORITY_GUIDE.md#offline-failover-drill)
+to see the difference between a retry and a change of primary.
 
 ```dotenv
 NEXUS_FAILOVER_PRIORITY=["gpt-6.3-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]
@@ -1707,13 +1707,13 @@ be wasted. See
 
 ## Failover-Priority Routing
 
-The `failover-priority` strategy is LiteLLM-style ordered failover: it walks
-`NEXUS_FAILOVER_PRIORITY` (default GPT-6.2 Astra → Claude Opus 5.5 → Gemini 4 Carbon →
-Kimi K3.1 Pro) and selects the first model whose provider circuit is closed. Unhealthy
-providers are skipped; when every preference is unhealthy it still routes to the
-first listed catalog model. The fallback chain preserves the remaining priority
-order. See
-[docs/guides/FAILOVER_PRIORITY_GUIDE.md](docs/guides/FAILOVER_PRIORITY_GUIDE.md).
+`failover-priority` selects the first model in `NEXUS_FAILOVER_PRIORITY` whose
+provider circuit allows a call. The default order is GPT-6.3 Astra → Claude Opus
+5.5 → Gemini 4 Carbon → Kimi K3.1 Pro. The engine can reorder up to three backups
+by provider health. If all circuits are open, the strategy still selects the
+first listed catalog model, but dispatch skips open circuits. Run the
+[offline failover drill](docs/guides/FAILOVER_PRIORITY_GUIDE.md#offline-failover-drill)
+to see the difference between a retry and a change of primary.
 
 ```dotenv
 NEXUS_FAILOVER_PRIORITY=["gpt-6.3-astra","claude-opus-5-5","gemini-4-carbon","kimi-k3.1-pro"]

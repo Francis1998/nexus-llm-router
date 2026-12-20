@@ -11,6 +11,11 @@ escalation and a 402, start with the [support desk receipt](SUPPORT_DESK_DEMO.md
 It creates fresh stores and checks the HTTP responses against the audit and spend
 records. The scenarios below let you drive the endpoints individually.
 
+To rehearse a provider outage without starting a server, run the
+[offline failover drill](FAILOVER_PRIORITY_GUIDE.md#offline-failover-drill).
+It shows when the router retries a request, skips the failed provider and
+returns to the primary.
+
 | Scenario | Problem | Nexus features used |
 | --- | --- | --- |
 | [1. Cut spend for a support assistant](#1-cut-spend-for-a-support-assistant) | every message hits the most expensive model | `cost-optimal` and `rule-based` routing, spend ledger, key fingerprints |
