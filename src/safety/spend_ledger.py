@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,9 +53,10 @@ class SpendLedger:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        # Records whose write failed with ``retain_on_failure``, oldest first. Their
-        # own lock keeps admission checks from waiting on a slow ledger write.
-        self._unsettled: list[SpendRecord] = []
+        # A retry claims rows from the queue, but they still count against the
+        # key until committed. Admission never waits on the SQLite write lock.
+        self._retry_queue: list[SpendRecord] = []
+        self._unsettled_by_key: Counter[str | None] = Counter()
         self._unsettled_lock = threading.Lock()
         self._initialize()
 
@@ -163,7 +165,8 @@ class SpendLedger:
         except (sqlite3.Error, OSError):
             if retain_on_failure:
                 with self._unsettled_lock:
-                    self._unsettled.append(record)
+                    self._retry_queue.append(record)
+                    self._unsettled_by_key[api_key_id] += 1
             raise
         return record
 
@@ -174,24 +177,33 @@ class SpendLedger:
             api_key_id: Gateway API key id.
 
         Returns:
-            ``True`` while a failed write of the key is waiting for :meth:`settle`.
+            ``True`` while a failed write of the key is queued or being retried.
         """
         with self._unsettled_lock:
-            return any(record.api_key_id == api_key_id for record in self._unsettled)
+            return api_key_id in self._unsettled_by_key
 
     def settle(self) -> None:
         """Retry writing every retained record; records that fail again stay retained."""
         with self._unsettled_lock:
-            pending, self._unsettled = self._unsettled, []
+            pending, self._retry_queue = self._retry_queue, []
         failed: list[SpendRecord] = []
-        for record in pending:
-            try:
-                self._insert(record)
-            except (sqlite3.Error, OSError):
-                failed.append(record)
-        if failed:
+        processed = 0
+        try:
+            for record in pending:
+                try:
+                    self._insert(record)
+                except (sqlite3.Error, OSError):
+                    failed.append(record)
+                else:
+                    with self._unsettled_lock:
+                        self._unsettled_by_key[record.api_key_id] -= 1
+                        if not self._unsettled_by_key[record.api_key_id]:
+                            del self._unsettled_by_key[record.api_key_id]
+                processed += 1
+        finally:
+            # An unexpected exception must not strand the unprocessed rows.
             with self._unsettled_lock:
-                self._unsettled = failed + self._unsettled
+                self._retry_queue[:0] = failed + pending[processed:]
 
     def _insert(self, record: SpendRecord) -> None:
         with self._lock, self._connect() as connection:
