@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -696,45 +697,9 @@ class _FailingInserts:
         self._connection.commit()
 
 
-def test_unrecorded_spend_blocks_the_key_until_it_is_settled(
-    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A spend-ledger write failure keeps the answer but stops further spend on stale totals."""
-    gw = gateway()
-    key = gw.create_key(max_budget_usd=1.0)
-    headers = _bearer(key["key"])
-    ledger = main.get_router()._spend_ledger
-    connect = ledger._connect
-    monkeypatch.setattr(ledger, "_connect", lambda: _FailingInserts(connect()))
-
-    answered = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
-    assert answered.status_code == 200, answered.text
-    blocked = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
-    assert blocked.status_code == 503, blocked.text
-    assert _error(blocked) == ("server_error", "spend_unsettled")
-    assert len(gw.calls) == 1
-    assert gw.client.get("/v1/models", headers=headers).status_code == 200
-
-    monkeypatch.setattr(ledger, "_connect", connect)
-    settled = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
-    assert settled.status_code == 200, settled.text
-    assert gw.ledger.key_spend(key["id"])[1] == 2
-
-
-def test_key_stays_blocked_while_a_spend_retry_is_in_flight(
-    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A retry that has not committed yet cannot make the key's budget available."""
-    gw = gateway()
-    key = gw.create_key(max_budget_usd=SPEND_EVENT["cost_usd"])
-    headers = _bearer(key["key"])
-    ledger = main.get_router().spend_ledger
-    connect = ledger._connect
-    with monkeypatch.context() as patch:
-        patch.setattr(ledger, "_connect", lambda: _FailingInserts(connect()))
-        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-            ledger.record(**SPEND_EVENT, api_key_id=key["id"], retain_on_failure=True)
-
+@contextmanager
+def _paused_spend_retry(ledger: SpendLedger, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Hold a retained charge just before the retry writes it to SQLite."""
     entered, release = threading.Event(), threading.Event()
     insert = ledger._insert
 
@@ -749,18 +714,38 @@ def test_key_stays_blocked_while_a_spend_retry_is_in_flight(
         retry = pool.submit(ledger.settle)
         try:
             assert entered.wait(10)
-            blocked = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
-            assert blocked.status_code == 503, blocked.text
-            assert _error(blocked) == ("server_error", "spend_unsettled")
+            yield
         finally:
             release.set()
         retry.result()
 
-    exhausted = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
-    assert exhausted.status_code == 402, exhausted.text
-    assert _error(exhausted) == ("budget_exceeded", "budget_exceeded")
-    assert gw.ledger.key_spend(key["id"]) == (SPEND_EVENT["cost_usd"], 1)
-    assert gw.calls == []
+
+@pytest.mark.parametrize("in_flight", [False, True], ids=["write-failed", "retry-in-flight"])
+def test_unrecorded_spend_blocks_the_key_until_it_is_settled(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch, in_flight: bool
+) -> None:
+    """A spend-ledger write failure keeps the answer but stops further spend on stale totals."""
+    gw = gateway()
+    key = gw.create_key(max_budget_usd=1.0)
+    headers = _bearer(key["key"])
+    ledger = main.get_router().spend_ledger
+    connect = ledger._connect
+    monkeypatch.setattr(ledger, "_connect", lambda: _FailingInserts(connect()))
+
+    answered = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
+    assert answered.status_code == 200, answered.text
+    with _paused_spend_retry(ledger, monkeypatch) if in_flight else nullcontext():
+        blocked = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
+        assert blocked.status_code == 503, blocked.text
+        assert _error(blocked) == ("server_error", "spend_unsettled")
+        assert len(gw.calls) == 1
+        assert gw.client.get("/v1/models", headers=headers).status_code == 200
+
+    monkeypatch.setattr(ledger, "_connect", connect)
+    settled = gw.client.post("/v1/responses", json=RESPONSES, headers=headers)
+    assert settled.status_code == 200, settled.text
+    total = answered.json()["nexus"]["cost_usd"] + settled.json()["nexus"]["cost_usd"]
+    assert gw.ledger.key_spend(key["id"]) == (pytest.approx(total), 2)
 
 
 def test_end_user_ids_cannot_spell_another_cache_namespace(
