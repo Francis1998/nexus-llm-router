@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2433%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2439%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -109,6 +109,14 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | Safety | domain-aware routing (`rule-based` tries Claude Opus 5.5 first for medical and legal prompts), optional PII scrubbing, and a durable audit log of successful completions. The prompt-injection and model-deprecation checks are library components, not default API gates. | [SAFETY.md](SAFETY.md), [SECURITY.md](SECURITY.md) |
 | Observability | Prometheus metrics, Grafana via Docker Compose, OpenTelemetry spans, and structured logs | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Advisors | offline, human-in-the-loop advisors for serving-stack signals such as KV cache, speculative decoding, batching, and MoE routing | [Advisor catalog](docs/ADVISOR_CATALOG.md) |
+
+## Check a model group before rollout
+
+Will `group:support` still have a backup if a virtual key can only use Kimi?
+Run `python -m api.group_preflight --models '["kimi-k3.1-pro"]'` with your
+gateway settings. [Check fallback order and gate deployments offline](docs/guides/GROUP_PREFLIGHT_GUIDE.md).
+
+![The group has a backup, then only Kimi, then no permitted route.](assets/demo/group-preflight.gif)
 
 ## Architecture
 

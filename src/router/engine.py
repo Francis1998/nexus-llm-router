@@ -173,6 +173,18 @@ class InvalidModelGroupError(RoutingFailedError):
     """The requested group is unknown or conflicts with the requested strategy."""
 
 
+def validate_model_group_catalog(
+    settings: RouterSettings, catalog: Mapping[str, ModelCandidate]
+) -> None:
+    """Validate every member before applying caller-specific restrictions."""
+    for name, members in settings.model_groups.items():
+        for model in members:
+            if model not in catalog:
+                raise ValueError(
+                    f"NEXUS_MODEL_GROUPS group '{name}' names '{model}' outside the catalog"
+                )
+
+
 def resolve_model_group(
     settings: RouterSettings,
     model: str | None,
@@ -242,12 +254,7 @@ class NexusRouter:
         self._analyzer = analyzer or RequestAnalyzer()
         self._clock = clock or utc_now
         self._list_catalog = dict(model_catalog or default_model_catalog())
-        for name, members in settings.model_groups.items():
-            for model in members:
-                if model not in self._list_catalog:
-                    raise ValueError(
-                        f"NEXUS_MODEL_GROUPS group '{name}' names '{model}' outside the catalog"
-                    )
+        validate_model_group_catalog(settings, self._list_catalog)
         # Shared with the routing strategies and re-priced in place per request.
         self._model_catalog = catalog_at(self._list_catalog, self._clock())
         self._capability_catalog = (
