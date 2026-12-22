@@ -1023,7 +1023,8 @@ when `GOOGLE_API_KEY` is a free-tier key. GPT-6.2 Sol (quality prior 0.92) and N
 Adapter price tables (`src/adapters/*.py`) also cover current models outside the
 default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
-`claude-sonnet-5-5` ($2 / $10), `gemini-4-hydrogen` ($1.50 / $7.50),
+`claude-opus-5-6` ($4 / $20), `claude-sonnet-5-6` and `claude-sonnet-5-5` ($2 / $10),
+`gemini-4-hydrogen` ($1.50 / $7.50),
 `gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
 `kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
 `claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
@@ -1939,7 +1940,8 @@ when `GOOGLE_API_KEY` is a free-tier key. GPT-6.2 Sol (quality prior 0.92) and N
 Adapter price tables (`src/adapters/*.py`) also cover current models outside the
 default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
-`claude-sonnet-5-5` ($2 / $10), `gemini-4-hydrogen` ($1.50 / $7.50),
+`claude-opus-5-6` ($4 / $20), `claude-sonnet-5-6` and `claude-sonnet-5-5` ($2 / $10),
+`gemini-4-hydrogen` ($1.50 / $7.50),
 `gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
 `kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
 `claude-fable-5-1` ($10 / $50) are superseded but still served and priced;

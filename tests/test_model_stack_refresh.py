@@ -47,7 +47,7 @@ from safety.model_deprecation import ModelDeprecationGuard
 
 CURRENT_MODELS = {
     "openai": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"),
-    "anthropic": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
+    "anthropic": ("claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"),
     "google": (
         "gemini-4-carbon",
         "gemini-4-neon",
@@ -62,7 +62,7 @@ CURRENT_MODELS = {
 # 2026-12-15 at Carbon's price, so it stays priced for catalogs that still list it.
 SUPERSEDED_MODELS = {
     "openai": ("gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"),
-    "anthropic": ("claude-fable-5-1",),
+    "anthropic": ("claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"),
     "google": ("gemini-4-argon",),
 }
 PRICED_MODELS = [
@@ -83,6 +83,8 @@ LIST_PRICES: dict[str, tuple[float, float]] = {
     "gpt-6-luna": (0.10, 0.50),
     "claude-fable-5-2": (8.0, 40.0),
     "claude-fable-5-1": (10.0, 50.0),
+    "claude-opus-5-6": (4.0, 20.0),
+    "claude-sonnet-5-6": (2.0, 10.0),
     "claude-opus-5-5": (4.0, 20.0),
     "claude-sonnet-5-5": (2.0, 10.0),
     "claude-haiku-5-5": (0.10, 0.50),
