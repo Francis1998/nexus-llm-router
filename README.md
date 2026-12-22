@@ -205,6 +205,8 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 | `gpt-6.1-sol` | $2 / $10; 2x / 1.5x above 272K input tokens | 1,050,000 | Superseded by `gpt-6.2-sol`; still served and priced |
 | `gpt-6.1-terra` | $1 / $5; 2x / 1.5x above 272K input tokens | 1,050,000 | |
 | `claude-fable-5-2` | $8 / $40 | 1,000,000 | For demanding reasoning and long-horizon agentic work; supersedes `claude-fable-5-1` ($10 / $50, still priced) |
+| `claude-opus-5-6` | $4 / $20 | 1,000,000 | Opt in via a custom catalog; the default Opus route stays on 5.5 |
+| `claude-sonnet-5-6` | $2 / $10 | 1,000,000 | Custom catalogs can still use Sonnet 5.5 at the same rate |
 | `claude-sonnet-5-5` | $2 / $10 | 1,000,000 | |
 | `gemini-4-hydrogen` | $1.50 / $7.50 | 1,048,576 | Released 2026-11-12; Google's recommended upgrade from Gemini 3.8 Flash |
 | `gemini-3.5-flash-lite` | $0.30 / $2.50 | 1,048,576 | Google's fastest, lowest-cost model |
@@ -213,6 +215,11 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 
 They also price the deprecated `gemini-4-argon` ($4 / $20 since 2026-12-01, like
 Carbon) for catalogs that still list it.
+
+On 2026-12-22 we checked the two new Claude 5.6 IDs and base rates against
+[Anthropic's model list](https://platform.claude.com/docs/en/models/overview) and
+[pricing](https://platform.claude.com/docs/en/about-claude/pricing). These are
+standard input and output prices, not cache write or cache read rates.
 
 What changed on 2026-12-13 (model stack refresh):
 
