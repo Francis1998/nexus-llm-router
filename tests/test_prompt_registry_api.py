@@ -125,7 +125,7 @@ def _sample_prompt(model: str = "gpt-6.3-astra") -> dict[str, Any]:
 def test_prompt_lifecycle_render_chat_promotion_rollback_and_audit(
     gateway: HarnessFactory,
 ) -> None:
-    """Full lifecycle: create v1, dry-run render, execute chat, publish v2, promote, rollback."""
+    """Verify prompt execution and audit provenance across promotion, rollback and reopen."""
     app = gateway()
 
     created = app.client.post("/v1/prompts", json=_sample_prompt())
@@ -157,19 +157,30 @@ def test_prompt_lifecycle_render_chat_promotion_rollback_and_audit(
     )
     assert app.audit_records() == []
 
-    # Execute /v1/chat/completions directly via prompt_id (omitting messages).
-    chat_v1 = app.client.post(
-        "/v1/chat/completions",
-        json={
-            "prompt_id": "support-triage",
-            "prompt_variables": {"customer": "Acme", "summary": "EU gateway 503"},
-        },
-    )
-    assert chat_v1.status_code == 200, chat_v1.text
-    assert chat_v1.json()["model"] == "gpt-6.3-astra"
-    assert chat_v1.headers["x-nexus-prompt-id"] == "support-triage"
-    assert chat_v1.headers["x-nexus-prompt-version"] == "1"
-    assert chat_v1.headers["x-nexus-prompt-digest"] == v1_digest
+    expected_audit: list[tuple[str, str, int, str, str]] = []
+
+    def check_chat(
+        client: TestClient, version: int, digest: str, expected_model: str, **options: str | int
+    ) -> None:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "prompt_id": "support-triage",
+                "prompt_variables": {"customer": "Acme", "summary": "EU gateway 503"},
+                **options,
+            },
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["model"] == expected_model
+        assert response.headers["x-nexus-prompt-id"] == "support-triage"
+        assert response.headers["x-nexus-prompt-version"] == str(version)
+        assert response.headers["x-nexus-prompt-digest"] == digest
+        expected_audit.append(
+            (body["router"]["request_id"], "support-triage", version, digest, expected_model)
+        )
+
+    check_chat(app.client, 1, v1_digest, "gpt-6.3-astra")
 
     # Publish v2 bound to Claude Opus 5.5 under staging, then promote to production.
     v2_body = {
@@ -195,46 +206,35 @@ def test_prompt_lifecycle_render_chat_promotion_rollback_and_audit(
     v2 = app.client.post("/v1/prompts/support-triage/versions", json=v2_body)
     assert v2.status_code == 201, v2.text
     v2_digest = v2.json()["version"]["digest"]
+    assert v2_digest != v1_digest
 
-    promote = app.client.put("/v1/prompts/support-triage/labels/production", json={"version": 2})
+    production = "/v1/prompts/support-triage/labels/production"
+    promote = app.client.put(production, json={"version": 2})
     assert promote.status_code == 200
     assert promote.json()["labels"] == {"production": 2, "staging": 2}
 
-    # Execute production (now v2) and verify caller model override works too.
-    chat_v2 = app.client.post(
-        "/v1/chat/completions",
-        json={
-            "prompt_id": "support-triage",
-            "prompt_variables": {"customer": "Globex", "summary": "Replica lag"},
-        },
-    )
-    assert chat_v2.status_code == 200, chat_v2.text
-    assert chat_v2.json()["model"] == "claude-opus-5-5"
-    assert chat_v2.headers["x-nexus-prompt-version"] == "2"
-    assert chat_v2.headers["x-nexus-prompt-digest"] == v2_digest
+    # Each gateway() builds a new registry and router over the same temporary files.
+    promoted = gateway()
+    check_chat(promoted.client, 2, v2_digest, "claude-opus-5-5")
+    check_chat(promoted.client, 1, v1_digest, "gpt-6.3-astra", prompt_version=1)
 
-    # Instant rollback of production to v1.
-    rollback = app.client.put("/v1/prompts/support-triage/labels/production", json={"version": 1})
-    assert rollback.status_code == 200
-    chat_rb = app.client.post(
-        "/v1/chat/completions",
-        json={
-            "prompt_id": "support-triage",
-            "prompt_variables": {"customer": "Initech", "summary": "TLS expiry"},
-            "model": "gemini-4-neon",
-        },
-    )
-    assert chat_rb.status_code == 200
-    assert chat_rb.json()["model"] == "gemini-4-neon"
-    assert chat_rb.headers["x-nexus-prompt-version"] == "1"
+    rollback = promoted.client.put(production, json={"version": 1})
+    assert rollback.status_code == 200, rollback.text
+    check_chat(promoted.client, 1, v1_digest, "gemini-4-neon", model="gemini-4-neon")
 
-    # Durable audit trail carries exact prompt provenance for every call.
-    records = app.audit_records()
-    assert [(r.prompt_id, r.prompt_version, r.prompt_digest) for r in records] == [
-        ("support-triage", 1, v1_digest),
-        ("support-triage", 2, v2_digest),
-        ("support-triage", 1, v1_digest),
-    ]
+    recovered = gateway()
+    detail = recovered.client.get("/v1/prompts/support-triage")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["labels"] == {"production": 1, "staging": 2}
+    assert detail.json()["latest_version"] == 2
+    check_chat(recovered.client, 1, v1_digest, "gpt-6.3-astra")
+    check_chat(recovered.client, 2, v2_digest, "claude-opus-5-5", prompt_label="staging")
+    check_chat(recovered.client, 2, v2_digest, "claude-opus-5-5", prompt_version=2)
+
+    assert [
+        (r.request_id, r.prompt_id, r.prompt_version, r.prompt_digest, r.chosen_model)
+        for r in recovered.audit_records()
+    ] == expected_audit
 
 
 def test_prompt_streaming_and_error_handling(gateway: HarnessFactory) -> None:

@@ -120,6 +120,25 @@ curl -s -X PUT http://localhost:8000/v1/prompts/support-triage/labels/production
   -d '{"version": 1}' | jq .
 ```
 
+### Verify a Rollback Offline
+
+From the repository root with the [development dependencies](../../CONTRIBUTING.md#development-setup) installed, run:
+
+```bash
+pytest -q tests/test_prompt_registry_api.py::test_prompt_lifecycle_render_chat_promotion_rollback_and_audit
+```
+
+The drill uses mock providers and a temporary SQLite file. It reopens the registry after promotion and again after rollback, without a running server, API keys, or access to your live store. Expect `1 passed` with these results after each reopen:
+
+| After reopening | Default | Explicit requests |
+| --- | --- | --- |
+| Promote v2 | v2 | `prompt_version: 1` still uses v1 |
+| Roll back to v1 | v1 | `prompt_label: "staging"` and `prompt_version: 2` each still use v2 |
+
+To recover a deployment, **move `production` back to the known-good version** as in step 4. Do not delete the label: that would send unpinned traffic to the latest version. After a restart, check that `NEXUS_PROMPTS_PATH` points to the same persistent file and `GET /v1/prompts/support-triage` shows `production: 1`, `staging: 2`, and `latest_version: 2`.
+
+For a fresh chat, match `router.request_id` to `request_id` in the audit log. Compare the three `X-Nexus-Prompt-*` headers with the row's prompt ID, version, and digest, and verify the digest against the published version. If a caller still gets v2, check for an explicit version or staging label before moving `production` again.
+
 ## API Reference
 
 | Method & Path | Purpose | Auth (`virtual_keys` mode) |
