@@ -2829,6 +2829,9 @@ catalog IDs. The group uses `failover-priority` instead of the server default;
 other explicit strategies are rejected. `group:` is reserved, including in
 `NEXUS_MESSAGES_MODEL_MAP`. See the [model groups guide](docs/guides/MODEL_GROUPS_GUIDE.md)
 for key restrictions, replay behavior and a mock-only walkthrough.
+Before restarting, run `python -m api.group_preflight` from the gateway's
+working directory. The [offline preflight guide](docs/guides/GROUP_PREFLIGHT_GUIDE.md)
+shows how to check a virtual-key model list and interpret missing providers.
 
 ## Anthropic Messages Tool Use and Model Map
 
