@@ -93,6 +93,7 @@ from api.tool_calling import (
     tool_request_error,
     tool_validation_error,
 )
+from api.unicode_text import unicode_error
 from cache.response_cache import ResponseCache
 from observability.logging import configure_logging, get_logger
 from observability.metrics import (
@@ -982,7 +983,8 @@ async def request_validation_error_handler(
     ``/v1/messages*`` the Anthropic one, and ``/v1/feedback*`` an
     OpenAI-envelope 422. On ``/v1/chat/completions`` an invalid tool-calling
     field (``tools``, ``tool_choice``, ``parallel_tool_calls``, or a message's
-    ``tool_calls`` / ``tool_call_id``) gets an OpenAI-envelope 400; every other
+    ``tool_calls`` / ``tool_call_id``) gets an OpenAI-envelope 400, and so does
+    text that is not valid Unicode on any route but ``/v1/messages*``; every other
     error there, and on every other route, keeps FastAPI's 422s.
 
     Args:
@@ -1017,6 +1019,8 @@ async def request_validation_error_handler(
         except GatewayError as denied:
             return _openai_error(denied)
         return _openai_error(prompts_api.validation_error(exception.errors()))
+    if (invalid := unicode_error(exception.errors())) is not None:
+        return _openai_error(invalid)
     if path == _CHAT_COMPLETIONS_PATH:
         tool_error = tool_validation_error(exception.errors())
         if tool_error is not None:

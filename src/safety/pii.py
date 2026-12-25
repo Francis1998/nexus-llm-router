@@ -21,17 +21,24 @@ class _NumberLiteral(str):
     """A JSON number kept as its source text, so re-encoding never changes its value."""
 
 
+def _encode_string(text: str) -> str:
+    """Quote ``text``, keeping half a surrogate pair as an escape: UTF-8 cannot encode it."""
+    quoted = json.dumps(text, ensure_ascii=False)
+    try:
+        quoted.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(text)
+    return quoted
+
+
 def _encode_json(value: object) -> str:
     """Serialize scrubbed JSON like ``json.dumps(ensure_ascii=False)``, numbers kept verbatim."""
     if isinstance(value, _NumberLiteral):
         return str.__str__(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return _encode_string(value)
     if isinstance(value, dict):
-        items = (
-            f"{json.dumps(str(key), ensure_ascii=False)}: {_encode_json(item)}"
-            for key, item in value.items()
-        )
+        items = (f"{_encode_string(str(key))}: {_encode_json(item)}" for key, item in value.items())
         return "{" + ", ".join(items) + "}"
     if isinstance(value, list):
         return "[" + ", ".join(_encode_json(item) for item in value) + "]"
