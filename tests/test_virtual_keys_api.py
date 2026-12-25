@@ -181,24 +181,26 @@ def test_admin_api_refuses_virtual_keys_with_403(gateway: Callable[..., Gateway]
 
 
 @pytest.mark.parametrize(
-    ("path", "body"),
+    ("method", "path", "body"),
     [
-        ("/v1/keys", {"metadata": {"owner": "\ud83d"}}),
+        ("POST", "/v1/keys", {"metadata": {"owner": "\ud83d"}}),
+        ("PUT", "/v1/prompts/p/labels/production", {"version": 1, "\ud83d": 1}),
         (
+            "POST",
             "/v1/spend",
             {"request_id": "r", "tenant": "\ud83d", "provider": "p", "model": "m", "cost_usd": 1},
         ),
     ],
 )
 def test_admin_writes_refuse_text_that_cannot_be_read_back(
-    gateway: Callable[..., Gateway], path: str, body: dict[str, Any]
+    gateway: Callable[..., Gateway], method: str, path: str, body: dict[str, Any]
 ) -> None:
     """A key with a lone surrogate in ``metadata`` was stored, then broke every listing."""
     gw = gateway()
     client = TestClient(main.app, raise_server_exceptions=False)
     headers = MASTER | {"content-type": "application/json"}
 
-    refused = client.post(path, content=json.dumps(body), headers=headers)
+    refused = client.request(method, path, content=json.dumps(body), headers=headers)
 
     assert client.get("/v1/keys", headers=MASTER).status_code == 200
     assert refused.status_code == 400, refused.text

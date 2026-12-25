@@ -217,7 +217,7 @@ class SpendSummaryResponse(BaseModel):
 FeedbackValue = StrictBool | Annotated[float, Field(ge=0.0, le=1.0, strict=True)]
 
 
-class FeedbackCreateRequest(BaseModel):
+class FeedbackCreateRequest(UnicodeRequest):
     """``POST /v1/feedback`` body; unknown fields are rejected."""
 
     model_config = ConfigDict(extra="forbid")

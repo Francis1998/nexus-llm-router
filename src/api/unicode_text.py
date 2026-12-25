@@ -70,15 +70,17 @@ class UnicodeRequest(BaseModel):
 
 
 def unicode_error(errors: Sequence[Any]) -> GatewayError | None:
-    """Return the 400 for a body that :class:`UnicodeRequest` refused.
+    """Return the 400 for an invalid body that holds text UTF-8 cannot encode.
 
-    FastAPI's own 422 repeats the invalid input, which cannot be encoded either.
+    :class:`UnicodeRequest` refuses such a body, unless another check fails first
+    (the body is not an object, say). FastAPI's own 422 repeats the invalid input,
+    so it could not be encoded either.
 
     Args:
         errors: ``RequestValidationError.errors()`` entries.
 
     Returns:
-        The error to return, or ``None`` when the body failed for another reason.
+        The error to return, or ``None`` when the errors hold no such text.
     """
     for entry in errors:
         if entry.get("type") == _UNPAIRED_SURROGATE:
@@ -87,5 +89,12 @@ def unicode_error(errors: Sequence[Any]) -> GatewayError | None:
                 f"Invalid request body: {entry['msg']}.",
                 code="invalid_value",
                 param=str(entry["ctx"]["field"]),
+            )
+        if not _is_unicode([*entry.get("loc", ()), entry.get("input")]):
+            return GatewayError(
+                400,
+                "Invalid request body: it contains an unpaired UTF-16 surrogate, which is not "
+                "valid Unicode text.",
+                code="invalid_value",
             )
     return None

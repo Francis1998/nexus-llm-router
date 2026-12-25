@@ -79,7 +79,7 @@ class PromptVersionCreateRequest(_PromptVersionFields):
     """``POST /v1/prompts/{prompt_id}/versions`` body: publishes ``v(N+1)``."""
 
 
-class PromptLabelSetRequest(BaseModel):
+class PromptLabelSetRequest(UnicodeRequest):
     """``PUT /v1/prompts/{prompt_id}/labels/{label}`` body."""
 
     model_config = ConfigDict(extra="forbid")

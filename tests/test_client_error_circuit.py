@@ -355,14 +355,48 @@ def test_half_an_emoji_escaped_inside_tool_json_still_reaches_the_provider(
     assert gateway.router.provider_routable(provider)
 
 
-def test_text_that_redaction_makes_unsendable_is_not_a_provider_failure(gateway: Gateway) -> None:
-    """Redacting tool JSON re-encodes it, which can expose the escape after the API's check."""
+def test_redacting_tool_json_keeps_half_an_emoji_sendable(gateway: Gateway) -> None:
+    """Redaction re-encodes tool JSON; it must keep the escape instead of decoding it."""
     gateway.router._pii_scrubber = PiiScrubber(enabled=True)
-    body = _tool_round_trip(f"ask ana@example.com: {HALF_EMOJI}")
+    gateway.stub.forced_status = {name: 503 for name in PROVIDERS if name != "moonshot"}
 
-    responses = [gateway.chat(body, **FAILOVER) for _ in range(3)]
+    response = gateway.chat(_tool_round_trip(f"ask ana@example.com: {HALF_EMOJI}"), **FAILOVER)
 
-    assert [response.status_code for response in responses] == [400, 400, 400]
-    assert "not valid Unicode" in responses[0].json()["detail"]
-    assert gateway.stub.calls == []
+    assert response.status_code == 200, response.text
+    assert gateway.stub.calls[-1] == "moonshot"
+
+
+def test_tool_json_whose_repair_would_drop_an_entry_is_refused(gateway: Gateway) -> None:
+    """Two keys that both become U+FFFD must not silently turn into one."""
+    body = _tool_round_trip("ok")
+    arguments = r'{"\ud800": "first", "\ufffd": "second"}'
+    body["messages"][1]["tool_calls"][0]["function"]["arguments"] = arguments
+    body["model"] = ANTHROPIC_SAFETY_MODEL
+    gateway.stub.forced_status = {"openai": 503}
+
+    response = gateway.chat(body, **FAILOVER)
+
+    assert response.status_code == 400, response.text
+    assert gateway.stub.calls == ["openai"]
     assert gateway.all_providers_routable()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [["\ud800"], {"max_tokens": 9, "max_completion_tokens": 9, "user": "\ud800"}],
+    ids=["not-an-object", "another-check-fails-first"],
+)
+def test_other_validation_errors_do_not_echo_text_that_cannot_be_encoded(
+    gateway: Gateway, body: object
+) -> None:
+    """FastAPI's 422 repeats the input, which failed to encode and became a 500."""
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/chat/completions",
+        content=json.dumps(body),
+        headers={"content-type": "application/json"},
+    )
+
+    assert _openai_error(response, 400)["code"] == "invalid_value"
+    assert gateway.stub.calls == []

@@ -228,7 +228,9 @@ Before this check, such text did damage further in:
 
 The same escape inside JSON-encoded tool arguments or a tool result is valid text.
 Where a provider needs that JSON decoded (Anthropic and Gemini), the half becomes
-U+FFFD, the Unicode replacement character.
+U+FFFD, the Unicode replacement character. If that would give two keys of one object
+the same name, the request gets a 400 instead of losing an entry. Redaction keeps the
+escape as it is.
 
 ### Which provider errors count
 

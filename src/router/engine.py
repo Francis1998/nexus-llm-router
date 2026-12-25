@@ -1363,8 +1363,7 @@ class NexusRouter:
         client open every provider's circuit breaker and fail all other traffic,
         and retrying them on fallback providers would only repeat the rejection.
         They are logged, but no circuit-breaker, success-rate, scoreboard, or
-        error-rate signal is recorded and the fallback chain stops. A request whose
-        text cannot be encoded for the provider is handled the same way, as a 400.
+        error-rate signal is recorded and the fallback chain stops.
 
         Args:
             exception: Failure raised by the provider attempt.
@@ -1376,12 +1375,7 @@ class NexusRouter:
         Returns:
             The rejection to raise, or ``None`` when the failure is a provider fault.
         """
-        # Only an unpaired surrogate fails UTF-8 encoding. The API refuses such text, but
-        # redacting JSON-encoded tool arguments can still decode one from its escape.
-        unencodable = isinstance(exception, UnicodeEncodeError) and exception.encoding == "utf-8"
         status_code = exception.status_code if isinstance(exception, ProviderError) else None
-        if unencodable:
-            status_code = 400
         if status_code is None or status_code not in _CLIENT_ERROR_STATUS_CODES:
             return None
         if state_machine.current_state is RequestState.DISPATCHED:
@@ -1394,12 +1388,6 @@ class NexusRouter:
             status_code=status_code,
             error=str(exception),
         )
-        if unencodable:
-            return ProviderRejectedRequestError(
-                f"the request was not sent to provider {provider}: its text contains an "
-                "unpaired UTF-16 surrogate, which is not valid Unicode",
-                status_code=status_code,
-            )
         return ProviderRejectedRequestError(
             f"provider {provider} rejected the request (HTTP {status_code}): {exception}",
             status_code=status_code,

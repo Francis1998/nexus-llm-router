@@ -14,6 +14,7 @@ import json
 import re
 from collections.abc import Collection, Sequence
 
+from adapters.base import ProviderError
 from router.schemas import (
     ChatMessage,
     FinishReason,
@@ -41,6 +42,9 @@ def decode_json(text: str) -> object:
     surrogate pair, which no HTTP body can carry. Such halves become U+FFFD, the
     Unicode replacement character.
 
+    ``ProviderError`` (HTTP 400) means that replacing them would give two keys of
+    one object the same name and drop an entry.
+
     Args:
         text: JSON-encoded tool arguments or a tool result.
 
@@ -49,13 +53,26 @@ def decode_json(text: str) -> object:
 
     Raises:
         ValueError: If ``text`` is not JSON.
+        ProviderError: If two object keys only differ in invalid text.
     """
     decoded: object = json.loads(text)
     if "\\u" not in text:
         return decoded
     raw = json.dumps(decoded, ensure_ascii=False).encode("utf-16-le", "surrogatepass")
-    replaced: object = json.loads(raw.decode("utf-16-le", "replace"))
+    replaced: object = json.loads(
+        raw.decode("utf-16-le", "replace"), object_pairs_hook=_distinct_keys
+    )
     return replaced
+
+
+def _distinct_keys(pairs: list[tuple[str, object]]) -> JsonObject:
+    decoded = dict(pairs)
+    if len(decoded) != len(pairs):
+        raise ProviderError(
+            "tool JSON has object keys that differ only in unpaired UTF-16 surrogates",
+            status_code=400,
+        )
+    return decoded
 
 
 def arguments_object(arguments: str) -> JsonObject:
