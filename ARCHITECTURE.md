@@ -242,6 +242,32 @@ with `request_id` here; look in structured gateway logs for
 
 The audit, spend-ledger, and feedback-index writes run after the provider answered, outside the attempt loop's failure handling: an I/O error there logs a warning (`audit_log_write_failed`, `spend_ledger_write_failed`, `feedback_index_failed`) and still returns the answer, and no error after the answer triggers a fallback or counts against the provider (see [SAFETY.md](SAFETY.md#accounting-write-failures-are-not-provider-failures)).
 
+## Embeddings
+
+`POST /v1/embeddings` skips Observe and Decide: the client names the model and no
+strategy may replace it, because vectors of different models cannot be compared.
+
+```text
+POST /v1/embeddings
+  -> src/api/embeddings.py: model, dimensions, and input checks          -> 400 / 404
+  -> _admit_caller (same as chat; allowlist checked against embedding models)
+  -> NexusRouter.embed: rate limit, PII scrubbing, then per attempt
+       budget checks -> embeddings circuit -> adapter.embed under the request timeout
+       transient failure: wait, then the same model again                -> 503
+  -> spend settled (_settle_spend, shared with chat)
+  -> ordered_vectors: one finite vector of the right length per input    -> 502
+  -> audit line (record_type=embedding: counts and a SHA-256, no texts)
+```
+
+`src/router/embeddings.py` holds the embedding models with their limits and prices.
+They are not in the chat catalog, so strategies, fallback chains, and model groups
+never see them. Embedding calls add to the shared spend windows but not to the
+latency and success statistics that rank chat providers, and they have their own
+circuit per provider (`openai/embeddings`). `src/adapters/embeddings.py` translates
+the OpenAI and Google request and response formats; an adapter without embedding
+models inherits an `embed` that raises. See the
+[embeddings guide](docs/guides/EMBEDDINGS_API_GUIDE.md).
+
 ## Tool Calling
 
 Nexus routes OpenAI-style function calling and never executes a tool:

@@ -1,7 +1,8 @@
 """Base provider adapter interface."""
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 
 from router.schemas import ChatMessage, ProviderResponse, ToolConfig
@@ -23,6 +24,26 @@ class ProviderError(RuntimeError):
         """
         super().__init__(message)
         self.status_code = status_code
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedVector:
+    """One embedding vector and the position of the input it belongs to."""
+
+    index: int
+    values: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderEmbeddings:
+    """A provider's answer to an embeddings call, before the router checks it.
+
+    ``vectors`` keep the provider's order. ``input_tokens`` is ``None`` when the
+    provider reported no usage.
+    """
+
+    vectors: tuple[IndexedVector, ...]
+    input_tokens: int | None
 
 
 class BaseProviderAdapter(ABC):
@@ -95,6 +116,26 @@ class BaseProviderAdapter(ABC):
             reason. Streams that end without it are accounted from estimates.
             Tool calls arrive only in that final ``ProviderResponse``.
         """
+
+    async def embed(
+        self, model: str, texts: Sequence[str], dimensions: int | None = None
+    ) -> ProviderEmbeddings:
+        """Return one embedding vector per text.
+
+        Args:
+            model: Provider embedding model name.
+            texts: Texts to embed.
+            dimensions: Requested vector length; ``None`` for the model's default.
+
+        Returns:
+            The provider's vectors and reported input tokens.
+
+        Raises:
+            ProviderError: If the call fails. Adapters without embedding models
+                keep this default, which always raises.
+        """
+        del model, texts, dimensions
+        raise ProviderError(f"the {self.provider_name} adapter has no embedding models")
 
     @abstractmethod
     def estimate_cost(

@@ -2939,6 +2939,22 @@ Before restarting, run `python -m api.group_preflight` from the gateway's
 working directory. The [offline preflight guide](docs/guides/GROUP_PREFLIGHT_GUIDE.md)
 shows how to check a virtual-key model list and interpret missing providers.
 
+## Embeddings
+
+```dotenv
+NEXUS_EMBEDDING_MAX_ATTEMPTS=2
+NEXUS_EMBEDDING_RETRY_BACKOFF_SECONDS=0.5
+```
+
+`POST /v1/embeddings` calls the model the client names. A timeout, connection
+error, 408, 409, 429, or 5xx is retried on the same model, up to
+`NEXUS_EMBEDDING_MAX_ATTEMPTS` calls in total (1 to 5). The wait before the first
+retry is `NEXUS_EMBEDDING_RETRY_BACKOFF_SECONDS` (0 to 30) and doubles each time;
+`REQUEST_TIMEOUT_SECONDS` limits each call. There is no setting for a backup model,
+because vectors of different models cannot be compared. To limit a virtual key,
+put embedding model ids in its `models` list. Models, limits, and prices are in the
+[embeddings guide](docs/guides/EMBEDDINGS_API_GUIDE.md).
+
 ## Anthropic Messages Tool Use and Model Map
 
 `POST /v1/messages` routes Anthropic client tool use (`tools`, `tool_choice`,

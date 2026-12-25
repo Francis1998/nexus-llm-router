@@ -1,0 +1,214 @@
+"""Embedding models, requests, and the checks on a provider's vectors.
+
+Embedding models live in their own catalog, never in the chat catalog of
+:mod:`router.config`, so no routing strategy, fallback chain, or model group can
+choose one. Vectors of two embedding models are not comparable, so nothing here
+or in ``NexusRouter.embed`` ever replaces the model a caller named.
+"""
+
+import hashlib
+import json
+from array import array
+from collections.abc import Sequence
+from dataclasses import dataclass
+from math import isfinite
+from types import MappingProxyType
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from adapters.base import ProviderEmbeddings
+from router.analyzer import estimate_prompt_tokens
+from router.schemas import ChatMessage, RouterRequest
+
+EMBEDDINGS_LABEL = "embeddings"
+"""``strategy`` label of embedding requests in the router metrics."""
+
+MAX_EMBEDDING_INPUTS = 2048
+"""Most texts in one request: OpenAI's documented limit, applied to every model."""
+
+
+class EmbeddingModel(BaseModel):
+    """One embedding model with its vendor-documented limits and price."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+    provider: str
+    input_cost_per_1m: float = Field(gt=0.0)
+    max_input_tokens: int = Field(ge=1)
+    max_request_tokens: int | None = Field(default=None, ge=1)
+    default_dimensions: int = Field(ge=1)
+    min_dimensions: int | None = Field(default=None, ge=1)
+
+    def supports_dimensions(self, dimensions: int) -> bool:
+        """Return whether the model can return vectors of this length on request.
+
+        ``min_dimensions`` is ``None`` for a model whose vectors have one fixed
+        length and whose API refuses the ``dimensions`` parameter.
+        """
+        return (
+            self.min_dimensions is not None
+            and self.min_dimensions <= dimensions <= self.default_dimensions
+        )
+
+    def cost(self, input_tokens: int) -> float:
+        """Return the price in USD of embedding ``input_tokens`` tokens."""
+        return input_tokens * self.input_cost_per_1m / 1_000_000
+
+
+# Model ids, limits, and standard (not Batch) text prices per 1M input tokens, read
+# on 2026-12-24 from the vendors' own pages:
+#   OpenAI  https://developers.openai.com/api/docs/pricing
+#           https://developers.openai.com/api/docs/guides/embeddings
+#           https://developers.openai.com/api/reference/resources/embeddings/methods/create
+#   Google  https://aistudio.google.com/docs/pricing
+#           https://aistudio.google.com/docs/models/gemini-embedding-2
+#           https://aistudio.google.com/docs/models/gemini-embedding-001 (shuts down 2028-05-14)
+# Google documents no limit on the tokens or texts of one batchEmbedContents call.
+EMBEDDING_MODELS = MappingProxyType(
+    {
+        entry.model: entry
+        for entry in (
+            EmbeddingModel(
+                model="text-embedding-3-small",
+                provider="openai",
+                input_cost_per_1m=0.02,
+                max_input_tokens=8192,
+                max_request_tokens=300_000,
+                default_dimensions=1536,
+                min_dimensions=1,
+            ),
+            EmbeddingModel(
+                model="text-embedding-3-large",
+                provider="openai",
+                input_cost_per_1m=0.13,
+                max_input_tokens=8192,
+                max_request_tokens=300_000,
+                default_dimensions=3072,
+                min_dimensions=1,
+            ),
+            EmbeddingModel(
+                model="text-embedding-ada-002",
+                provider="openai",
+                input_cost_per_1m=0.10,
+                max_input_tokens=8192,
+                max_request_tokens=300_000,
+                default_dimensions=1536,
+            ),
+            EmbeddingModel(
+                model="gemini-embedding-2",
+                provider="google",
+                input_cost_per_1m=0.20,
+                max_input_tokens=8192,
+                default_dimensions=3072,
+                min_dimensions=128,
+            ),
+            EmbeddingModel(
+                model="gemini-embedding-001",
+                provider="google",
+                input_cost_per_1m=0.15,
+                max_input_tokens=2048,
+                default_dimensions=3072,
+                min_dimensions=128,
+            ),
+        )
+    }
+)
+
+
+def embedding_circuit(provider: str) -> str:
+    """Return the circuit-breaker name of a provider's embeddings endpoint.
+
+    It is separate from the provider's chat circuit: an outage of one endpoint
+    must not stop traffic to the other.
+    """
+    return f"{provider}/embeddings"
+
+
+class EmbeddingRequest(RouterRequest):
+    """An embeddings request: the caller's identity and limits plus texts, no messages."""
+
+    messages: list[ChatMessage] = Field(default_factory=list)
+    embedding_model: EmbeddingModel
+    texts: tuple[str, ...]
+    dimensions: int | None = None
+
+    @property
+    def expected_dimensions(self) -> int:
+        """Return the vector length the caller must receive."""
+        return self.dimensions or self.embedding_model.default_dimensions
+
+
+class EmbeddingResult(BaseModel):
+    """Vectors in input order, plus what the request used and cost."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: str
+    model: str
+    provider: str
+    vectors: tuple[tuple[float, ...], ...]
+    input_tokens: int
+    usage_estimated: bool
+    cost_usd: float
+    latency_ms: float
+    attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingUsage:
+    """Tokens a provider answer is billed for; ``estimated`` when it reported none."""
+
+    input_tokens: int
+    estimated: bool
+
+
+def estimate_embedding_tokens(texts: Sequence[str]) -> int:
+    """Return the token estimate used for the budget check before dispatch."""
+    return sum(estimate_prompt_tokens(text) for text in texts)
+
+
+def billed_usage(answer: ProviderEmbeddings, texts: Sequence[str]) -> EmbeddingUsage:
+    """Return the tokens to bill: the provider's count, else the gateway's estimate."""
+    if answer.input_tokens:
+        return EmbeddingUsage(answer.input_tokens, estimated=False)
+    return EmbeddingUsage(estimate_embedding_tokens(texts), estimated=True)
+
+
+def texts_digest(texts: Sequence[str]) -> str:
+    """Return the SHA-256 of the ordered texts, which the audit log keeps instead of them."""
+    return hashlib.sha256(json.dumps(list(texts)).encode("utf-8")).hexdigest()
+
+
+def ordered_vectors(
+    answer: ProviderEmbeddings, *, count: int, dimensions: int
+) -> tuple[tuple[float, ...], ...]:
+    """Return one vector per input, in input order.
+
+    Args:
+        answer: Vectors as the provider returned them, each with its input index.
+        count: Number of texts sent.
+        dimensions: Vector length every vector must have.
+
+    Returns:
+        The vectors sorted by index.
+
+    Raises:
+        ValueError: If an input has no vector or several, or a vector has another
+            length or a value that is not a finite 32-bit float. A caller storing
+            such vectors would corrupt its index without noticing.
+    """
+    if len(answer.vectors) != count:
+        raise ValueError(f"{len(answer.vectors)} vectors for {count} inputs")
+    by_index = {vector.index: vector.values for vector in answer.vectors}
+    if by_index.keys() != set(range(count)):
+        raise ValueError("vector indexes that do not match the inputs one to one")
+    ordered = tuple(by_index[index] for index in range(count))
+    for index, values in enumerate(ordered):
+        if len(values) != dimensions:
+            raise ValueError(
+                f"a vector of {len(values)} dimensions for input {index}, expected {dimensions}"
+            )
+        if not all(map(isfinite, array("f", values))):
+            raise ValueError(f"a vector with values that are not finite for input {index}")
+    return ordered

@@ -135,6 +135,12 @@ the superseded `gpt-6-astra` and `gpt-6.1-sol`) are not listed; add them to the
 catalog to make them routable and pinnable. The endpoints need no API key and
 do not call providers.
 
+Embedding models are left out of the default list so that they do not show up in
+chat model menus. Ask for them with `GET /v1/models?output_modalities=embeddings`,
+or use `all` for both kinds. Their `nexus` block has `"type": "embedding"`, the
+vector lengths, the input limits, and the input price. See the
+[embeddings guide](EMBEDDINGS_API_GUIDE.md).
+
 ## Nexus vs LiteLLM vs OpenRouter
 
 | | LiteLLM proxy | OpenRouter | nexus |

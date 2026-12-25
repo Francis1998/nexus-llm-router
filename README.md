@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2447%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2462%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -95,6 +95,7 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | Area | What ships | Learn more |
 | --- | --- | --- |
 | OpenAI- and Anthropic-compatible API | `POST /v1/chat/completions` (with SSE streaming), `POST /v1/responses` (OpenAI Responses API and its SSE event stream), `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages API with client tool use and Anthropic SSE events), `GET /v1/models` (model discovery with pricing, limits, and health), `GET`/`POST /v1/spend`, `GET /health`, `GET /metrics` | [Responses API guide](docs/guides/RESPONSES_API_GUIDE.md), [Anthropic Messages API guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md), [Models API guide](docs/guides/MODELS_API_GUIDE.md), [SSE streaming guide](docs/guides/SSE_STREAMING_GUIDE.md) |
+| Embeddings | `POST /v1/embeddings` for OpenAI and Google embedding models under the same keys, budgets, spend ledger, and audit log as chat. A failed call is retried on the same model only, because vectors of different models cannot be compared. | [Embeddings guide and demo](docs/guides/EMBEDDINGS_API_GUIDE.md) |
 | Routing | 125 strategies chosen per request with `X-Router-Strategy` (default `rule-based`), from cost-optimal and latency-aware to token-budget, long-context, A/B, canary, and feedback-aware routing | [Routing Strategies](#routing-strategies), [CONFIGURATION.md](CONFIGURATION.md) |
 | Named model groups | Send `model: "group:support"` on Chat, Responses or Messages. Operators can change the preferred model and its fallbacks without editing clients. Every attempt stays inside both the group and the key's allowlist. | [Setup and recorded failover demo](docs/guides/MODEL_GROUPS_GUIDE.md) |
 | Virtual keys | Admin-issued gateway keys (`sk-nexus-...`, stored as HMAC-SHA-256 hashes) with per-key USD budgets that reset per fixed UTC window, model allowlists the router and every fallback respect, RPM limits, expiry, tenant binding, blocking, rotation, and audit-preserving revocation; `NEXUS_AUTH_MODE=virtual_keys` enforces them on every model endpoint, `/v1/keys` manages them with the master key, `GET /v1/key/info` shows a key its own spend and reset time | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
@@ -124,11 +125,12 @@ gateway settings. [Check fallback order and gate deployments offline](docs/guide
 flowchart LR
     client["OpenAI or Anthropic SDK / curl / any compatible client"]
     subgraph nexus["nexus-llm-router"]
-        api["FastAPI gateway<br/>/v1/chat/completions · /v1/responses · /v1/messages<br/>key fingerprint · rate limits · idempotency · cache"]
+        api["FastAPI gateway<br/>/v1/chat/completions · /v1/responses · /v1/messages · /v1/embeddings<br/>key fingerprint · rate limits · idempotency · cache"]
         observe["Observe<br/>RequestAnalyzer: domain, complexity,<br/>latency need, token estimate"]
         decide["Decide<br/>X-Router-Strategy → model + fallback chain"]
         act["Act<br/>provider adapters with circuit breakers<br/>and health-ranked fallback"]
         api --> observe --> decide --> act
+        api -- "embeddings: the named model only" --> act
     end
     client --> api
     act --> openai["OpenAI GPT-6.2 / GPT-6"]
@@ -367,6 +369,10 @@ Anthropic Messages API (`POST /v1/messages`, streaming, `count_tokens`) with cur
 Model discovery (`GET /v1/models`) with the official OpenAI SDK:
 
 ![Nexus models API demo](assets/demo/models-api.gif)
+
+Embeddings (`POST /v1/embeddings`): the official OpenAI SDK ranks documents, then a virtual key is refused another model, an unsupported vector length, and a request over its budget (mock vectors; [guide](docs/guides/EMBEDDINGS_API_GUIDE.md)):
+
+![Nexus embeddings API demo](assets/demo/embeddings-api.gif)
 
 Tool calling (`tools` → `tool_calls` → the client's `role: "tool"` result → the final answer, then the streamed `delta.tool_calls` chunks and a rejected orphan result) against the mock-provider server:
 
@@ -793,6 +799,7 @@ Select a strategy with `X-Router-Strategy`:
 | [Responses API guide](docs/guides/RESPONSES_API_GUIDE.md) | OpenAI Responses API compatibility (`POST /v1/responses`), streaming events, supported fields |
 | [Anthropic Messages API guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md) | Anthropic Messages API compatibility (`POST /v1/messages`, `count_tokens`), streaming events, supported fields, error mapping, limitations |
 | [Models API guide](docs/guides/MODELS_API_GUIDE.md) | OpenAI-compatible model discovery (`GET /v1/models`) with pricing, limits, capabilities, and live health |
+| [Embeddings API guide](docs/guides/EMBEDDINGS_API_GUIDE.md) | OpenAI-compatible embeddings (`POST /v1/embeddings`) with OpenAI and Google models: limits, prices, why the model is never switched, errors |
 | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) | OpenAI tool / function calling on `POST /v1/chat/completions` across OpenAI (Responses API), Anthropic, Gemini, and Kimi, capability-aware routing, streaming, errors, limitations |
 | [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md) | Anthropic tool use on `POST /v1/messages` for Claude Code and agent loops: setup, model mapping, what works, tool-use reference, streaming events, errors, safety, comparison with claude-code-router and LiteLLM |
 | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) | Request feedback API, Wilson/normal summaries, and `feedback-aware` Thompson-sampling routing |

@@ -5,12 +5,13 @@ tool calls use the Responses API, which every GPT-6.x model supports and
 GPT-6.2 / GPT-6.3 require for tool calling.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 
 import httpx
 
-from adapters.base import BaseProviderAdapter, ProviderError
+from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
+from adapters.embeddings import OPENAI_EMBEDDINGS_URL, openai_payload, parse_openai
 from adapters.http_utils import JsonObject, finish_reason, json_object, message_text, nested_int
 from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
 from router.config import list_rates
@@ -119,6 +120,15 @@ class OpenAIAdapter(BaseProviderAdapter):
             cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
             finish_reason=finish_reason(stop_reason, {"length"}),
         )
+
+    async def embed(
+        self, model: str, texts: Sequence[str], dimensions: int | None = None
+    ) -> ProviderEmbeddings:
+        """Return one OpenAI embedding vector per text."""
+        if not self._api_key:
+            raise ProviderError("OPENAI_API_KEY is not configured")
+        payload = openai_payload(model, texts, dimensions)
+        return parse_openai(await self._post(OPENAI_EMBEDDINGS_URL, payload))
 
     async def _post(self, url: str, payload: dict[str, object]) -> JsonObject:
         """POST ``payload`` to an OpenAI endpoint and return the JSON body."""

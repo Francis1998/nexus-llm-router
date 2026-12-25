@@ -3,12 +3,16 @@
 from time import time
 
 from api.schemas import (
+    EmbeddingModelObject,
+    EmbeddingModelPricing,
     ModelHealth,
     ModelLongPromptPricing,
     ModelObject,
     ModelPricing,
+    NexusEmbeddingModelInfo,
     NexusModelInfo,
 )
+from router.embeddings import MAX_EMBEDDING_INPUTS, EmbeddingModel
 from router.schemas import ModelCandidate
 from router.strategies import known_model_capabilities
 
@@ -59,6 +63,33 @@ def model_object(candidate: ModelCandidate, health: ModelHealth) -> ModelObject:
             regions=sorted(candidate.supported_regions),
             supports_realtime=candidate.supports_realtime,
             quality_score=candidate.quality_score,
+            health=health,
+        ),
+    )
+
+
+def embedding_model_object(model: EmbeddingModel, health: ModelHealth) -> EmbeddingModelObject:
+    """Render an embedding model as an OpenAI ``model`` object with nexus metadata.
+
+    Args:
+        model: Embedding model.
+        health: Live health of the model's provider and its embeddings circuit.
+
+    Returns:
+        Model object for ``GET /v1/models`` and ``GET /v1/models/{id}``.
+    """
+    return EmbeddingModelObject(
+        id=model.model,
+        created=CATALOG_LOADED_AT,
+        owned_by=model.provider,
+        nexus=NexusEmbeddingModelInfo(
+            provider=model.provider,
+            max_input_tokens=model.max_input_tokens,
+            max_request_tokens=model.max_request_tokens,
+            max_inputs=MAX_EMBEDDING_INPUTS,
+            default_dimensions=model.default_dimensions,
+            min_dimensions=model.min_dimensions,
+            pricing=EmbeddingModelPricing(input_per_1m_tokens=model.input_cost_per_1m),
             health=health,
         ),
     )
