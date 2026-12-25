@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from api.unicode_text import UnicodeRequest
 from router.feedback import METRIC_PATTERN
 from router.schemas import (
     MAX_TOOLS,
@@ -37,7 +38,7 @@ _METADATA_MAX_KEY_CHARS = 64
 _METADATA_MAX_VALUE_CHARS = 512
 
 
-class ChatCompletionRequest(BaseModel):
+class ChatCompletionRequest(UnicodeRequest):
     """OpenAI-compatible chat completion request.
 
     ``tools`` (function tools only), ``tool_choice``, and ``parallel_tool_calls``
@@ -191,7 +192,7 @@ class ChatCompletionResponse(BaseModel):
         )
 
 
-class SpendRecordRequest(BaseModel):
+class SpendRecordRequest(UnicodeRequest):
     """Request body for recording a spend event via the API."""
 
     request_id: str
@@ -271,7 +272,7 @@ class FeedbackSummaryResponse(BaseModel):
     groups: list[FeedbackSummaryGroup]
 
 
-class ResponseCreateRequest(BaseModel):
+class ResponseCreateRequest(UnicodeRequest):
     """OpenAI Responses API ``POST /v1/responses`` request (supported subset).
 
     Unknown fields are ignored, mirroring ``ChatCompletionRequest``. Known
@@ -506,7 +507,7 @@ class AnthropicInputMessage(BaseModel):
     content: Any
 
 
-class MessageCountTokensRequest(BaseModel):
+class MessageCountTokensRequest(UnicodeRequest):
     """Anthropic ``POST /v1/messages/count_tokens`` request (supported subset).
 
     Unknown fields are rejected, as the Anthropic API does ("Extra inputs are

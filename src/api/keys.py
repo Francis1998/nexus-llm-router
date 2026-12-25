@@ -21,6 +21,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from api.errors import GatewayError, routing_error
+from api.unicode_text import UnicodeRequest
 from router.config import RouterSettings
 from router.engine import InvalidModelGroupError, NoEligibleModelError, resolve_model_group
 from router.schemas import KeyLimits, ModelCandidate, RoutingStrategyName
@@ -78,7 +79,7 @@ def is_keys_path(path: str) -> bool:
     )
 
 
-class _KeyFields(BaseModel):
+class _KeyFields(UnicodeRequest):
     """Settable key fields shared by create and update; unknown fields are rejected."""
 
     model_config = ConfigDict(extra="forbid")

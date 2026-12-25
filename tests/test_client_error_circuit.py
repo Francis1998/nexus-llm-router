@@ -37,6 +37,7 @@ from router.model_ids import ANTHROPIC_SAFETY_MODEL, OPENAI_FRONTIER_MODEL
 from router.schemas import ChatMessage
 from safety.gateway_guards import GatewayGuardService
 from safety.idempotency import IdempotencyStore
+from safety.pii import PiiScrubber
 from safety.tenant_rate_limiter import TenantRateLimiter
 
 PROVIDERS = ("openai", "anthropic", "google", "moonshot")
@@ -269,3 +270,99 @@ async def test_adapters_attach_the_http_status_to_provider_errors(
         await adapter.complete("model-id", [ChatMessage(content="hi")], max_tokens=16)
 
     assert getattr(raised.value, "status_code", None) == 413
+
+
+# "Launch day" plus the first half of a rocket emoji, as ``text.slice(0, n)`` leaves it.
+HALF_EMOJI = "Launch day \ud83d"
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "field"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": HALF_EMOJI}]},
+            "messages[0]",
+        ),
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": HALF_EMOJI}], "stream": True},
+            "messages[0]",
+        ),
+        ("/v1/responses", {"input": HALF_EMOJI}, "input"),
+        (
+            "/v1/messages",
+            {
+                "model": "claude-opus-5-5",
+                "max_tokens": 64,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": HALF_EMOJI}]},
+                    {"role": "user", "content": "go on"},
+                ],
+            },
+            "messages[1]",
+        ),
+    ],
+    ids=["chat", "chat-stream", "responses", "messages"],
+)
+def test_half_an_emoji_cannot_take_the_gateway_down(
+    gateway: Gateway, path: str, body: dict[str, Any], field: str
+) -> None:
+    """Text that UTF-8 cannot encode is the caller's 400, not every provider's failure."""
+    responses = [
+        gateway.client.post(
+            path, content=json.dumps(body), headers={"content-type": "application/json"}
+        )
+        for _ in range(3)
+    ]
+
+    assert gateway.chat(VALID_CHAT).status_code == 200
+    assert [response.status_code for response in responses] == [400, 400, 400]
+    message = responses[0].json()["error"]["message"]
+    assert f"'{field}' contains an unpaired UTF-16 surrogate" in message
+    assert "Launch day" not in responses[0].text
+    assert gateway.all_providers_routable()
+
+
+def _tool_round_trip(text: str) -> dict[str, Any]:
+    """A conversation whose call arguments and result both hold ``text`` as escaped JSON."""
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "post", "arguments": json.dumps({"text": text})},
+    }
+    return {
+        "messages": [
+            {"role": "user", "content": "Post the launch note."},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": json.dumps({"posted": text})},
+        ],
+    }
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "google"])
+def test_half_an_emoji_escaped_inside_tool_json_still_reaches_the_provider(
+    gateway: Gateway, provider: str
+) -> None:
+    """Adapters that decode tool JSON must not turn its escapes into an unsendable body."""
+    gateway.stub.forced_status = {name: 503 for name in PROVIDERS if name != provider}
+
+    response = gateway.chat(_tool_round_trip(HALF_EMOJI), **FAILOVER)
+
+    assert response.status_code == 200, response.text
+    assert gateway.stub.calls[-1] == provider
+    assert gateway.router.provider_routable(provider)
+
+
+def test_text_that_redaction_makes_unsendable_is_not_a_provider_failure(gateway: Gateway) -> None:
+    """Redacting tool JSON re-encodes it, which can expose the escape after the API's check."""
+    gateway.router._pii_scrubber = PiiScrubber(enabled=True)
+    body = _tool_round_trip(f"ask ana@example.com: {HALF_EMOJI}")
+
+    responses = [gateway.chat(body, **FAILOVER) for _ in range(3)]
+
+    assert [response.status_code for response in responses] == [400, 400, 400]
+    assert "not valid Unicode" in responses[0].json()["detail"]
+    assert gateway.stub.calls == []
+    assert gateway.all_providers_routable()

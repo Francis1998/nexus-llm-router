@@ -12,6 +12,7 @@ from adapters.http_utils import JsonObject, json_object, nested_int
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
     arguments_object,
+    decode_json,
     decode_thought_signature,
     encode_thought_signature,
     request_seed,
@@ -299,7 +300,7 @@ def _function_response(content: str) -> JsonObject:
     ``{"output": ...}``, the key Gemini documents for function output.
     """
     try:
-        decoded = json.loads(content)
+        decoded = decode_json(content)
     except ValueError:
         decoded = None
     return decoded if isinstance(decoded, dict) else {"output": content}

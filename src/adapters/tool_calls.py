@@ -34,6 +34,30 @@ DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+def decode_json(text: str) -> object:
+    """Decode a JSON document found inside a message, for use in a provider payload.
+
+    ``"\\ud83d"`` is plain ASCII until it is decoded; it then becomes half of a
+    surrogate pair, which no HTTP body can carry. Such halves become U+FFFD, the
+    Unicode replacement character.
+
+    Args:
+        text: JSON-encoded tool arguments or a tool result.
+
+    Returns:
+        The decoded value.
+
+    Raises:
+        ValueError: If ``text`` is not JSON.
+    """
+    decoded: object = json.loads(text)
+    if "\\u" not in text:
+        return decoded
+    raw = json.dumps(decoded, ensure_ascii=False).encode("utf-16-le", "surrogatepass")
+    replaced: object = json.loads(raw.decode("utf-16-le", "replace"))
+    return replaced
+
+
 def arguments_object(arguments: str) -> JsonObject:
     """Parse JSON-encoded tool arguments into the object providers expect.
 
@@ -47,7 +71,7 @@ def arguments_object(arguments: str) -> JsonObject:
         The decoded JSON object.
     """
     try:
-        decoded = json.loads(arguments)
+        decoded = decode_json(arguments)
     except ValueError:
         return {}
     return decoded if isinstance(decoded, dict) else {}
