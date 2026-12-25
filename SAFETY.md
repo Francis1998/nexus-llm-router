@@ -210,6 +210,28 @@ empty `messages` array, or only system instructions, which Anthropic and Gemini
 reject) are refused up front with an OpenAI-style 400 on both
 `/v1/chat/completions` and `/v1/responses`.
 
+### Text that is not valid Unicode is refused
+
+JSON can carry half of a UTF-16 surrogate pair, such as `"\ud83d"`: what is left
+when a client cuts a string in the middle of an emoji. No UTF-8 request body or
+SQLite column can hold it. Nexus refuses it with a 400 that names the field and
+never quotes the text, on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`
+(and `count_tokens`), the prompt registry, `/v1/keys`, and `POST /v1/spend`. No
+provider is called.
+
+Before this check, such text did damage further in:
+
+- In a message, each provider call failed to encode and counted as that provider's
+  failure. Three such requests opened every circuit, and all callers got 503.
+- In `user`, the provider answered and the ledger write then failed. A stream had
+  already delivered the answer, so a virtual key's spend and budget missed it.
+
+The same escape inside JSON-encoded tool arguments or a tool result is valid text.
+Where a provider needs that JSON decoded (Anthropic and Gemini), the half becomes
+U+FFFD, the Unicode replacement character.
+
+### Which provider errors count
+
 Every other provider error still counts toward the circuit breaker and falls
 back: 5xx, timeouts, 408, 409, 429, and 401/403/404 (gateway credentials or a
 model the provider does not serve are deployment faults, not client errors).
