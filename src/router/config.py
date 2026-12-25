@@ -324,9 +324,9 @@ def default_model_catalog() -> dict[str, ModelCandidate]:
     price, and Gemini 4 Carbon took over the Google pro role from Gemini 4 Argon,
     which Google deprecated on 2026-12-01 (``router.model_ids.CATALOG_SUCCESSORS``).
     The adapters also price current models outside the catalog (for example
-    Claude Fable 5.2, Gemini 4 Hydrogen, and the superseded GPT-6.2 Astra, GPT-6
-    Astra and GPT-6.1 Sol), and the deprecated Gemini 4 Argon, for operators who
-    add them to the catalog.
+    Claude Fable 5.2, Gemini Helium and Gemini 4 Hydrogen, and the superseded
+    GPT-6.2 Astra, GPT-6 Astra and GPT-6.1 Sol), and the deprecated Gemini 4 Argon,
+    for operators who add them to the catalog.
 
     Returns:
         Mapping of model names to model candidates.

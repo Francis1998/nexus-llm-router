@@ -1,6 +1,7 @@
 """Canonical provider model IDs for the built-in catalog and routing policy.
 
-Refreshed for the December 2026 line-ups (verified 2026-12-13): OpenAI GPT-6.3 /
+Refreshed for the December 2026 line-ups (verified 2026-12-13; Google re-checked
+2026-12-24): OpenAI GPT-6.3 /
 GPT-6.2 / GPT-6, Anthropic Claude 5.5 / Fable 5.2, Google Gemini 4 / 3.8, and
 Kimi K3.1. Strategies and the default catalog import from here so README,
 routing rules, and adapter cost tables stay aligned.
@@ -29,6 +30,14 @@ MOONSHOT_BALANCED_MODEL = "kimi-k3.1-pro"
 # pro role; this constant keeps Argon's capability and context-window entries for
 # operators who still pin it in a custom catalog.
 GEMINI_DEPRECATED_PRO_ID = "gemini-4-argon"
+
+# Google's workhorse for high-volume and everyday work, released 2026-12-18, and the
+# model it succeeds at the same price. Google serves both and has announced no
+# shutdown date for Hydrogen. Neither is a default catalog role: one more Google
+# model there would move mid-tier traffic off Claude Haiku 5.5 at 15x its price and
+# push the last non-Google model out of the three-entry fallback chains.
+GEMINI_EVERYDAY_ID = "gemini-helium"
+GEMINI_SUPERSEDED_EVERYDAY_ID = "gemini-4-hydrogen"
 
 # Former default-catalog models that nexus still accepts, mapped to the catalog
 # model that took over their role at the same list price.

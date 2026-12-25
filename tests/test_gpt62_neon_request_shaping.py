@@ -36,7 +36,13 @@ from safety.spend_ledger import SpendLedger
 from safety.tenant_rate_limiter import TenantRateLimiter
 
 GPT_6_2_MODELS = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol")
-GEMINI_4_MODELS = ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen")
+GEMINI_4_MODELS = (
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-helium",
+)
 OPENAI_PAYLOAD_KEYS = {"model", "messages", "max_completion_tokens"}
 NEVER_SENT_TO_GPT_6_2 = {
     "temperature",
@@ -236,7 +242,11 @@ def test_responses_api_refuses_tools_instead_of_reaching_the_provider(
 
 @pytest.mark.parametrize("model", GEMINI_4_MODELS)
 async def test_gemini_4_models_share_the_same_generate_content_shape(model: str) -> None:
-    """Gemini 4 Neon gets the Gemini 4 payload: no sampling or thinking overrides."""
+    """Neon and Helium get the Gemini 4 payload: no sampling or thinking overrides.
+
+    A thinking level would have to be checked per model: ``minimal`` works on Helium
+    and on no other Gemini 4 model, and ``xhigh`` works on all but Carbon.
+    """
     captured: dict[str, Any] = {}
 
     async def fake_post(url: str, **kwargs: object) -> MagicMock:
