@@ -21,8 +21,8 @@ saturated providers before hard rate limits or circuit breakers trip.
 2. Infer each candidate's tier from its model name, checking economy markers
    first, then mid, then frontier (names with no marker are mid):
    - **Economy**: `-mini`, `nano`, `flash`, `-luna`, `haiku-light`, `-lite`, etc.
-   - **Mid**: `gemini-4-hydrogen` (Gemini 4's fast workhorse), `gpt-6.1-terra`,
-     `gpt-4.1`, `claude-haiku`, `gemini-2`, etc.
+   - **Mid**: `gemini-helium` and its predecessor `gemini-4-hydrogen` (Google's
+     fast workhorses), `gpt-6.1-terra`, `gpt-4.1`, `claude-haiku`, `gemini-2`, etc.
    - **Frontier**: GPT-6 Astra and Sol in every point release (`gpt-6-astra`,
      `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-6.2-sol`, ...), `gpt-5`, `claude-fable`,
      `claude-opus`, `claude-sonnet-5` / `-4`, `gemini-4` (Carbon, Argon, Neon),

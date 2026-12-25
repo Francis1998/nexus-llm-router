@@ -163,8 +163,9 @@ Gemini 4 Carbon, and Gemini 2.5 Flash at Flash-Lite. `gemini-2.5-flash-lite` is
 not deprecated and passes the guard. Superseded models that
 providers still serve are not flagged: `gpt-6-astra` and `gpt-6.1-sol`
 (superseded by `gpt-6.2-astra` and `gpt-6.2-sol` on 2026-11-17),
-`claude-fable-5-1` (superseded by `claude-fable-5-2`), and `gemini-3.8-flash`
-(Google recommends upgrading to `gemini-4-hydrogen`) pass the guard unchanged.
+`claude-fable-5-1` (superseded by `claude-fable-5-2`), `gemini-4-hydrogen`
+(succeeded by `gemini-helium` on 2026-12-18), and `gemini-3.8-flash` (Google
+recommends upgrading to `gemini-helium`) pass the guard unchanged.
 
 ## Gap vs LiteLLM / OpenRouter
 

@@ -16,9 +16,11 @@ from router.model_ids import (
     ANTHROPIC_FAST_MODEL,
     ANTHROPIC_SAFETY_MODEL,
     GEMINI_DEPRECATED_PRO_ID,
+    GEMINI_EVERYDAY_ID,
     GEMINI_FLASH_MODEL,
     GEMINI_FRONTIER_MODEL,
     GEMINI_PRO_MODEL,
+    GEMINI_SUPERSEDED_EVERYDAY_ID,
     MOONSHOT_BALANCED_MODEL,
     OPENAI_BALANCED_MODEL,
     OPENAI_EVERYDAY_MODEL,
@@ -488,7 +490,8 @@ def infer_model_tier(model_name: str) -> ModelTier:
     Economy markers (mini, nano, flash, luna, etc.) are checked first so names
     such as ``gemini-3.8-flash`` or ``gpt-6-luna`` classify as economy rather
     than frontier. Mid markers come next so a generation's workhorse model, such
-    as ``gemini-4-hydrogen``, is not caught by that generation's frontier marker.
+    as ``gemini-4-hydrogen``, is not caught by that generation's frontier marker;
+    its successor, ``gemini-helium``, is listed beside it.
     GPT-6 Astra and Sol match by family, so a point release such as
     ``gpt-6.3-astra`` is frontier without a new marker.
     """
@@ -496,7 +499,7 @@ def infer_model_tier(model_name: str) -> ModelTier:
     economy_markers = ("-mini", "nano", "flash", "haiku-light", "-lite", "lite-", "-luna")
     if any(marker in normalized for marker in economy_markers):
         return ModelTier.ECONOMY
-    mid_markers = ("gemini-4-hydrogen", "gpt-4.1", "claude-haiku", "gemini-2")
+    mid_markers = ("gemini-helium", "gemini-4-hydrogen", "gpt-4.1", "claude-haiku", "gemini-2")
     if any(marker in normalized for marker in mid_markers):
         return ModelTier.MID
     if _GPT6_FRONTIER_FAMILY.search(normalized):
@@ -10598,6 +10601,14 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
     GEMINI_FRONTIER_MODEL: frozenset(
         {"vision", "tools", "long_context", "json", "streaming", "audio"}
     ),
+    # Gemini Helium and Hydrogen: not in the default catalog, listed so that custom
+    # catalogs that add them can route tool, JSON, and image requests to them.
+    GEMINI_EVERYDAY_ID: frozenset(
+        {"vision", "tools", "long_context", "json", "streaming", "audio"}
+    ),
+    GEMINI_SUPERSEDED_EVERYDAY_ID: frozenset(
+        {"vision", "tools", "long_context", "json", "streaming", "audio"}
+    ),
     MOONSHOT_BALANCED_MODEL: frozenset({"tools", "long_context", "json", "streaming", "vision"}),
 }
 
@@ -10626,6 +10637,8 @@ _KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     GEMINI_DEPRECATED_PRO_ID: 1_048_576,
     GEMINI_FLASH_MODEL: 1_048_576,
     GEMINI_FRONTIER_MODEL: 1_048_576,
+    GEMINI_EVERYDAY_ID: 1_048_576,
+    GEMINI_SUPERSEDED_EVERYDAY_ID: 1_048_576,
     MOONSHOT_BALANCED_MODEL: 1_048_576,
 }
 

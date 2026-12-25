@@ -120,16 +120,18 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
         # USD per 1K tokens (input, output): static list prices, verified 2026-11-27
-        # and re-checked 2026-12-06. Announced changes are router.config.PRICE_SCHEDULE
+        # and re-checked 2026-12-24. Announced changes are router.config.PRICE_SCHEDULE
         # entries, applied from their effective instant: Gemini 4 Carbon and Argon
         # rose to (0.004, 0.020) on 2026-12-01, Gemini 3.8 Flash rises to
         # (0.0015, 0.0075) on 2027-01-01. Gemini 4 Argon is deprecated (Google serves
         # it with Carbon from 2026-12-15) and stays priced for catalogs that still
-        # list it. Gemini 4 Carbon and Neon are paid tier only.
+        # list it. Gemini 4 Carbon and Neon are paid tier only. Gemini Helium succeeds
+        # Gemini 4 Hydrogen at the same price; Google still serves both.
         self._costs: dict[str, tuple[float, float]] = {
             "gemini-4-carbon": (0.002, 0.010),
             "gemini-4-argon": (0.002, 0.010),
             "gemini-4-neon": (0.003, 0.015),
+            "gemini-helium": (0.0015, 0.0075),
             "gemini-4-hydrogen": (0.0015, 0.0075),
             "gemini-3.8-flash": (0.00075, 0.00375),
             "gemini-3.5-flash-lite": (0.0003, 0.0025),

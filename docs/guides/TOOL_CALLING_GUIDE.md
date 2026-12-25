@@ -411,8 +411,8 @@ Tool-free requests stay on `POST /v1/chat/completions` unchanged.
 
 ### Gemini (Gemini 4 Carbon, Neon, Hydrogen, Gemini 3.8 Flash)
 
-The deprecated Gemini 4 Argon, for catalogs that still list it, is translated the
-same way.
+Gemini Helium and the deprecated Gemini 4 Argon, for catalogs that list them, are
+translated the same way.
 
 - Tools become `tools: [{"functionDeclarations": [...]}]` with the schema in
   `parametersJsonSchema` (full JSON Schema, so `examples`, `enum`, and nested
@@ -509,7 +509,8 @@ Pro) lists `tools`; `GET /v1/models` shows the same data in
 gate reads `NexusRouter.capability_catalog`, a
 [`ModelCapabilityCatalog`](CAPABILITY_CATALOG_GUIDE.md) seeded with those
 capabilities for every catalog model. When you add your own models to the
-catalog, declare their tool support:
+catalog, declare their tool support (nexus already knows it for `gemini-helium` and
+`gemini-4-hydrogen`):
 
 ```python
 router = NexusRouter(settings, adapter_registry, model_catalog=my_catalog)

@@ -27,10 +27,13 @@ from router.model_ids import GEMINI_PRO_MODEL, OPENAI_BALANCED_MODEL
 from router.schemas import (
     ChatMessage,
     DomainTag,
+    FunctionDefinition,
     LatencyRequirement,
     RouterRequest,
     RoutingStrategyName,
     TaskSignals,
+    ToolConfig,
+    ToolDefinition,
 )
 from router.strategies import (
     LongContextPreferStrategy,
@@ -51,19 +54,25 @@ CURRENT_MODELS = {
     "google": (
         "gemini-4-carbon",
         "gemini-4-neon",
-        "gemini-4-hydrogen",
+        "gemini-helium",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
     ),
     "moonshot": ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
 }
+# A general prompt that no rule-based rule claims, so an explicit model is honored.
+GENERAL_PROMPT = (
+    "Design a multi-region failover strategy for a payments platform: compare "
+    "active-active, active-passive, and pilot-light architectures, analyze cost, "
+    "latency, and consistency trade-offs, and recommend one with a phased rollout plan."
+)
 # Superseded, not deprecated: still served by the provider, so still priced.
 # Gemini 4 Argon is deprecated (2026-12-01) but answered with Gemini 4 Carbon from
 # 2026-12-15 at Carbon's price, so it stays priced for catalogs that still list it.
 SUPERSEDED_MODELS = {
     "openai": ("gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"),
     "anthropic": ("claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"),
-    "google": ("gemini-4-argon",),
+    "google": ("gemini-4-hydrogen", "gemini-4-argon"),
 }
 PRICED_MODELS = [
     (provider, model)
@@ -71,7 +80,8 @@ PRICED_MODELS = [
     for provider, models in models_by_provider.items()
     for model in models
 ]
-# USD per 1M tokens (input, output) verified against provider pricing pages on 2026-12-13.
+# USD per 1M tokens (input, output) verified against provider pricing pages on 2026-12-13;
+# every Google row re-checked, and Gemini Helium added, on 2026-12-24.
 # Gemini 4 Carbon and Argon rose to $4 / $20 on 2026-12-01 (via PRICE_SCHEDULE).
 LIST_PRICES: dict[str, tuple[float, float]] = {
     "gpt-6.3-astra": (8.0, 40.0),
@@ -91,6 +101,7 @@ LIST_PRICES: dict[str, tuple[float, float]] = {
     "gemini-4-carbon": (2.0, 10.0),
     "gemini-4-argon": (2.0, 10.0),
     "gemini-4-neon": (3.0, 15.0),
+    "gemini-helium": (1.50, 7.50),
     "gemini-4-hydrogen": (1.50, 7.50),
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-3.5-flash-lite": (0.30, 2.50),
@@ -173,6 +184,10 @@ async def _captured_payload(
         ("gpt-6.3-astra", ModelTier.FRONTIER),
         ("openai/gpt-6.3-astra", ModelTier.FRONTIER),
         ("gemini-4-neon", ModelTier.FRONTIER),
+        # 2026-12-18: Gemini Helium succeeds Gemini 4 Hydrogen in the same tier and at
+        # the same price. Its id has no "gemini-4" marker, so it needs its own.
+        ("gemini-helium", ModelTier.MID),
+        ("google/gemini-helium", ModelTier.MID),
     ],
 )
 def test_infer_model_tier_classifies_current_lineups(model: str, tier: ModelTier) -> None:
@@ -358,6 +373,61 @@ def test_default_catalog_routes_to_current_models_with_matching_prices() -> None
         assert candidate.estimate_cost(1_000, 1_000) == pytest.approx(expected), model
 
 
+@pytest.mark.parametrize("model", ["gemini-helium", "gemini-4-hydrogen"])
+async def test_opt_in_gemini_workhorses_serve_tool_requests_at_list_price(
+    model: str, tmp_path: Path
+) -> None:
+    """A catalog row is all an operator adds to pin Helium or Hydrogen, tools included.
+
+    Without built-in capabilities the tool gate skipped both models, so a request
+    that named one and offered a tool was answered by another provider's model.
+    """
+    catalog = default_model_catalog()
+    catalog[model] = catalog["gemini-4-neon"].model_copy(
+        update={
+            "model": model,
+            "quality_score": 0.90,
+            "input_cost_per_1k": 0.0015,
+            "output_cost_per_1k": 0.0075,
+        }
+    )
+    adapters: dict[str, BaseProviderAdapter] = {
+        name: MockProviderAdapter(name) for name in ("openai", "anthropic", "moonshot")
+    }
+    adapters["google"] = _adapters()["google"]
+    router = NexusRouter(
+        RouterSettings(
+            audit_log_path=str(tmp_path / "audit.jsonl"),
+            spend_ledger_path=str(tmp_path / "spend.sqlite3"),
+        ),
+        AdapterRegistry(adapters),
+        model_catalog=catalog,
+    )
+    provider_response = MagicMock(status_code=200)
+    provider_response.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+        "usageMetadata": {"promptTokenCount": 10_000, "candidatesTokenCount": 2_000},
+    }
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.post = AsyncMock(return_value=provider_response)
+    tool = ToolDefinition(function=FunctionDefinition(name="get_status"))
+
+    with patch("adapters.google.httpx.AsyncClient", return_value=client):
+        response = await router.complete(
+            RouterRequest(
+                request_id="opt-in",
+                messages=[ChatMessage(content=GENERAL_PROMPT)],
+                requested_model=model,
+                tool_config=ToolConfig(tools=(tool,)),
+            )
+        )
+
+    assert response.model_used == model
+    assert response.cost_usd == pytest.approx((10_000 * 1.50 + 2_000 * 7.50) / 1_000_000)
+
+
 @pytest.mark.parametrize(
     ("strategy_type", "method"),
     [
@@ -411,14 +481,21 @@ def test_deprecation_guard_points_retired_models_at_current_replacements(
 
 @pytest.mark.parametrize(
     "model",
-    ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "claude-fable-5-1", "gemini-3.8-flash"],
+    [
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "claude-fable-5-1",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+    ],
 )
 def test_deprecation_guard_does_not_flag_superseded_models(model: str) -> None:
     """Superseded models the provider still serves stay supported.
 
     GPT-6.2 Astra and GPT-6 Astra (superseded by GPT-6.3 Astra), GPT-6.1 Sol
-    (superseded by GPT-6.2 Sol), Fable 5.1 (superseded by 5.2) and 3.8 Flash
-    (upgradable to Hydrogen).
+    (superseded by GPT-6.2 Sol), Fable 5.1 (superseded by 5.2), Gemini 4 Hydrogen
+    (succeeded by Gemini Helium, no shutdown date) and 3.8 Flash (upgradable to Helium).
     """
     verdict = ModelDeprecationGuard().check(model)
 
