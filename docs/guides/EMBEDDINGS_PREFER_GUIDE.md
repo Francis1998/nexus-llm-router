@@ -5,6 +5,9 @@
 Prefer models that advertise `embeddings` when the request signals need it.
 Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro catalogs.
 
+> To create embeddings, use [`POST /v1/embeddings`](EMBEDDINGS_API_GUIDE.md). This page
+> is about a strategy that picks **chat** models; it never returns vectors.
+
 ## Why
 
 OpenAI Embeddings API and LiteLLM/Portkey embedding-model routing. Gap fill vs LiteLLM/OpenRouter embedding-model preference routing.

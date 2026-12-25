@@ -344,6 +344,7 @@ at steps 1-3 also leave the key's budget and RPM limit untouched):
 | --- | --- | --- | --- | --- |
 | `POST /v1/chat/completions` (incl. `stream`) | Key or master | 403 for a disallowed catalog `model`; routing restricted | Yes | FastAPI `{"detail": "<message>"}`, like every chat error |
 | `POST /v1/responses` (incl. `stream`) | Key or master | Same | Yes | OpenAI `{"error": {...}}` |
+| [`POST /v1/embeddings`](EMBEDDINGS_API_GUIDE.md) | Key or master | 403 for an embedding model not in the key's `models` | Yes | OpenAI |
 | `POST /v1/messages` (incl. `stream`) | Key or master (`x-api-key` or `Authorization`) | Same | Yes | Anthropic `{"type": "error", ...}` (401 `authentication_error`, 402 `billing_error`, 403 `permission_error`, 429 `rate_limit_error`) |
 | `POST /v1/messages/count_tokens` | Key or master | 403 for a disallowed `model` | No | Anthropic |
 | `POST /v1/feedback`, `GET /v1/feedback/summary` | Key or master | - | No | OpenAI |
@@ -430,6 +431,8 @@ current window. Use `1mo` rather than `30d` for calendar months.
 - `GET /v1/models` lists only the allowed models, and `GET /v1/models/{id}`
   answers 404 for the others, so model pickers in client apps show the right
   list.
+- Allowlists may name chat and embedding models. A key limited to embedding models
+  gets 403 `no_eligible_model` on the chat endpoints.
 - Allowlists are validated against the catalog when you create or update a
   key. If a later deployment drops every model of a key from the catalog,
   its requests get 403 `no_eligible_model` until you update it.
