@@ -167,6 +167,26 @@ def _error(response: httpx.Response) -> tuple[int, str, str | None]:
     return response.status_code, error["code"], error["param"]
 
 
+@pytest.mark.parametrize(
+    ("input_value", "field"),
+    [("private \ud83d", "input"), (["valid", "private \ud83d"], "input[1]")],
+)
+def test_invalid_unicode_is_rejected_before_provider(
+    gateway: Callable[..., Gateway], input_value: object, field: str
+) -> None:
+    instance = gateway()
+    response = instance.client.post(
+        "/v1/embeddings",
+        content=json.dumps({"model": SMALL, "input": input_value}),
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == field
+    assert "private" not in response.text
+    assert instance.adapters["openai"].calls == []
+
+
 def test_response_has_the_openai_shape_in_float_and_base64(gateway: Callable[..., Gateway]) -> None:
     """Both encodings carry the same vectors; base64 is packed little-endian float32."""
     gw = gateway()

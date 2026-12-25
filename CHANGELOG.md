@@ -32,6 +32,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Complete user guide (`docs/guides/PROMPT_REGISTRY_GUIDE.md`), reproducible demo script (`scripts/prompt_registry_demo.py`), and recorded animated GIF (`assets/demo/prompt-registry.gif`).
 
 ### Fixed
+- Text holding half of a surrogate pair (`"\ud83d"`, a string cut in the middle of an emoji) no longer takes the gateway down or hides spend. It cannot be encoded as UTF-8, so in a message every provider call failed before it was sent and counted against the provider: three such requests from one caller opened every circuit, and all callers got 503. In `user`, the provider answered but the spend-ledger write failed, so a virtual key could stream whole answers while its spend stayed at $0. In virtual-key `metadata`, the key was created but its secret was lost to a 500, and listing keys failed from then on. These endpoints now answer 400 before routing or storing anything, and the escape inside JSON-encoded tool arguments or results reaches Anthropic and Gemini as U+FFFD (see SAFETY.md).
 - `GoogleGeminiAdapter` now counts `usageMetadata.toolUsePromptTokenCount` in `input_tokens` (and bills it at the input token rate) when Gemini returns internal tool-use or grounding prompt tokens, preventing under-reported prompt usage and under-billed spend-ledger / virtual-key budget totals while guarding against double-counting when `totalTokenCount` already accounts for them inside `promptTokenCount`.
 
 ### Changed

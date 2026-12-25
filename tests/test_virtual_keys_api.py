@@ -180,6 +180,34 @@ def test_admin_api_refuses_virtual_keys_with_403(gateway: Callable[..., Gateway]
         assert _error(response) == ("permission_error", "permission_denied")
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", "/v1/keys", {"metadata": {"owner": "\ud83d"}}),
+        ("PUT", "/v1/prompts/p/labels/production", {"version": 1, "\ud83d": 1}),
+        (
+            "POST",
+            "/v1/spend",
+            {"request_id": "r", "tenant": "\ud83d", "provider": "p", "model": "m", "cost_usd": 1},
+        ),
+    ],
+)
+def test_admin_writes_refuse_text_that_cannot_be_read_back(
+    gateway: Callable[..., Gateway], method: str, path: str, body: dict[str, Any]
+) -> None:
+    """A key with a lone surrogate in ``metadata`` was stored, then broke every listing."""
+    gw = gateway()
+    client = TestClient(main.app, raise_server_exceptions=False)
+    headers = MASTER | {"content-type": "application/json"}
+
+    refused = client.request(method, path, content=json.dumps(body), headers=headers)
+
+    assert client.get("/v1/keys", headers=MASTER).status_code == 200
+    assert refused.status_code == 400, refused.text
+    assert _error(refused) == ("invalid_request_error", "invalid_value")
+    assert gw.ledger.summary().request_count == 0
+
+
 def test_admin_api_checks_credentials_before_the_body(gateway: Callable[..., Gateway]) -> None:
     """An unauthenticated caller learns nothing from body validation errors."""
     gw = gateway()
@@ -635,6 +663,38 @@ def test_an_exhausted_window_budget_is_402(
     else:
         assert _error(response) == shape
     assert gw.calls == []
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+    ids=["chat", "responses"],
+)
+def test_an_end_user_id_that_cannot_be_stored_never_hides_spend(
+    gateway: Callable[..., Gateway], path: str, body: dict[str, Any]
+) -> None:
+    """Every provider call a budgeted key makes must be in the ledger its budget reads.
+
+    A lone surrogate in ``user`` made the SQLite write fail after the answer had been
+    streamed, so the key read whole answers and its spend stayed at $0.
+    """
+    gw = gateway()
+    headers = _bearer(gw.create_key(max_budget_usd=1)["key"])
+
+    response = gw.client.post(
+        path,
+        content=json.dumps(body | {"stream": True, "user": "\ud800"}),
+        headers=headers | {"content-type": "application/json"},
+    )
+
+    spend = gw.client.get("/v1/key/info", headers=headers).json()["spend"]
+    assert spend["request_count"] == len(gw.calls)
+    assert response.status_code == 400, response.text
+    assert _error(response) == ("invalid_request_error", "invalid_value")
+    assert response.json()["error"]["param"] == "user"
 
 
 def test_the_forecast_refuses_a_request_the_remaining_budget_cannot_cover(

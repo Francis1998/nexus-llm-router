@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from api.errors import GatewayError
+from api.unicode_text import UnicodeRequest
 from router.prompt_registry import (
     LABEL_PATTERN,
     MAX_PROMPT_TAGS,
@@ -50,7 +51,7 @@ class TemplateMessageInput(BaseModel):
     content: str = Field(min_length=1)
 
 
-class _PromptVersionFields(BaseModel):
+class _PromptVersionFields(UnicodeRequest):
     """Fields shared between initial prompt creation and new version publication."""
 
     model_config = ConfigDict(extra="forbid")
@@ -78,7 +79,7 @@ class PromptVersionCreateRequest(_PromptVersionFields):
     """``POST /v1/prompts/{prompt_id}/versions`` body: publishes ``v(N+1)``."""
 
 
-class PromptLabelSetRequest(BaseModel):
+class PromptLabelSetRequest(UnicodeRequest):
     """``PUT /v1/prompts/{prompt_id}/labels/{label}`` body."""
 
     model_config = ConfigDict(extra="forbid")
@@ -86,7 +87,7 @@ class PromptLabelSetRequest(BaseModel):
     version: StrictInt = Field(ge=1)
 
 
-class PromptRenderRequest(BaseModel):
+class PromptRenderRequest(UnicodeRequest):
     """``POST /v1/prompts/{prompt_id}/render`` body (dry-run preview)."""
 
     model_config = ConfigDict(extra="forbid")
