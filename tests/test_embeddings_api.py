@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import math
+import sqlite3
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -141,12 +142,16 @@ def gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Ga
 def provider_http(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[httpx.Request]]:
     """Answer the real adapters' HTTP calls in-process; returns the captured requests."""
 
-    def install(status_code: int = 200, **body: object) -> list[httpx.Request]:
+    def install(
+        status_code: int = 200, *, content: bytes | None = None, **body: object
+    ) -> list[httpx.Request]:
         requests: list[httpx.Request] = []
         real_client = httpx.AsyncClient
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
+            if content is not None:
+                return httpx.Response(status_code, content=content)
             return httpx.Response(status_code, json=body)
 
         monkeypatch.setattr(
@@ -160,6 +165,10 @@ def provider_http(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[httpx.R
 
 def _answer(*vectors: tuple[int, tuple[float, ...]], tokens: int | None = 7) -> ProviderEmbeddings:
     return ProviderEmbeddings(tuple(IndexedVector(*vector) for vector in vectors), tokens)
+
+
+def _vector(*values: object, index: int = 0) -> dict[str, object]:
+    return {"object": "embedding", "index": index, "embedding": list(values)}
 
 
 def _error(response: httpx.Response) -> tuple[int, str, str | None]:
@@ -320,6 +329,166 @@ def test_mismatched_provider_answer_is_refused_but_billed_once(
     summary = gw.ledger.summary()
     assert (summary.request_count, summary.total_cost_usd) == (1, pytest.approx(7 * 0.02 / 1e6))
     assert gw.audit_lines()[0]["state"] == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("answer", "tokens"),
+    [
+        ({"data": [_vector(10**310, 0.0)], "usage": {"prompt_tokens": 7}}, 7),
+        ({"data": [_vector(1.0, 0.0), _vector(1.0, 0.0)], "usage": {"prompt_tokens": -7}}, 3),
+        ({"data": [], "usage": {"prompt_tokens": 10**400}}, 3),
+        ({"content": b'{"data":[{"index":0,"embedding":[0.123456789,\xff'}, 3),
+        ({"content": b"<html>0.123456789</html>"}, 3),
+    ],
+    ids=["integer over float range", "negative usage", "huge usage", "not UTF-8", "not JSON"],
+)
+def test_unreadable_provider_answer_is_billed_and_never_logged(
+    gateway: Callable[..., Gateway],
+    provider_http: Callable[..., list[httpx.Request]],
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    answer: dict[str, Any],
+    tokens: int,
+) -> None:
+    """A success status means the provider charged, whatever the body holds."""
+    requests = provider_http(**answer)
+    gw = gateway({"openai": OpenAIAdapter("sk-test", 5.0)})
+
+    response = gw.embed(dimensions=2)
+
+    assert _error(response) == (502, "invalid_provider_response", None)
+    assert len(requests) == 1
+    assert gw.ledger.summary().total_cost_usd == pytest.approx(tokens * 0.02 / 1e6)
+    (line,) = gw.audit_lines()
+    assert (line["state"], line["input_tokens"]) == ("FAILED", tokens)
+    assert line["usage_estimated"] is (tokens != 7)
+    assert "0.123456789" not in caplog.text + "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize(
+    ("requested", "reported", "status_code"),
+    [
+        (SMALL, SMALL, 200),
+        (SMALL, None, 200),
+        (SMALL, f"openai/{SMALL}", 200),
+        (SMALL, f"{SMALL}-2024-01-25", 200),
+        ("text-embedding-ada-002", "text-embedding-ada-002-v2", 200),
+        (SMALL, "text-embedding-3-large", 502),
+        (SMALL, f"{SMALL}-experimental", 502),
+        (SMALL, "sample patient note", 502),
+        (SMALL, 3, 502),
+    ],
+)
+def test_vectors_of_another_model_are_refused(
+    gateway: Callable[..., Gateway],
+    provider_http: Callable[..., list[httpx.Request]],
+    requested: str,
+    reported: object,
+    status_code: int,
+) -> None:
+    """A dated, versioned, or prefixed name of the same model is not a conflict."""
+    dimensions = EMBEDDING_MODELS[requested].default_dimensions
+    provider_http(
+        data=[_vector(*[0.0] * dimensions)], model=reported, usage={"prompt_tokens": 1_000_000}
+    )
+    gw = gateway({"openai": OpenAIAdapter("sk-test", 5.0)})
+
+    response = gw.embed(model=requested, dimensions=None)
+
+    assert response.status_code == status_code, response.text
+    assert "patient" not in response.text
+    # The provider charges for the model it says it ran.
+    ran = reported if reported in EMBEDDING_MODELS else requested
+    assert gw.ledger.summary().by_model == {
+        ran: pytest.approx(EMBEDDING_MODELS[str(ran)].input_cost_per_1m)
+    }
+
+
+def test_billed_failure_is_replayed_instead_of_paid_again(gateway: Callable[..., Gateway]) -> None:
+    """The OpenAI SDKs repeat a 502 by themselves unless ``x-should-retry`` says no."""
+    gw = gateway()
+    openai = gw.adapters["openai"]
+    openai.outcomes = [_answer((0, (1.0,)))] * 3
+    headers = {"Idempotency-Key": "batch-1"}
+
+    responses = [gw.embed(headers=headers) for _ in range(3)]
+
+    assert [_error(response)[:2] for response in responses] == [
+        (502, "invalid_provider_response")
+    ] * 3
+    assert {response.headers["x-should-retry"] for response in responses} == {"false"}
+    assert len(openai.calls) == gw.ledger.summary().request_count == 1
+
+
+def test_recording_failure_is_replayed_and_unbilled_failure_is_not(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = gateway()
+    openai = gw.adapters["openai"]
+
+    openai.outcomes = [ProviderError("down", status_code=503)] * 2
+    failed = gw.embed(headers={"Idempotency-Key": "unbilled"})
+    assert failed.status_code == 503
+    assert "x-should-retry" not in failed.headers
+    assert gw.embed(headers={"Idempotency-Key": "unbilled"}).status_code == 200
+
+    def broken(*args: object) -> None:
+        raise RuntimeError("bug")
+
+    calls = len(openai.calls)
+    monkeypatch.setattr(gw.router, "_settle_spend", broken)
+    billed = [gw.embed(headers={"Idempotency-Key": "billed"}) for _ in range(2)]
+    assert [_error(response)[1] for response in billed] == ["response_recording_failed"] * 2
+    assert {response.headers["x-should-retry"] for response in billed} == {"false"}
+    assert len(openai.calls) == calls + 1
+
+
+def test_answer_survives_a_failing_idempotency_store(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The vectors are paid for, so a full disk must not turn them into an error."""
+    gw = gateway()
+
+    def full_disk(*args: object, **kwargs: object) -> bool:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(main.get_gateway_guards(), "complete_idempotency", full_disk)
+
+    assert gw.embed(headers={"Idempotency-Key": "batch-1"}).status_code == 200
+
+
+def test_half_a_surrogate_pair_is_refused_before_dispatch(
+    gateway: Callable[..., Gateway], provider_http: Callable[..., list[httpx.Request]]
+) -> None:
+    requests = provider_http()
+    gw = gateway({"openai": OpenAIAdapter("sk-test", 5.0)})
+    body = json.dumps({"model": SMALL, "input": ["sample patient note", "\ud800"]})
+
+    headers = {"Content-Type": "application/json"}
+    response = gw.client.post("/v1/embeddings", content=body, headers=headers)
+
+    assert _error(response) == (400, "invalid_value", "input[1]")
+    assert requests == []
+    assert gw.router.provider_routable("openai/embeddings")
+
+
+def test_failure_log_names_the_error_but_not_its_content(
+    gateway: Callable[..., Gateway],
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exceptions such as ``UnicodeDecodeError`` carry the text or answer they failed on."""
+    gw = gateway(embedding_max_attempts=1)
+    gw.adapters["openai"].outcomes = [
+        UnicodeDecodeError("utf-8", b"sample patient note \xff", 20, 21, "invalid start byte"),
+        ProviderError("sample patient note", status_code=503),
+    ]
+
+    assert [gw.embed().status_code for _ in range(2)] == [503, 503]
+
+    logged = caplog.text + "".join(capsys.readouterr())
+    assert "patient" not in logged
+    assert "UnicodeDecodeError" in logged and "ProviderError (HTTP 503)" in logged
 
 
 @pytest.mark.parametrize(
@@ -495,6 +664,14 @@ def test_chat_never_uses_an_embedding_model(gateway: Callable[..., Gateway]) -> 
     assert _error(refused) == (400, "model_not_supported", "model")
     chat = gw.client.post("/v1/chat/completions", json=CHAT | {"model": SMALL})
     assert chat.status_code == 400
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        body = {"model": SMALL, "messages": CHAT["messages"]}
+        body |= {"max_tokens": 16} if path == "/v1/messages" else {}
+        message = gw.client.post(path, json=body)
+        assert (message.status_code, message.json()["error"]["type"]) == (
+            400,
+            "invalid_request_error",
+        ), path
 
     async def served_models() -> set[str]:
         used = set()

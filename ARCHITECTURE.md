@@ -255,7 +255,8 @@ POST /v1/embeddings
        budget checks -> embeddings circuit -> adapter.embed under the request timeout
        transient failure: wait, then the same model again                -> 503
   -> spend settled (_settle_spend, shared with chat)
-  -> ordered_vectors: one finite vector of the right length per input    -> 502
+  -> is_same_model, ordered_vectors: the requested model, and one finite vector
+     of the right length per input                                       -> 502
   -> audit line (record_type=embedding: counts and a SHA-256, no texts)
 ```
 
@@ -263,7 +264,9 @@ POST /v1/embeddings
 They are not in the chat catalog, so strategies, fallback chains, and model groups
 never see them. Embedding calls add to the shared spend windows but not to the
 latency and success statistics that rank chat providers, and they have their own
-circuit per provider (`openai/embeddings`). `src/adapters/embeddings.py` translates
+circuit per provider (`openai/embeddings`). Failures the provider charged for
+(`BILLED_ERRORS`) keep their `Idempotency-Key`, so a repeat replays the error; other
+failures release it. `src/adapters/embeddings.py` translates
 the OpenAI and Google request and response formats; an adapter without embedding
 models inherits an `embed` that raises. See the
 [embeddings guide](docs/guides/EMBEDDINGS_API_GUIDE.md).

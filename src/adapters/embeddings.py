@@ -1,7 +1,9 @@
 """Request bodies and response parsing for the providers' embeddings endpoints.
 
-Parsing never repairs an answer: a missing index becomes ``-1`` and a malformed
-vector an empty one, which ``router.embeddings.ordered_vectors`` then refuses.
+Parsing never repairs an answer and never raises: a missing index becomes ``-1``
+and a malformed vector an empty one, which ``router.embeddings.ordered_vectors``
+then refuses. A success status means the provider charged for the call, so even an
+unreadable body has to reach the code that records spend.
 """
 
 import math
@@ -20,6 +22,12 @@ OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings"
 _NORMALIZED_ONLY_AT = {"gemini-embedding-001": 3072}
 
 _TRANSIENT_STATUS_CODES = frozenset({408, 409, 429})
+
+# Far above any request the providers accept; a larger count is not a token count.
+_MAX_REPORTED_TOKENS = 2**31 - 1
+
+UNREADABLE_ANSWER = ProviderEmbeddings(vectors=(), input_tokens=None)
+"""Stands for a success response whose body could not be parsed."""
 
 
 def is_transient(error: Exception) -> bool:
@@ -58,7 +66,9 @@ def parse_openai(body: JsonObject) -> ProviderEmbeddings:
             )
         )
     return ProviderEmbeddings(
-        vectors=tuple(vectors), input_tokens=nested_int(body, ["usage", "prompt_tokens"]) or None
+        vectors=tuple(vectors),
+        input_tokens=_reported_tokens(body, ["usage", "prompt_tokens"]),
+        reported_model=_reported_model(body),
     )
 
 
@@ -103,8 +113,26 @@ def parse_google(model: str, body: JsonObject) -> ProviderEmbeddings:
         vectors.append(IndexedVector(index=index, values=values))
     return ProviderEmbeddings(
         vectors=tuple(vectors),
-        input_tokens=nested_int(body, ["usageMetadata", "promptTokenCount"]) or None,
+        input_tokens=_reported_tokens(body, ["usageMetadata", "promptTokenCount"]),
+        reported_model=_reported_model(body),
     )
+
+
+def _reported_model(body: JsonObject) -> str | None:
+    """Return the model the provider names, ``None`` without one, ``""`` for a malformed name."""
+    model = body.get("model")
+    if model is None:
+        return None
+    return model if isinstance(model, str) else ""
+
+
+def _reported_tokens(body: JsonObject, path: list[str]) -> int | None:
+    """Return the provider's token count, or ``None`` when it cannot be a real one."""
+    try:
+        tokens = nested_int(body, path)
+    except ValueError:
+        return None
+    return tokens if 0 < tokens <= _MAX_REPORTED_TOKENS else None
 
 
 def _floats(values: object) -> tuple[float, ...]:
@@ -113,7 +141,10 @@ def _floats(values: object) -> tuple[float, ...]:
         return ()
     if not all(isinstance(value, int | float) and not isinstance(value, bool) for value in values):
         return ()
-    return tuple(map(float, values))
+    try:
+        return tuple(map(float, values))
+    except OverflowError:  # an integer beyond the float range
+        return ()
 
 
 def _unit_length(values: tuple[float, ...]) -> tuple[float, ...]:

@@ -19,6 +19,8 @@ from safety.budget import BudgetExceededError
 from safety.rate_limiter import RateLimitExceededError
 
 ROUTING_ERRORS = (RateLimitExceededError, BudgetExceededError, RoutingFailedError)
+# The provider answered, so it charged: the same request again would be paid twice.
+BILLED_ERRORS = (InvalidEmbeddingsError, ResponseRecordingError)
 TOOL_CALLING_UNSUPPORTED = "tool_calling_unsupported"
 """Error code when no model the strategy chose can call tools (HTTP 400)."""
 

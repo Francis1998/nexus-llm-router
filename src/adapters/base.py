@@ -39,11 +39,13 @@ class ProviderEmbeddings:
     """A provider's answer to an embeddings call, before the router checks it.
 
     ``vectors`` keep the provider's order. ``input_tokens`` is ``None`` when the
-    provider reported no usage.
+    provider reported no usable count, and ``reported_model`` when it did not say
+    which model ran.
     """
 
     vectors: tuple[IndexedVector, ...]
     input_tokens: int | None
+    reported_model: str | None = None
 
 
 class BaseProviderAdapter(ABC):

@@ -89,7 +89,7 @@ menus from that list. OpenRouter uses the
 | Field | Rules |
 | --- | --- |
 | `model` | Required. One of the models above. There is no default and no `auto`. |
-| `input` | Required. A non-empty string, or 1 to 2,048 non-empty strings. |
+| `input` | Required. A non-empty string, or 1 to 2,048 non-empty strings. Text with half of an emoji's surrogate pair, such as `"\ud83d"`, is a 400 because it cannot be sent as UTF-8. |
 | `dimensions` | Optional vector length within the model's range. |
 | `encoding_format` | `float` (default, JSON numbers) or `base64` (packed little-endian 32-bit floats, which the OpenAI Python SDK requests and decodes by itself). |
 | `user` | Optional end-user id. Spend is recorded under it, as on chat. It is not sent to the provider. |
@@ -122,8 +122,8 @@ The `curl` request above returns:
 reported no token count; the gateway then bills about four characters per token.
 
 `X-Tenant-Id` and `Idempotency-Key` work as on chat. A repeated idempotency key
-replays the stored vectors only when the body is the same; with another body it is
-a new request. `X-Router-Strategy` is ignored, because there is nothing to route.
+replays the stored answer only when the body is the same; with another body it is
+a new request. The stored answer includes the vectors. `X-Router-Strategy` is ignored, because there is nothing to route.
 
 ## Why the gateway never switches the model
 
@@ -153,9 +153,20 @@ to it.
 
 The gateway returns vectors only if there is exactly one per input, each has the
 expected length, and every value is a finite number. Vectors that arrive out of
-order are sorted by `index`. Anything else is a 502 `invalid_provider_response`.
-The provider charges for such an answer, so its cost is still recorded, and the
-call is not repeated.
+order are sorted by `index`. If the provider names the model that ran, it must be
+the one you asked for; a path, version, or date around the same id, such as
+`text-embedding-ada-002-v2`, is accepted. OpenAI's answers name the model. The
+Google reference shows no such field, so a missing name is accepted.
+
+Anything else is a 502 `invalid_provider_response`, including a success answer that
+cannot be read. The provider charges for it, so:
+
+- Its cost is recorded, from the provider's token count or the gateway's estimate.
+  If the provider says another model of this list ran, that model's price is used.
+- The gateway does not repeat the call, and the header `x-should-retry: false` tells
+  the OpenAI SDKs not to repeat it either.
+- With an `Idempotency-Key`, sending the request again returns the same error
+  without a new call. After a failure that was not charged, the key can be used again.
 
 Two Google details are handled for you:
 
@@ -176,9 +187,9 @@ documents. Add these prefixes yourself; the gateway does not change your text.
 | Control | On `/v1/embeddings` |
 | --- | --- |
 | [Virtual keys](VIRTUAL_KEYS_GUIDE.md) | Same authentication, budget (402), requests per minute (429), and expiry. Put embedding model ids in the key's `models`. A key **without** a `models` list can use every embedding model. |
-| Budget check before the call | Estimated from the text length (about four characters per token). |
+| Budget check before the call | Estimated from the text length (about four characters per token). Spend is not reserved, so requests that run at the same time on one key can together exceed its budget, as on chat. |
 | Spend ledger, `GET /v1/spend`, budget alerts | Settled cost by key, user, and model. |
-| Audit log | One line with `"record_type": "embedding"`: model, number of texts, tokens, cost, attempts, and a SHA-256 of the texts. No texts and no vectors. |
+| Audit log and logs | One audit line with `"record_type": "embedding"`: requested and billed model, number of texts, tokens, cost, attempts, and a SHA-256 of the texts. Failed calls are logged by error class and HTTP status only. No texts and no vectors. |
 | Personal data scrubbing | `NEXUS_ENABLE_PII_SCRUBBING=true` replaces emails and phone numbers before the call. This changes the vectors, so use one setting for documents and queries. |
 | Timeout | `REQUEST_TIMEOUT_SECONDS` for each attempt. |
 | Circuit breaker | Separate for each provider's embeddings, so an embeddings outage does not block chat. |
@@ -210,7 +221,8 @@ Errors use OpenAI's `{"error": {"message", "type", "param", "code"}}` format.
 | 403 | `model_not_allowed` | The key may not use this model. |
 | 404 | `model_not_found` | Not an embedding model of this gateway. |
 | 429 | `rate_limit_exceeded` | Gateway, tenant, or key rate limit. |
-| 502 | `invalid_provider_response` | The provider's vectors do not match the request. |
+| 500 | `response_recording_failed` | The provider answered, but the gateway could not record it. Not repeated, like the 502. |
+| 502 | `invalid_provider_response` | The provider's answer does not match the request. |
 | 503 | `routing_failed` | Every attempt failed, or the circuit is open. |
 
 ## How other gateways do it
@@ -235,10 +247,13 @@ under the same keys, budgets, and audit log as its chat traffic.
 - Google does not document a maximum batch size. If it refuses a large batch, you
   get its 400; send fewer texts.
 - The Batch APIs, which cost half as much, are not used.
-- Prefer `base64` for large batches. For the largest request (2,048 vectors of 1536
-  numbers) the response is about 65 MB as JSON numbers and 17 MB as `base64`, and
-  building it took 0.6 s and 0.05 s on a laptop. Other requests to the same process
-  wait during that time.
+- Responses can be large. The largest one (2,048 vectors of 3072 numbers) is about
+  34 MB with `base64` and 131 MB as JSON numbers; one such vector takes 16 KB in
+  `base64`. Building it took 0.1 s and 1.3 s on a laptop, and other requests to the
+  same process wait during that time. A proxy in front of the gateway may refuse or
+  cut off bodies of this size, so check its limits. To stay small, use `base64`,
+  fewer texts per request, or shorter vectors. An `Idempotency-Key` also stores the
+  whole response in SQLite for 24 hours by default.
 
 ## How this demo was recorded
 

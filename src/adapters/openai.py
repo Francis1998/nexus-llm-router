@@ -11,8 +11,20 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
-from adapters.embeddings import OPENAI_EMBEDDINGS_URL, openai_payload, parse_openai
-from adapters.http_utils import JsonObject, finish_reason, json_object, message_text, nested_int
+from adapters.embeddings import (
+    OPENAI_EMBEDDINGS_URL,
+    UNREADABLE_ANSWER,
+    openai_payload,
+    parse_openai,
+)
+from adapters.http_utils import (
+    JsonObject,
+    UnreadableResponseError,
+    finish_reason,
+    json_object,
+    message_text,
+    nested_int,
+)
 from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
 from router.config import list_rates
 from router.model_ids import GPT6_LONG_PROMPT_THRESHOLD_TOKENS
@@ -128,7 +140,11 @@ class OpenAIAdapter(BaseProviderAdapter):
         if not self._api_key:
             raise ProviderError("OPENAI_API_KEY is not configured")
         payload = openai_payload(model, texts, dimensions)
-        return parse_openai(await self._post(OPENAI_EMBEDDINGS_URL, payload))
+        try:
+            body = await self._post(OPENAI_EMBEDDINGS_URL, payload)
+        except UnreadableResponseError:
+            return UNREADABLE_ANSWER
+        return parse_openai(body)
 
     async def _post(self, url: str, payload: dict[str, object]) -> JsonObject:
         """POST ``payload`` to an OpenAI endpoint and return the JSON body."""

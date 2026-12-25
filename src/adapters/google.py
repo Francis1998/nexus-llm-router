@@ -8,8 +8,8 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
-from adapters.embeddings import google_payload, google_url, parse_google
-from adapters.http_utils import JsonObject, json_object, nested_int
+from adapters.embeddings import UNREADABLE_ANSWER, google_payload, google_url, parse_google
+from adapters.http_utils import JsonObject, UnreadableResponseError, json_object, nested_int
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
     arguments_object,
@@ -182,7 +182,11 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         if not self._api_key:
             raise ProviderError("GOOGLE_API_KEY is not configured")
         payload = google_payload(model, texts, dimensions)
-        return parse_google(model, await self._post(google_url(model), payload, self._api_key))
+        try:
+            body = await self._post(google_url(model), payload, self._api_key)
+        except UnreadableResponseError:
+            return UNREADABLE_ANSWER
+        return parse_google(model, body)
 
     async def _post(self, url: str, payload: JsonObject, api_key: str) -> JsonObject:
         """POST ``payload`` to a Gemini API endpoint and return the JSON body."""

@@ -1,6 +1,7 @@
 """FastAPI application for Nexus LLM Router."""
 
 import json
+import sqlite3
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from api.alerts import ALERTS_TEST_PATH, KEY_ALERTS_PATH, AlertAdmin, AlertEvent
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
 from api.embeddings import EMBEDDINGS_PATH
 from api.errors import (
+    BILLED_ERRORS,
     ROUTING_ERRORS,
     GatewayError,
     anthropic_error_body,
@@ -584,15 +586,8 @@ def _admit_caller(
         The admitted caller.
     """
     embedding_catalog = get_router().embedding_catalog
-    if model in embedding_catalog and not embeddings:
-        _key_access(request)
-        raise GatewayError(
-            status.HTTP_400_BAD_REQUEST,
-            f"{model} is an embedding model and cannot answer chat requests; "
-            f"use POST {EMBEDDINGS_PATH}.",
-            code="model_not_supported",
-            param="model",
-        )
+    if not embeddings:
+        _refuse_embedding_model(request, model)
     key_limits: KeyLimits | None = None
     if _virtual_keys_enforced():
         access = get_key_gate(embedding_catalog if embeddings else None).admit(
@@ -635,6 +630,20 @@ def _admit_caller(
                 code="rate_limit_exceeded",
             ) from exception
     return caller
+
+
+def _refuse_embedding_model(request: Request, model: str | None) -> None:
+    """Raise a 400 when a chat endpoint is asked for an embedding model."""
+    if model not in get_router().embedding_catalog:
+        return
+    _key_access(request)  # An unauthenticated caller only ever sees the 401.
+    raise GatewayError(
+        status.HTTP_400_BAD_REQUEST,
+        f"{model} is an embedding model and cannot answer chat requests; "
+        f"use POST {EMBEDDINGS_PATH}.",
+        code="model_not_supported",
+        param="model",
+    )
 
 
 def _key_access(request: Request, *, model: str | None = None) -> keys_api.KeyAccess | None:
@@ -1300,10 +1309,9 @@ async def _create_embeddings(
             caller,
         )
         if isinstance(claim, IdempotencyRecord):
-            return JSONResponse(
-                content=json.loads(claim.response_json), status_code=claim.status_code
-            )
+            return _billed_embeddings_response(claim.status_code, json.loads(claim.response_json))
         reservation = claim
+    status_code = status.HTTP_200_OK
     try:
         result = await router.embed(
             EmbeddingRequest(
@@ -1320,15 +1328,31 @@ async def _create_embeddings(
             )
         )
         body = embeddings_api.render(result, payload.encoding_format)
-        if reservation is not None:
-            guards.complete_idempotency(reservation, json.dumps(body))
+    except BILLED_ERRORS as exception:
+        error = routing_error(exception)
+        status_code, body = error.status_code, {**error.to_openai_body()}
     except BaseException as exception:
         if reservation is not None:
             guards.release_idempotency(reservation)
         if isinstance(exception, ROUTING_ERRORS):
             raise routing_error(exception) from exception
         raise
-    return JSONResponse(content=body)
+    if reservation is not None:
+        try:
+            guards.complete_idempotency(reservation, json.dumps(body), status_code)
+        except (sqlite3.Error, OSError) as write_error:
+            # The provider charged for this answer: return it even if it cannot be replayed.
+            _logger.warning("idempotency_write_failed", error=str(write_error))
+    return _billed_embeddings_response(status_code, body)
+
+
+def _billed_embeddings_response(status_code: int, body: dict[str, object]) -> JSONResponse:
+    """Return an answer the provider charged for; a failed one asks SDKs not to repeat it.
+
+    The OpenAI SDKs retry 5xx responses by themselves unless ``x-should-retry`` is ``false``.
+    """
+    headers = None if status_code < 400 else {"x-should-retry": "false"}
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1581,6 +1605,7 @@ async def count_message_tokens(
         tools = anthropic_tools.tool_config(payload)
         messages = anthropic_messages.to_router_messages(payload, tools)
         model = _messages_model(payload.model)
+        _refuse_embedding_model(request, model)
         if _key_access(request, model=model) is None:
             _anthropic_api_key_id(request)
             keys_api.admit_model_group(get_settings(), model)

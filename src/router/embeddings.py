@@ -8,8 +8,9 @@ or in ``NexusRouter.embed`` ever replaces the model a caller named.
 
 import hashlib
 import json
+import re
 from array import array
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from types import MappingProxyType
@@ -139,10 +140,9 @@ class EmbeddingRequest(RouterRequest):
         return self.dimensions or self.embedding_model.default_dimensions
 
 
-class EmbeddingResult(BaseModel):
+@dataclass(frozen=True, slots=True)
+class EmbeddingResult:
     """Vectors in input order, plus what the request used and cost."""
-
-    model_config = ConfigDict(frozen=True)
 
     request_id: str
     model: str
@@ -178,6 +178,35 @@ def billed_usage(answer: ProviderEmbeddings, texts: Sequence[str]) -> EmbeddingU
 def texts_digest(texts: Sequence[str]) -> str:
     """Return the SHA-256 of the ordered texts, which the audit log keeps instead of them."""
     return hashlib.sha256(json.dumps(list(texts)).encode("utf-8")).hexdigest()
+
+
+# What a provider may add to the id of the same model: a version (OpenAI has answered
+# ``text-embedding-ada-002-v2``) or a snapshot date, as in its other model ids.
+_SAME_MODEL_SUFFIX = re.compile(r"-(?:v\d{1,3}|\d{3}|\d{8}|\d{4}-\d{2}-\d{2})")
+
+
+def is_same_model(reported: str | None, model: str) -> bool:
+    """Return whether a provider's answer comes from ``model``.
+
+    A provider that names no model is trusted. A path before the id
+    (``openai/``, ``models/``) and a version or date after it are accepted.
+    """
+    if reported is None:
+        return True
+    name = reported.rpartition("/")[2]
+    if name == model:
+        return True
+    return name.startswith(model) and _SAME_MODEL_SUFFIX.fullmatch(name[len(model) :]) is not None
+
+
+def billed_model(
+    reported: str | None, model: EmbeddingModel, catalog: Mapping[str, EmbeddingModel]
+) -> EmbeddingModel:
+    """Return the model whose price applies: the one the provider says it ran, if known."""
+    if is_same_model(reported, model.model):
+        return model
+    ran = catalog.get((reported or "").rpartition("/")[2])
+    return ran if ran is not None and ran.provider == model.provider else model
 
 
 def ordered_vectors(

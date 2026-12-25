@@ -36,9 +36,11 @@ from router.embeddings import (
     EmbeddingModel,
     EmbeddingRequest,
     EmbeddingResult,
+    billed_model,
     billed_usage,
     embedding_circuit,
     estimate_embedding_tokens,
+    is_same_model,
     ordered_vectors,
     texts_digest,
 )
@@ -1068,7 +1070,7 @@ class NexusRouter:
                 if rejection is not None:
                     raise rejection from exception
                 attempt_errors.append(exception)
-                self._record_embedding_failure(request, repr(exception))
+                self._record_embedding_failure(request, self._error_kind(exception))
                 if attempt == self._settings.embedding_max_attempts or not is_transient(exception):
                     break
                 state_machine.transition(RequestState.FALLBACK)
@@ -1087,6 +1089,17 @@ class NexusRouter:
 
         state_machine.transition(RequestState.FAILED)
         raise self._request_failure(request, attempt_errors)
+
+    @staticmethod
+    def _error_kind(exception: Exception) -> str:
+        """Name an error for the log without its message.
+
+        Encoding and decoding errors carry the whole text or provider answer they
+        failed on, so neither ``str`` nor ``repr`` of an exception is safe to log.
+        """
+        name = type(exception).__name__
+        status_code = exception.status_code if isinstance(exception, ProviderError) else None
+        return name if status_code is None else f"{name} (HTTP {status_code})"
 
     def _record_embedding_failure(self, request: EmbeddingRequest, error: str) -> None:
         """Count one failed embedding attempt against the provider's embeddings circuit."""
@@ -1117,13 +1130,14 @@ class NexusRouter:
         """
         model = request.embedding_model
         usage = billed_usage(answer, texts)
-        cost_usd = model.cost(usage.input_tokens)
+        billed = billed_model(answer.reported_model, model, self._embedding_catalog)
+        cost_usd = billed.cost(usage.input_tokens)
         self._settle_spend(
             request,
             model.provider,
             ProviderResponse(
                 content="",
-                model=model.model,
+                model=billed.model,
                 input_tokens=usage.input_tokens,
                 output_tokens=0,
                 cost_usd=cost_usd,
@@ -1132,12 +1146,16 @@ class NexusRouter:
         failure: InvalidEmbeddingsError | None = None
         vectors: tuple[tuple[float, ...], ...] = ()
         try:
+            if not is_same_model(answer.reported_model, model.model):
+                # Only a catalog id is repeated: any other name is unchecked provider text.
+                ran = "another model" if billed is model else billed.model
+                raise ValueError(f"vectors of {ran}")
             vectors = ordered_vectors(
                 answer, count=len(texts), dimensions=request.expected_dimensions
             )
         except ValueError as mismatch:
             failure = InvalidEmbeddingsError(
-                f"{model.provider} returned {mismatch} from {model.model}"
+                f"{model.provider} returned {mismatch} for a {model.model} request"
             )
             state_machine.transition(RequestState.FAILED)
             self._record_embedding_failure(request, str(failure))
@@ -1156,6 +1174,7 @@ class NexusRouter:
                     "record_type": "embedding",
                     "request_id": request.request_id,
                     "chosen_model": model.model,
+                    "billed_model": billed.model,
                     "provider": model.provider,
                     "input_count": len(texts),
                     "input_sha256": texts_digest(texts),

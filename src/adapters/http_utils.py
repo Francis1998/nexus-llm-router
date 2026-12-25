@@ -10,6 +10,13 @@ from router.schemas import FinishReason
 JsonObject = dict[str, object]
 
 
+class UnreadableResponseError(ValueError):
+    """A provider answered with a success status, but the body is not a JSON object.
+
+    The message never quotes the body, unlike the decoding errors it replaces.
+    """
+
+
 def json_object(response: httpx.Response) -> JsonObject:
     """Parse a JSON response body as an object.
 
@@ -20,11 +27,14 @@ def json_object(response: httpx.Response) -> JsonObject:
         Parsed JSON object.
 
     Raises:
-        ValueError: If the body is not a JSON object.
+        UnreadableResponseError: If the body is not a JSON object.
     """
-    payload = cast(object, response.json())
+    try:
+        payload = cast(object, response.json())
+    except (ValueError, RecursionError) as error:
+        raise UnreadableResponseError("provider returned a body that is not valid JSON") from error
     if not isinstance(payload, dict):
-        raise ValueError("provider returned non-object JSON payload")
+        raise UnreadableResponseError("provider returned non-object JSON payload")
     return cast(JsonObject, payload)
 
 
