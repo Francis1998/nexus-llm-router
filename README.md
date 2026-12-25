@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2439%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2440%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -167,7 +167,8 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 
 ## Current Model Stack
 
-Verified on 2026-12-13 against the provider docs:
+Verified on 2026-12-13 against the provider docs, and the Google pages again on
+2026-12-24:
 [OpenAI models](https://developers.openai.com/api/docs/models) (including
 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol), and the
@@ -175,7 +176,8 @@ Verified on 2026-12-13 against the provider docs:
 [Anthropic models](https://platform.claude.com/docs/en/models/overview) and
 [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations),
 [Google models](https://aistudio.google.com/docs/models) (including
-[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon) and
+[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon),
+[Gemini Helium](https://aistudio.google.com/docs/models/gemini-helium) and
 [Gemini 4 Hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen)),
 [pricing](https://aistudio.google.com/docs/pricing),
 [changelog](https://aistudio.google.com/docs/changelog) and
@@ -216,7 +218,8 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 | `claude-opus-5-6` | $4 / $20 | 1,000,000 | Opt in via a custom catalog; the default Opus route stays on 5.5 |
 | `claude-sonnet-5-6` | $2 / $10 | 1,000,000 | Custom catalogs can still use Sonnet 5.5 at the same rate |
 | `claude-sonnet-5-5` | $2 / $10 | 1,000,000 | |
-| `gemini-4-hydrogen` | $1.50 / $7.50 | 1,048,576 | Released 2026-11-12; Google's recommended upgrade from Gemini 3.8 Flash |
+| `gemini-helium` | $1.50 / $7.50 | 1,048,576 | Released 2026-12-18; Google's model for high-volume and everyday work, on the free and paid tiers |
+| `gemini-4-hydrogen` | $1.50 / $7.50 | 1,048,576 | Succeeded by `gemini-helium` at the same price; still served and priced |
 | `gemini-3.5-flash-lite` | $0.30 / $2.50 | 1,048,576 | Google's fastest, lowest-cost model |
 | `kimi-k3.1-pro-highspeed` | $4 / $20 | 1,048,576 | |
 | `kimi-k3` | $3 / $15 | 1,048,576 | |
@@ -228,6 +231,24 @@ On 2026-12-22 we checked the two new Claude 5.6 IDs and base rates against
 [Anthropic's model list](https://platform.claude.com/docs/en/models/overview) and
 [pricing](https://platform.claude.com/docs/en/about-claude/pricing). These are
 standard input and output prices, not cache write or cache read rates.
+
+What changed on 2026-12-24 (Gemini Helium):
+
+- **Gemini Helium (`gemini-helium`) is priced and can serve tool calls.** Google
+  released it on 2026-12-18 as the successor to `gemini-4-hydrogen`, at the same
+  $1.50 / $7.50 per 1M tokens. Before this change the Google adapter had no price
+  for it. Even with a catalog row, a request that named it and offered tools went
+  to another model, because nexus did not know that Helium supports tools.
+  Hydrogen had the same tool gap and is fixed too.
+- **It is opt-in, like Hydrogen.** Add one catalog row to use it; see
+  [Add Gemini Helium to the catalog](CONFIGURATION.md#add-gemini-helium-to-the-catalog)
+  for the row and for why it is not a default.
+- **Thinking.** Nexus sends no thinking level, so Helium thinks at its default,
+  `high`, and Google bills those tokens as output. The levels each Gemini model
+  accepts are listed under
+  [Provider parameter compatibility](CONFIGURATION.md#provider-parameter-compatibility).
+- Google still serves Hydrogen and has announced no shutdown date, so
+  `ModelDeprecationGuard` does not flag it.
 
 What changed on 2026-12-13 (model stack refresh):
 
@@ -328,7 +349,7 @@ What changed on 2026-11-19:
 
 The other roles were unchanged on 2026-11-19:
 
-- Hydrogen costs twice as much as Gemini 3.8 Flash until 3.8 Flash rises to $1.50 / $7.50 on 2027-01-01.
+- Helium and Hydrogen cost twice as much as Gemini 3.8 Flash until 3.8 Flash rises to $1.50 / $7.50 on 2027-01-01.
 - Claude Opus 5.5 is Anthropic's recommended starting point at half Fable 5.2's price.
 
 Gemini 2.5 Pro and 2.5 Flash are deprecated: since 2026-12-01 Google answers them with Gemini 3.8 Flash and Gemini 3.5 Flash-Lite. `ModelDeprecationGuard` points them at `gemini-4-carbon` and `gemini-3.5-flash-lite`.
@@ -835,4 +856,4 @@ Select a strategy with `X-Router-Strategy`:
 
 Apache-2.0 © [Francis1998](https://github.com/Francis1998)
 
-*Last updated: 2026-12-19*
+*Last updated: 2026-12-24*

@@ -1024,17 +1024,18 @@ Adapter price tables (`src/adapters/*.py`) also cover current models outside the
 default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
 `claude-opus-5-6` ($4 / $20), `claude-sonnet-5-6` and `claude-sonnet-5-5` ($2 / $10),
-`gemini-4-hydrogen` ($1.50 / $7.50),
+`gemini-helium` and `gemini-4-hydrogen` ($1.50 / $7.50),
 `gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
 `kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
 `claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
 `ModelDeprecationGuard` does not flag them. The deprecated `gemini-4-argon`
-($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini 4
-Hydrogen is Google's recommended upgrade from Gemini 3.8 Flash. The flash role
-stays on 3.8 Flash while Hydrogen costs twice as much; their prices converge on
-2027-01-01. Gemini 2.5 Pro and 2.5 Flash are deprecated: since 2026-12-01 Google
-serves them with Gemini 3.8 Flash and Gemini 3.5 Flash-Lite at those models'
-rates. Gemini 2.5 Flash-Lite is not deprecated.
+($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini
+Helium, released on 2026-12-18, succeeds Gemini 4 Hydrogen at the same price;
+Google still serves Hydrogen. The flash role stays on 3.8 Flash while Helium costs
+twice as much; their prices converge on 2027-01-01. Gemini 2.5 Pro and 2.5 Flash
+are deprecated: since 2026-12-01 Google serves them with Gemini 3.8 Flash and
+Gemini 3.5 Flash-Lite at those models' rates. Gemini 2.5 Flash-Lite is not
+deprecated.
 
 Anthropic retired `claude-sonnet-4-5` (deprecated 2026-09-30) from the Claude API
 on 2026-11-30 and retires `claude-opus-4-5` (deprecated 2026-11-23) on 2027-01-22;
@@ -1047,6 +1048,42 @@ others, released 2026-11-24) run only on the Responses API, so nexus does not
 route them: the OpenAI adapter calls Chat Completions. Anthropic removed fast
 mode (`speed: "fast"`) from `claude-opus-4-8` on 2026-11-30; nexus never
 forwards `speed`.
+
+### Add Gemini Helium to the catalog
+
+A model has to be in the catalog before a request can name it. Until then nexus
+treats `"model": "gemini-helium"` as a hint it cannot follow and picks a catalog
+model instead. To opt in, add a row to the dictionary that
+`default_model_catalog()` returns in `src/router/config.py`, or pass your own
+`model_catalog=` to `NexusRouter`:
+
+```python
+"gemini-helium": ModelCandidate(
+    model="gemini-helium",
+    provider="google",
+    quality_score=0.90,
+    input_cost_per_1k=0.0015,
+    output_cost_per_1k=0.0075,
+    supports_domains={DomainTag.CODE, DomainTag.GENERAL},
+    supports_realtime=False,
+    context_window=1_048_576,
+    supported_regions={"us", "eu", "global"},
+),
+```
+
+`quality_score` is your routing preference, not a benchmark result; 0.90 puts
+Helium between Gemini 3.8 Flash (0.81) and Gemini 4 Neon (0.94). The same row with
+`gemini-4-hydrogen` keeps Hydrogen available. The adapter prices, tool support, and
+context window of both are built in.
+
+Helium is not a default because one more Google row changes requests that never
+name it. With this row in the default catalog:
+
+- `region-tier-affinity` sends mid-complexity EU requests to Helium instead of
+  Claude Haiku 5.5, whose base price ($0.10 / $0.50) is one fifteenth of Helium's.
+- `token-budget` keeps three fallbacks. For a prompt of about a million tokens all
+  three are then Google models, so a Google outage fails the request instead of
+  reaching Kimi K3.1 Pro.
 
 ### Former catalog models
 
@@ -1090,10 +1127,13 @@ Provider limits that affect routing and spend:
   above 100,000 prompt tokens. Budget guardrails and recorded spend use these
   rates.
 - Cost estimates use standard input and output rates only. Cached input (GPT-6.2
-  Astra $0.40, GPT-6.2 Sol $0.10, Gemini 4 Neon $0.15 per 1M; Neon supports
-  implicit caching only), cache writes (GPT-6.2 Astra $10, Sol $2.50 per 1M),
-  Batch (half price for GPT-6.2; $1.50 / $7.50 for Neon, also its Flex price), and
-  Neon's Priority tier ($5.40 / $27) are not modeled.
+  Astra $0.40, GPT-6.2 Sol $0.10, Gemini 4 Neon $0.15, Gemini Helium and Hydrogen
+  $0.075 per 1M; Gemini 4 and Helium support implicit caching only), cache writes
+  (GPT-6.2 Astra $10, Sol $2.50 per 1M), Batch (half price for GPT-6.2; $1.50 /
+  $7.50 for Neon and $0.75 / $3.75 for Helium, also their Flex prices), and the
+  Priority tier ($5.40 / $27 for Neon, $2.70 / $13.50 for Helium) are not modeled.
+  Google caches prompts of at least 4,096 tokens on its own, so nexus overstates
+  the cost of a Gemini request that repeats a long prefix.
 
 ### Provider parameter compatibility
 
@@ -1111,8 +1151,21 @@ those fields through all three APIs to GPT-6.2.
 | OpenAI GPT-6.2 Astra / Sol | reasoning effort `none` is rejected (use `low` instead of `none` or `minimal`); remove `temperature`, `top_p`, `logprobs`, `top_logprobs`; tool calling only through the Responses API; no Flex processing | `model`, `messages`, `max_completion_tokens` |
 | OpenAI GPT-6 | remove `temperature`, `top_p`, `logprobs`, `top_logprobs` unless reasoning effort is `none`; Astra and 6.1 Sol never support `none` | `model`, `messages`, `max_completion_tokens` (`max_tokens` only for legacy GPT-4.x / 3.5) |
 | Anthropic Claude 5.5 / Fable 5.2 / Fable 5.1 | non-default `temperature`, `top_p`, or `top_k` returns HTTP 400 on every request (any value from API version `2026-10-21`); use `output_config.effort` instead | `model`, `max_tokens`, `messages`, optional `system` |
-| Google Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); Neon thinks at `high` unless a thinking level is set (nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
+| Google Gemini Helium, Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); each model thinks at its default level (see below; nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
 | Moonshot Kimi K3.x | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed | `model`, `messages`, `max_completion_tokens` |
+
+Google's thinking levels differ by model. Nexus has no setting for them and does not
+translate a client's `reasoning_effort`, so every request runs at the default:
+
+| Model | Accepted levels | Default |
+|---|---|---|
+| `gemini-helium` | `minimal`, `low`, `medium`, `high`, `xhigh` | `high` |
+| `gemini-4-neon`, `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` | `high` |
+| `gemini-4-carbon`, `gemini-3.8-flash` | `low`, `medium`, `high` | `medium` |
+
+`minimal` works on Helium only among these models
+([Gemini thinking guide](https://aistudio.google.com/docs/thinking), checked on
+2026-12-24).
 
 Each model has quality, cost, domain, and realtime-support priors. Replace or extend the catalog when onboarding provider-specific SKUs.
 
@@ -1941,17 +1994,18 @@ Adapter price tables (`src/adapters/*.py`) also cover current models outside the
 default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
 `claude-opus-5-6` ($4 / $20), `claude-sonnet-5-6` and `claude-sonnet-5-5` ($2 / $10),
-`gemini-4-hydrogen` ($1.50 / $7.50),
+`gemini-helium` and `gemini-4-hydrogen` ($1.50 / $7.50),
 `gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
 `kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
 `claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
 `ModelDeprecationGuard` does not flag them. The deprecated `gemini-4-argon`
-($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini 4
-Hydrogen is Google's recommended upgrade from Gemini 3.8 Flash. The flash role
-stays on 3.8 Flash while Hydrogen costs twice as much; their prices converge on
-2027-01-01. Gemini 2.5 Pro and 2.5 Flash are deprecated: since 2026-12-01 Google
-serves them with Gemini 3.8 Flash and Gemini 3.5 Flash-Lite at those models'
-rates. Gemini 2.5 Flash-Lite is not deprecated.
+($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini
+Helium, released on 2026-12-18, succeeds Gemini 4 Hydrogen at the same price;
+Google still serves Hydrogen. The flash role stays on 3.8 Flash while Helium costs
+twice as much; their prices converge on 2027-01-01. Gemini 2.5 Pro and 2.5 Flash
+are deprecated: since 2026-12-01 Google serves them with Gemini 3.8 Flash and
+Gemini 3.5 Flash-Lite at those models' rates. Gemini 2.5 Flash-Lite is not
+deprecated.
 
 Anthropic retired `claude-sonnet-4-5` (deprecated 2026-09-30) from the Claude API
 on 2026-11-30 and retires `claude-opus-4-5` (deprecated 2026-11-23) on 2027-01-22;
@@ -1964,6 +2018,42 @@ others, released 2026-11-24) run only on the Responses API, so nexus does not
 route them: the OpenAI adapter calls Chat Completions. Anthropic removed fast
 mode (`speed: "fast"`) from `claude-opus-4-8` on 2026-11-30; nexus never
 forwards `speed`.
+
+### Add Gemini Helium to the catalog
+
+A model has to be in the catalog before a request can name it. Until then nexus
+treats `"model": "gemini-helium"` as a hint it cannot follow and picks a catalog
+model instead. To opt in, add a row to the dictionary that
+`default_model_catalog()` returns in `src/router/config.py`, or pass your own
+`model_catalog=` to `NexusRouter`:
+
+```python
+"gemini-helium": ModelCandidate(
+    model="gemini-helium",
+    provider="google",
+    quality_score=0.90,
+    input_cost_per_1k=0.0015,
+    output_cost_per_1k=0.0075,
+    supports_domains={DomainTag.CODE, DomainTag.GENERAL},
+    supports_realtime=False,
+    context_window=1_048_576,
+    supported_regions={"us", "eu", "global"},
+),
+```
+
+`quality_score` is your routing preference, not a benchmark result; 0.90 puts
+Helium between Gemini 3.8 Flash (0.81) and Gemini 4 Neon (0.94). The same row with
+`gemini-4-hydrogen` keeps Hydrogen available. The adapter prices, tool support, and
+context window of both are built in.
+
+Helium is not a default because one more Google row changes requests that never
+name it. With this row in the default catalog:
+
+- `region-tier-affinity` sends mid-complexity EU requests to Helium instead of
+  Claude Haiku 5.5, whose base price ($0.10 / $0.50) is one fifteenth of Helium's.
+- `token-budget` keeps three fallbacks. For a prompt of about a million tokens all
+  three are then Google models, so a Google outage fails the request instead of
+  reaching Kimi K3.1 Pro.
 
 ### Former catalog models
 
@@ -2007,10 +2097,13 @@ Provider limits that affect routing and spend:
   above 100,000 prompt tokens. Budget guardrails and recorded spend use these
   rates.
 - Cost estimates use standard input and output rates only. Cached input (GPT-6.2
-  Astra $0.40, GPT-6.2 Sol $0.10, Gemini 4 Neon $0.15 per 1M; Neon supports
-  implicit caching only), cache writes (GPT-6.2 Astra $10, Sol $2.50 per 1M),
-  Batch (half price for GPT-6.2; $1.50 / $7.50 for Neon, also its Flex price), and
-  Neon's Priority tier ($5.40 / $27) are not modeled.
+  Astra $0.40, GPT-6.2 Sol $0.10, Gemini 4 Neon $0.15, Gemini Helium and Hydrogen
+  $0.075 per 1M; Gemini 4 and Helium support implicit caching only), cache writes
+  (GPT-6.2 Astra $10, Sol $2.50 per 1M), Batch (half price for GPT-6.2; $1.50 /
+  $7.50 for Neon and $0.75 / $3.75 for Helium, also their Flex prices), and the
+  Priority tier ($5.40 / $27 for Neon, $2.70 / $13.50 for Helium) are not modeled.
+  Google caches prompts of at least 4,096 tokens on its own, so nexus overstates
+  the cost of a Gemini request that repeats a long prefix.
 
 ### Provider parameter compatibility
 
@@ -2028,8 +2121,21 @@ those fields through all three APIs to GPT-6.2.
 | OpenAI GPT-6.2 Astra / Sol | reasoning effort `none` is rejected (use `low` instead of `none` or `minimal`); remove `temperature`, `top_p`, `logprobs`, `top_logprobs`; tool calling only through the Responses API; no Flex processing | `model`, `messages`, `max_completion_tokens` |
 | OpenAI GPT-6 | remove `temperature`, `top_p`, `logprobs`, `top_logprobs` unless reasoning effort is `none`; Astra and 6.1 Sol never support `none` | `model`, `messages`, `max_completion_tokens` (`max_tokens` only for legacy GPT-4.x / 3.5) |
 | Anthropic Claude 5.5 / Fable 5.2 / Fable 5.1 | non-default `temperature`, `top_p`, or `top_k` returns HTTP 400 on every request (any value from API version `2026-10-21`); use `output_config.effort` instead | `model`, `max_tokens`, `messages`, optional `system` |
-| Google Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); Neon thinks at `high` unless a thinking level is set (nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
+| Google Gemini Helium, Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); each model thinks at its default level (see below; nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
 | Moonshot Kimi K3.x | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed | `model`, `messages`, `max_completion_tokens` |
+
+Google's thinking levels differ by model. Nexus has no setting for them and does not
+translate a client's `reasoning_effort`, so every request runs at the default:
+
+| Model | Accepted levels | Default |
+|---|---|---|
+| `gemini-helium` | `minimal`, `low`, `medium`, `high`, `xhigh` | `high` |
+| `gemini-4-neon`, `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` | `high` |
+| `gemini-4-carbon`, `gemini-3.8-flash` | `low`, `medium`, `high` | `medium` |
+
+`minimal` works on Helium only among these models
+([Gemini thinking guide](https://aistudio.google.com/docs/thinking), checked on
+2026-12-24).
 
 Each model has quality, cost, domain, and realtime-support priors. Replace or extend the catalog when onboarding provider-specific SKUs.
 
