@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from router.engine import (
+    InvalidEmbeddingsError,
     InvalidModelGroupError,
     NoEligibleModelError,
     ProviderRejectedRequestError,
@@ -143,7 +144,9 @@ def routing_error(
         request uses tools and no routed model supports tool calling, 500
         (``model_price_unknown``) when no candidate model has a price, 500
         (``response_recording_failed``) when a provider answered but nexus
-        failed to record the request, and 503 when every provider attempt failed.
+        failed to record the request, 502 (``invalid_provider_response``) when a
+        provider's embeddings do not match the request, and 503 when every
+        provider attempt failed.
     """
     if isinstance(exception, RateLimitExceededError):
         return GatewayError(
@@ -170,6 +173,10 @@ def routing_error(
     if isinstance(exception, ResponseRecordingError):
         return GatewayError(
             500, str(exception), error_type="server_error", code="response_recording_failed"
+        )
+    if isinstance(exception, InvalidEmbeddingsError):
+        return GatewayError(
+            502, str(exception), error_type="server_error", code="invalid_provider_response"
         )
     return GatewayError(503, str(exception), error_type="routing_failed", code="routing_failed")
 

@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Protocol
 
 from router.schemas import TOOL_ERROR_PREFIX, ChatMessage, ToolCall
@@ -102,6 +103,17 @@ class PiiScrubber:
                 update["tool_calls"] = [self._scrub_tool_call(call) for call in message.tool_calls]
             scrubbed.append(message.model_copy(update=update))
         return scrubbed
+
+    def scrub_texts(self, texts: Sequence[str]) -> tuple[str, ...]:
+        """Scrub the plain texts of an embeddings request.
+
+        Args:
+            texts: Original texts.
+
+        Returns:
+            Scrubbed texts in the same order.
+        """
+        return tuple(self.scrub_text(text) for text in texts) if self._enabled else tuple(texts)
 
     def scrub_json_text(self, text: str) -> str:
         """Scrub a JSON document leaf by leaf, or ``text`` as plain text when it is not JSON.

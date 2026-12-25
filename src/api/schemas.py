@@ -317,6 +317,23 @@ class ResponseCreateRequest(BaseModel):
         return metadata
 
 
+class EmbeddingCreateRequest(BaseModel):
+    """OpenAI ``POST /v1/embeddings`` request.
+
+    Unknown fields are rejected: options such as another provider's task type
+    change what the vectors mean, so dropping one silently would corrupt an
+    index. ``input`` is checked by :func:`api.embeddings.input_texts`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1)
+    input: Any = None
+    dimensions: StrictInt | None = Field(default=None, ge=1)
+    encoding_format: Literal["float", "base64"] | None = None
+    user: str | None = None
+
+
 class ResponseOutputText(BaseModel):
     """``output_text`` content part of an assistant output message."""
 
@@ -468,6 +485,37 @@ class NexusModelInfo(BaseModel):
     health: ModelHealth
 
 
+class EmbeddingModelPricing(BaseModel):
+    """List price of an embedding model in USD per 1M input tokens (there is no output price)."""
+
+    input_per_1m_tokens: float
+
+
+class NexusEmbeddingModelInfo(BaseModel):
+    """Nexus metadata for one embedding model."""
+
+    type: Literal["embedding"] = "embedding"
+    provider: str
+    max_input_tokens: int
+    max_request_tokens: int | None
+    max_inputs: int
+    default_dimensions: int
+    min_dimensions: int | None
+    pricing: EmbeddingModelPricing
+    capabilities: list[str] = Field(default_factory=lambda: ["embeddings"])
+    health: ModelHealth
+
+
+class EmbeddingModelObject(BaseModel):
+    """OpenAI ``model`` object of an embedding model."""
+
+    id: str
+    object: Literal["model"] = "model"
+    created: int
+    owned_by: str
+    nexus: NexusEmbeddingModelInfo
+
+
 class ModelObject(BaseModel):
     """OpenAI ``model`` object with a namespaced ``nexus`` metadata block."""
 
@@ -482,7 +530,7 @@ class ModelList(BaseModel):
     """OpenAI ``list`` response for ``GET /v1/models``."""
 
     object: Literal["list"] = "list"
-    data: list[ModelObject]
+    data: list[ModelObject | EmbeddingModelObject]
 
 
 class AnthropicMetadata(BaseModel):

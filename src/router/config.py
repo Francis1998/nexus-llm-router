@@ -129,6 +129,8 @@ class RouterSettings(BaseSettings):
     retry_budget_default: Annotated[int, Field(ge=0)] = 3
     cache_hit_sticky_min_chars: Annotated[int, Field(ge=1)] = 64
     embedding_cache_namespace_prefix: str = "embed"
+    embedding_max_attempts: Annotated[int, Field(ge=1, le=5)] = 2
+    embedding_retry_backoff_seconds: Annotated[float, Field(ge=0.0, le=30.0)] = 0.5
     circuit_half_open_probe_budget: Annotated[int, Field(ge=1)] = 2
     semantic_cache_ttl_seconds: Annotated[float, Field(ge=0.0)] = 300.0
     provider_spend_soft_usd: Annotated[float, Field(ge=0.0)] = 10.0

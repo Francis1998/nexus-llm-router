@@ -1,14 +1,20 @@
 """Deterministic provider adapter for tests and demos."""
 
+import hashlib
 import json
-from collections.abc import AsyncIterator
+import math
+import re
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 
-from adapters.base import BaseProviderAdapter, ProviderError
+from adapters.base import BaseProviderAdapter, IndexedVector, ProviderEmbeddings, ProviderError
 from adapters.tool_calls import JsonObject, request_seed, stable_call_id
 from router.schemas import ChatMessage, ProviderResponse, ToolCall, ToolCallFunction, ToolConfig
 
 _RESULT_PREVIEW_CHARS = 120
+# Vector lengths of the real models, so offline answers have the size callers will store.
+_EMBEDDING_DIMENSIONS = {"text-embedding-3-small": 1536, "text-embedding-ada-002": 1536}
+_DEFAULT_EMBEDDING_DIMENSIONS = 3072
 
 
 class MockProviderAdapter(BaseProviderAdapter):
@@ -88,6 +94,21 @@ class MockProviderAdapter(BaseProviderAdapter):
             yield f"{word}{suffix}"
         yield response
 
+    async def embed(
+        self, model: str, texts: Sequence[str], dimensions: int | None = None
+    ) -> ProviderEmbeddings:
+        """Return deterministic unit vectors that reflect shared words, not meaning."""
+        if self._fail:
+            raise ProviderError(f"mock provider failed: {self.provider_name}")
+        size = dimensions or _EMBEDDING_DIMENSIONS.get(model, _DEFAULT_EMBEDDING_DIMENSIONS)
+        return ProviderEmbeddings(
+            vectors=tuple(
+                IndexedVector(index=index, values=_mock_vector(model, text, size))
+                for index, text in enumerate(texts)
+            ),
+            input_tokens=sum(max(1, len(text) // 4) for text in texts),
+        )
+
     def estimate_cost(
         self, model: str, input_tokens: int, output_tokens: int, *, at: datetime | None = None
     ) -> float:
@@ -97,6 +118,22 @@ class MockProviderAdapter(BaseProviderAdapter):
     async def health_check(self) -> bool:
         """Return mock provider health."""
         return not self._fail
+
+
+def _mock_vector(model: str, text: str, size: int) -> tuple[float, ...]:
+    """Hash each word of ``text`` to a signed position and scale to unit length.
+
+    The model name is part of every hash, so vectors of different models are
+    unrelated, as they are with real providers.
+    """
+    values = [0.0] * size
+    for word in re.findall(r"\w+", text.lower()) or [text]:
+        digest = hashlib.sha256(f"{model}\n{word}".encode()).digest()
+        values[int.from_bytes(digest[:8], "big") % size] += 1.0 if digest[8] % 2 else -1.0
+    norm = math.hypot(*values)
+    if norm == 0.0:
+        values[0] = norm = 1.0
+    return tuple(value / norm for value in values)
 
 
 def _emulated_tool_calls(

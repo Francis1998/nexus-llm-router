@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from api.errors import GatewayError, routing_error
 from router.config import RouterSettings
 from router.engine import InvalidModelGroupError, NoEligibleModelError, resolve_model_group
-from router.schemas import KeyLimits, ModelCandidate, RoutingStrategyName
+from router.schemas import KeyLimits, RoutingStrategyName
 from safety.budget_alerts import BudgetAlertService, next_threshold
 from safety.key_fingerprint import ConflictingCredentialsError, presented_credential
 from safety.spend_ledger import SpendLedger
@@ -422,7 +422,7 @@ class KeyGate:
         settings: RouterSettings,
         store: VirtualKeyStore,
         ledger: SpendLedger,
-        catalog: Mapping[str, ModelCandidate],
+        catalog: Collection[str],
         rate_limiter: KeyRateLimiter,
         clock: Callable[[], float] = time.time,
         alerts: BudgetAlertService | None = None,
@@ -433,7 +433,7 @@ class KeyGate:
             settings: Router settings (auth mode, master key, alert thresholds).
             store: Virtual key store.
             ledger: Spend ledger holding each key's spend.
-            catalog: Routable model catalog.
+            catalog: Model ids the endpoint serves (chat or embedding models).
             rate_limiter: Per-key RPM limiter.
             clock: Unix-time source.
             alerts: Budget alert service told about budget refusals (``None``
@@ -668,7 +668,7 @@ class KeyAdmin:
         *,
         store: VirtualKeyStore,
         ledger: SpendLedger,
-        catalog: Mapping[str, ModelCandidate],
+        catalog: Collection[str],
         clock: Callable[[], float] = time.time,
         default_alert_thresholds: Sequence[int] = DEFAULT_ALERT_THRESHOLDS,
     ) -> None:
@@ -677,7 +677,7 @@ class KeyAdmin:
         Args:
             store: Virtual key store.
             ledger: Spend ledger holding each key's spend.
-            catalog: Routable model catalog (allowlists may only name its models).
+            catalog: Every chat and embedding model id (allowlists may only name these).
             clock: Unix-time source.
             default_alert_thresholds: Alert thresholds of keys without their own.
         """
