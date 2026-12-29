@@ -1219,6 +1219,7 @@ class NexusRouter:
             request_id=request.request_id,
             finish_reason=provider_response.finish_reason,
             tool_calls=provider_response.tool_calls,
+            refusal=provider_response.refusal,
         )
         tool_call_names = (
             [call.function.name for call in provider_response.tool_calls]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 import uuid
@@ -119,8 +120,8 @@ class SemanticFuzzyCache:
     def _namespace(
         tenant: str | None, model: str | None, response_format: str | None = None
     ) -> str:
-        namespace = f"{tenant or ''}|{model or ''}"
-        return namespace if response_format is None else f"{namespace}\n{response_format}"
+        # JSON keeps the parts apart whatever characters the names contain.
+        return json.dumps([tenant or "", model or "", response_format])
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [key for key, entry in self._entries.items() if entry.expires_at <= now]

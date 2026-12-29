@@ -312,7 +312,10 @@ def tool_call_stream_frames(response: RouterResponse) -> list[str]:
         }
         return f"data: {json.dumps(chunk)}\n\n"
 
-    frames = [frame({"role": "assistant", "content": response.content or None})]
+    opening: dict[str, object] = {"role": "assistant", "content": response.content or None}
+    if response.refusal is not None:
+        opening["refusal"] = response.refusal
+    frames = [frame(opening)]
     frames.extend(
         frame(
             {

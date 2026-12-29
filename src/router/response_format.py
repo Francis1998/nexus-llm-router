@@ -79,11 +79,7 @@ class ResponseFormat(BaseModel):
         if self.type != "json_schema" and self.json_schema is not None:
             raise ValueError(f"'json_schema' cannot be sent with type '{self.type}'")
         try:
-            size = len(
-                json.dumps(
-                    self.to_openai(), ensure_ascii=False, allow_nan=False, separators=(",", ":")
-                ).encode("utf-8")
-            )
+            size = len(self.canonical_json().encode("utf-8"))
         except ValueError:
             # NaN, Infinity, and 1e999 parse in Python but are not JSON: no provider
             # request could carry them.
@@ -107,12 +103,15 @@ class ResponseFormat(BaseModel):
         return {"type": self.type, "json_schema": body}
 
     def canonical_json(self) -> str:
-        """Return the form cache keys and token estimates use.
+        """Return the compact JSON that cache keys, token estimates, and the size limit use.
 
-        Key order is kept: models write properties in schema order, so two
+        Non-ASCII text stays as it is: escaping would count one character as six
+        in the token estimate. Key order is kept: models write properties in schema order, so two
         schemas that differ only in order can produce different answers.
         """
-        return json.dumps(self.to_openai(), allow_nan=False)
+        return json.dumps(
+            self.to_openai(), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
 
 
 def _nests_deeper_than(value: object, limit: int) -> bool:

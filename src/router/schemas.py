@@ -526,7 +526,11 @@ when the model stopped to call tools, otherwise ``stop``."""
 
 
 class ProviderResponse(BaseModel):
-    """Provider-normalized completion response."""
+    """Provider-normalized completion response.
+
+    ``refusal`` is set only for requests with a ``response_format``: the model
+    declined, and ``content`` is empty. Other requests get the refusal as text.
+    """
 
     content: str
     model: str
@@ -535,13 +539,15 @@ class ProviderResponse(BaseModel):
     cost_usd: float = Field(ge=0.0)
     finish_reason: FinishReason = "stop"
     tool_calls: list[ToolCall] = Field(default_factory=list)
+    refusal: str | None = None
 
 
 class RouterResponse(BaseModel):
     """Unified completion response returned by Nexus LLM Router.
 
-    ``tool_calls`` is excluded from serialization: the API renders it in
-    ``choices[0].message`` and the ``router`` block does not repeat arguments.
+    ``tool_calls`` and ``refusal`` are excluded from serialization: the API
+    renders them in ``choices[0].message`` and the ``router`` block does not
+    repeat them.
     """
 
     content: str
@@ -555,6 +561,7 @@ class RouterResponse(BaseModel):
     request_id: str
     finish_reason: FinishReason = "stop"
     tool_calls: list[ToolCall] = Field(default_factory=list, exclude=True)
+    refusal: str | None = Field(default=None, exclude=True)
 
 
 class AuditRecord(BaseModel):

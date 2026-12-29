@@ -24,7 +24,12 @@ from adapters.registry import AdapterRegistry
 from cache.semantic_fuzzy_cache import SemanticFuzzyCache
 from router.analyzer import estimate_prompt_tokens
 from router.config import RouterSettings
-from router.engine import BudgetRefusedError, NexusRouter, ResponseFormatUnsupportedError
+from router.engine import (
+    BudgetRefusedError,
+    NexusRouter,
+    ProviderRejectedRequestError,
+    ResponseFormatUnsupportedError,
+)
 from router.model_ids import ANTHROPIC_SAFETY_MODEL
 from router.response_format import ResponseFormat
 from router.schemas import (
@@ -158,23 +163,30 @@ async def test_structured_output_prefer_reads_the_response_format(tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    ("model", "supported"),
+    ("model", "schema", "json_mode"),
     [
-        ("gpt-4", False),
-        ("gpt-4-turbo", False),
-        ("gpt-3.5-turbo", False),
-        ("gpt-4o-2024-05-13", False),
-        ("gpt-4o", True),
-        ("gpt-4.1-mini", True),
-        ("gpt-6-luna", True),
+        ("gpt-6.3-astra", True, True),
+        ("gpt-6-luna", True, True),
+        ("gpt-5.5", True, True),
+        ("gpt-4.1-mini", True, True),
+        ("gpt-4o", True, True),
+        ("gpt-4o-2024-08-06", True, True),
+        ("ft:gpt-4.1-mini-2025-04-14:acme::abc123", True, True),
+        ("gpt-4o-2024-05-13", False, True),
+        ("gpt-4-turbo", False, True),
+        ("gpt-3.5-turbo", False, True),
+        ("gpt-audio-1.5", False, False),
+        ("gpt-4o-audio-preview", False, False),
+        ("gpt-4o-mini-tts", False, False),
+        ("some-new-model", False, False),
     ],
 )
-def test_openai_models_older_than_structured_outputs_are_not_sent_schemas(
-    model: str, supported: bool
+def test_openai_formats_are_declared_only_for_model_families_known_to_have_them(
+    model: str, schema: bool, json_mode: bool
 ) -> None:
     adapter = OpenAIAdapter("key", 5.0)
-    assert adapter.supports_response_format(model, "json_schema") is supported
-    assert adapter.supports_response_format(model, "json_object")
+    assert adapter.supports_response_format(model, "json_schema") is schema
+    assert adapter.supports_response_format(model, "json_object") is json_mode
 
 
 async def test_adapters_that_do_not_declare_support_never_get_a_format(tmp_path: Path) -> None:
@@ -199,6 +211,20 @@ async def test_a_key_limited_to_models_without_the_mode_is_refused_before_dispat
             _request(response_format=JSON_OBJECT, key_limits=limits, tool_config=tool_config)
         )
     assert not any(adapter.formats for adapter in adapters.values())
+
+
+async def test_non_ascii_schemas_are_estimated_at_their_real_length(tmp_path: Path) -> None:
+    """Escaping them as ``\\uXXXX`` would count six characters for one."""
+    body = JSON_SCHEMA.model_dump(by_alias=True)
+    body["json_schema"]["description"] = "\u8bf7" * 6_000
+    chinese = ResponseFormat.model_validate(body)
+    request = _request(response_format=chinese, max_tokens=16)
+    assert estimate_prompt_tokens(request.token_estimate_text) < 1_700
+
+    router = _router(tmp_path, {name: RecordingAdapter(name) for name in PROVIDERS})
+    limits = KeyLimits(remaining_budget_usd=0.01)
+    affordable = await router.complete(request.model_copy(update={"key_limits": limits}))
+    assert json.loads(affordable.content) == {"note": None}
 
 
 async def test_schema_tokens_count_against_the_budget_before_dispatch(tmp_path: Path) -> None:
@@ -344,9 +370,9 @@ async def test_adapters_translate_the_format_to_the_provider_field(
     path: str,
     expected: dict[str, Any],
 ) -> None:
-    assert adapter.supports_response_format("any-model", response_format.type)
+    assert adapter.supports_response_format("gpt-6-luna", response_format.type)
     with _provider(module, {}) as payloads:
-        chunks = adapter.stream("any-model", MESSAGES, 64, tool_config, response_format)
+        chunks = adapter.stream("gpt-6-luna", MESSAGES, 64, tool_config, response_format)
         async for _ in chunks:
             pass
     [payload] = payloads
@@ -366,15 +392,35 @@ async def test_anthropic_refuses_json_object_instead_of_answering_with_text() ->
     assert payloads == []
 
 
-async def test_a_refusal_is_passed_through_as_text() -> None:
-    message = {"content": None, "refusal": "I can't help with that."}
-    body = {"choices": [{"message": message, "finish_reason": "stop"}]}
-    with _provider("openai", body) as payloads:
-        response = await OpenAIAdapter("key", 5.0).complete(
-            "any-model", MESSAGES, 64, response_format=JSON_SCHEMA
-        )
-    assert (response.content, response.finish_reason) == ("I can't help with that.", "stop")
-    assert len(payloads) == 1
+REFUSAL = "I can't help with that."
+_CHAT_REFUSAL = {
+    "choices": [{"message": {"content": None, "refusal": REFUSAL}, "finish_reason": "stop"}]
+}
+_RESPONSES_REFUSAL = {
+    "output": [{"type": "message", "content": [{"type": "refusal", "refusal": REFUSAL}]}]
+}
+_ANTHROPIC_REFUSAL = {"content": [{"type": "text", "text": REFUSAL}], "stop_reason": "refusal"}
+
+
+@pytest.mark.parametrize(
+    ("module", "adapter", "body", "tool_config"),
+    [
+        ("openai", OpenAIAdapter("key", 5.0), _CHAT_REFUSAL, None),
+        ("openai", OpenAIAdapter("key", 5.0), _RESPONSES_REFUSAL, TOOLS),
+        ("anthropic", AnthropicAdapter("key", 5.0), _ANTHROPIC_REFUSAL, None),
+        ("moonshot", MoonshotAdapter("key", "https://kimi.test/v1", 5.0), _CHAT_REFUSAL, None),
+    ],
+)
+async def test_a_refusal_of_a_structured_request_is_not_reported_as_content(
+    module: str, adapter: BaseProviderAdapter, body: dict[str, Any], tool_config: ToolConfig | None
+) -> None:
+    with _provider(module, body) as payloads:
+        structured = await adapter.complete("m", MESSAGES, 64, tool_config, JSON_SCHEMA)
+        text = await adapter.complete("m", MESSAGES, 64, tool_config)
+    assert (structured.content, structured.refusal) == ("", REFUSAL)
+    assert (text.content, text.refusal) == (REFUSAL, None), "text requests keep their shape"
+    assert structured.finish_reason == text.finish_reason == "stop"
+    assert len(payloads) == 2
 
 
 def test_request_fingerprints_and_the_fuzzy_cache_separate_formats() -> None:
@@ -394,6 +440,13 @@ def test_request_fingerprints_and_the_fuzzy_cache_separate_formats() -> None:
     for value in formats:
         hit = cache.get(messages, response_format=value)
         assert hit is not None and hit.value == value
+
+    # No model or tenant name can spell another request's namespace.
+    schema = JSON_SCHEMA.canonical_json()
+    cache.set(messages, "text", model=f"m\n{schema}")
+    assert cache.get(messages, model="m", response_format=schema) is None
+    cache.set(messages, "text", tenant="a", model="b|c")
+    assert cache.get(messages, tenant="a|b", model="c") is None
 
 
 class _Line(BaseModel):
@@ -452,3 +505,68 @@ async def test_the_mock_cuts_long_json_at_max_tokens(max_tokens: int, finish_rea
     assert response.finish_reason == finish_reason
     assert len(response.content) <= max_tokens * 4
     assert response.output_tokens == pytest.approx(len(response.content) / 4, abs=1)
+
+
+def _object_format(schema: dict[str, Any]) -> ResponseFormat:
+    return ResponseFormat.model_validate(
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "object", **schema}},
+        }
+    )
+
+
+def _ref_chain(length: int, *, nested: bool) -> dict[str, Any]:
+    """Return a schema whose definitions refer to each other in a chain."""
+    definitions: dict[str, Any] = {f"d{length}": {"type": "string"}}
+    for index in range(length):
+        link = {"$ref": f"#/$defs/d{index + 1}"}
+        definitions[f"d{index}"] = {"type": "object", "properties": {"x": link}} if nested else link
+    return {"properties": {"x": {"$ref": "#/$defs/d0"}}, "$defs": definitions}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"properties": {"x": {"type": "array", "minItems": 1000, "items": {"const": "c" * 1024}}}},
+        {"properties": {"x": {"type": "array", "minItems": 10**12, "items": {"type": "object"}}}},
+        _ref_chain(900, nested=True),
+    ],
+)
+@pytest.mark.parametrize("max_tokens", [512, 10**9])
+async def test_the_mock_bounds_large_answers_and_reports_them_as_cut(
+    schema: dict[str, Any], max_tokens: int
+) -> None:
+    response = await MockProviderAdapter("openai").complete(
+        "m", MESSAGES, max_tokens, response_format=_object_format(schema)
+    )
+    assert response.finish_reason == "length"
+    assert len(response.content) <= min(max_tokens * 4, 64 * 1024)
+    assert response.output_tokens == pytest.approx(len(response.content) / 4, abs=1)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(response.content)
+
+
+@pytest.mark.parametrize(
+    ("schema", "refused"),
+    [
+        (_ref_chain(1_050, nested=False), False),
+        (_ref_chain(900, nested=True), False),
+        ({"properties": {"x": {"$ref": "#/properties/x"}}}, False),
+        ({"properties": {"x": {"type": {"not": "a type"}}}}, True),
+        ({"properties": {"x": {"type": "string", "format": ["date"]}}}, True),
+    ],
+)
+async def test_a_client_schema_never_counts_as_a_provider_failure(
+    tmp_path: Path, schema: dict[str, Any], refused: bool
+) -> None:
+    router = _router(tmp_path, {name: MockProviderAdapter(name) for name in PROVIDERS})
+    for _ in range(4):
+        request = _request(response_format=_object_format(schema))
+        if refused:
+            with pytest.raises(ProviderRejectedRequestError):
+                await router.complete(request)
+        else:
+            assert "fallback attempt" not in (await router.complete(request)).rationale
+    assert all(router.provider_routable(name) for name in PROVIDERS)
+    assert (await router.complete(_request())).content.endswith("routed response")

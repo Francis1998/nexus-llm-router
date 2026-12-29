@@ -6,7 +6,7 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderError
-from adapters.http_utils import json_object, message_text, nested_int
+from adapters.http_utils import json_object, message_text, nested_int, refusal_text
 from adapters.tool_calls import (
     openai_chat_messages,
     openai_chat_tool_fields,
@@ -84,16 +84,20 @@ class MoonshotAdapter(BaseProviderAdapter):
         body = json_object(response)
         choices = body.get("choices", [])
         content = ""
+        refusal: str | None = None
         stop_reason: object = None
         tool_calls: list[ToolCall] = []
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             content = message_text(choices[0].get("message"))
+            if response_format is not None:
+                refusal = refusal_text(choices[0].get("message"))
             stop_reason = choices[0].get("finish_reason")
             tool_calls = parse_openai_tool_calls(choices[0].get("message"))
         input_tokens = nested_int(body, ["usage", "prompt_tokens"])
         output_tokens = nested_int(body, ["usage", "completion_tokens"])
         return ProviderResponse(
-            content=content,
+            content="" if refusal else content,
+            refusal=refusal,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,

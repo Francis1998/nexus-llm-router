@@ -123,20 +123,23 @@ class Usage(BaseModel):
 class ChatCompletionMessage(BaseModel):
     """OpenAI-compatible assistant message payload.
 
-    ``content`` is ``null`` when the model only called tools; ``tool_calls`` is
-    omitted from the JSON when the model called none.
+    ``content`` is ``null`` when the model only called tools, or refused a request
+    with a ``response_format`` (``refusal`` then holds its explanation).
+    ``tool_calls`` and ``refusal`` are omitted from the JSON when absent.
     """
 
     role: Literal["assistant"] = "assistant"
     content: str | None
+    refusal: str | None = None
     tool_calls: list[ToolCall] | None = None
 
     @model_serializer(mode="wrap")
-    def _omit_absent_tool_calls(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _omit_absent_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Keep text-only messages in their ``{"role", "content"}`` shape."""
         data: dict[str, Any] = handler(self)
-        if data.get("tool_calls") is None:
-            data.pop("tool_calls", None)
+        for name in ("tool_calls", "refusal"):
+            if data.get(name) is None:
+                data.pop(name, None)
         return data
 
 
@@ -178,9 +181,11 @@ class ChatCompletionResponse(BaseModel):
                     message=ChatCompletionMessage(
                         content=(
                             router_response.content
-                            if router_response.content or not router_response.tool_calls
+                            if router_response.content
+                            or not (router_response.tool_calls or router_response.refusal)
                             else None
                         ),
+                        refusal=router_response.refusal,
                         tool_calls=list(router_response.tool_calls) or None,
                     ),
                     finish_reason=router_response.finish_reason,

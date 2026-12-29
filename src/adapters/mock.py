@@ -11,7 +11,8 @@ from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolCall, ToolCallFunction, ToolConfig
 
 _RESULT_PREVIEW_CHARS = 120
-_MAX_EXAMPLE_NODES = 2_000
+_MAX_EXAMPLE_CHARS = 64 * 1024
+_MAX_EXAMPLE_DEPTH = 64
 _FORMAT_EXAMPLES = {
     "date": "2026-01-01",
     "date-time": "2026-01-01T00:00:00Z",
@@ -83,11 +84,7 @@ class MockProviderAdapter(BaseProviderAdapter):
             )
         content = _mock_answer(model, messages)
         if response_format is not None:
-            content = _mock_json(content, response_format)
-            needed_tokens = math.ceil(len(content) / 4)
-            truncated = max_tokens < needed_tokens
-            output_tokens = min(max_tokens, needed_tokens)
-            content = content[: output_tokens * 4]
+            content, output_tokens, truncated = _mock_json(content, response_format, max_tokens)
         return ProviderResponse(
             content=content,
             model=model,
@@ -215,11 +212,34 @@ def _example_value(name: str, schema: object) -> object:
     return f"mock-{name}"
 
 
-def _mock_json(answer: str, response_format: ResponseFormat) -> str:
-    """Return the mock's JSON answer for a response format."""
+def _mock_json(
+    answer: str, response_format: ResponseFormat, max_tokens: int
+) -> tuple[str, int, bool]:
+    """Return the mock's JSON answer, its output tokens, and whether it was cut short.
+
+    Raises:
+        ProviderError: With HTTP 400 when no example can be built. The schema comes
+            from the client, so it must never count as a provider failure.
+    """
+    max_chars = min(max_tokens * 4, _MAX_EXAMPLE_CHARS)
+    complete = True
     if response_format.json_schema is None:
-        return json.dumps({"answer": answer})
-    return json.dumps(schema_example(response_format.json_schema.definition))
+        content = json.dumps({"answer": answer})
+    else:
+        example = _SchemaExample(response_format.json_schema.definition, max_chars)
+        try:
+            content = json.dumps(example.build())
+        except Exception as error:
+            raise ProviderError(
+                f"the mock cannot build an example for this schema ({type(error).__name__})",
+                status_code=400,
+            ) from error
+        complete = example.complete
+    if not complete or len(content) > max_chars:
+        # Always drop something, so that a cut answer never parses as a whole one.
+        content = content[: min(max_chars, len(content) - 1)]
+        complete = False
+    return content, math.ceil(len(content) / 4), not complete
 
 
 def schema_example(schema: JsonObject) -> object:
@@ -236,65 +256,92 @@ def schema_example(schema: JsonObject) -> object:
     Returns:
         A JSON-serializable value.
     """
-    return _SchemaExample(schema).value("answer", schema, ())
+    return _SchemaExample(schema, _MAX_EXAMPLE_CHARS).build()
 
 
 class _SchemaExample:
-    """Example generation with the root schema (for ``$ref``) and a size budget."""
+    """Example of a schema, expanded until it reaches ``max_chars`` or the depth limit.
 
-    def __init__(self, root: JsonObject) -> None:
+    ``complete`` turns ``False`` when a limit stopped the expansion. A few bytes of
+    schema can ask for gigabytes (``minItems``) or for thousands of nested levels
+    (a chain of ``$ref``), so both are bounded while expanding.
+    """
+
+    def __init__(self, root: JsonObject, max_chars: int) -> None:
         self._root = root
-        self._nodes_left = _MAX_EXAMPLE_NODES
+        self._chars_left = max_chars
+        self.complete = True
 
-    def value(self, name: str, node: object, open_refs: tuple[str, ...]) -> object:
+    def build(self) -> object:
+        """Return the example of the root schema."""
+        return self._value("answer", self._root, frozenset(), 0)
+
+    def _spend(self, value: object) -> None:
+        self._chars_left -= len(json.dumps(value))
+        if self._chars_left < 0:
+            self.complete = False
+
+    def _value(self, name: str, node: object, open_refs: frozenset[str], depth: int) -> object:
         """Return an example of ``node``; ``null`` where a recursive schema has to stop."""
-        self._nodes_left -= 1
-        if self._nodes_left < 0:
+        if depth > _MAX_EXAMPLE_DEPTH:
+            self.complete = False
+        if not self.complete:
             return None
-        if not isinstance(node, dict):
-            return f"mock-{name}"
-        ref = node.get("$ref")
-        if isinstance(ref, str):
-            target = self._target(ref)
-            if target is None or ref in open_refs:
-                return None
-            return self.value(name, target, (*open_refs, ref))
-        branch = _first_branch(node, open_refs)
-        if branch is not None:
-            return self.value(name, branch, open_refs)
-        if not {"const", "enum", "default", "examples"}.isdisjoint(node):
-            return _example_value(name, node)
-        kind = node.get("type")
+        while isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                node = None if ref in open_refs else self._target(ref)
+                if node is None:
+                    self._spend(None)
+                    return None
+                open_refs |= {ref}
+                continue
+            branch = _first_branch(node, open_refs)
+            if branch is None:
+                break
+            node = branch
+        kind = node.get("type") if isinstance(node, dict) else None
         if isinstance(kind, list):
             kind = next((entry for entry in kind if entry != "null"), "null")
-        if kind == "object" or "properties" in node:
-            return self._object(node, open_refs)
-        if kind == "array":
-            count = node.get("minItems")
-            count = count if isinstance(count, int) else 1
-            items = node.get("items")
-            if not count or self._recurses(items, open_refs):
-                return []
-            return [
-                self.value(name, items, open_refs) for _ in range(min(count, self._nodes_left + 1))
-            ]
-        if kind in {"integer", "number"}:
-            return _example_number(node, integer=kind == "integer")
-        if kind == "string" and node.get("format") in _FORMAT_EXAMPLES:
-            return _FORMAT_EXAMPLES[str(node["format"])]
-        return _example_value(name, {"type": kind})
+        fixed = isinstance(node, dict) and any(
+            keyword in node for keyword in ("const", "enum", "default", "examples")
+        )
+        if isinstance(node, dict) and not fixed:
+            if kind == "object" or "properties" in node:
+                return self._object(node, open_refs, depth)
+            if kind == "array":
+                return self._array(name, node, open_refs, depth)
+        value = _scalar_example(name, node, kind)
+        self._spend(value)
+        return value
 
-    def _object(self, node: JsonObject, open_refs: tuple[str, ...]) -> JsonObject:
+    def _object(self, node: JsonObject, open_refs: frozenset[str], depth: int) -> JsonObject:
+        self._spend({})
         properties = node.get("properties")
         if not isinstance(properties, dict):
             return {}
         required = node.get("required")
         names = required if isinstance(required, list) and required else list(properties)
-        return {
-            str(name): self.value(str(name), properties[name], open_refs)
-            for name in properties
-            if name in names
-        }
+        result: JsonObject = {}
+        for name, schema in properties.items():
+            if name in names and self.complete:
+                self._spend(name)
+                result[name] = self._value(name, schema, open_refs, depth + 1)
+        return result
+
+    def _array(
+        self, name: str, node: JsonObject, open_refs: frozenset[str], depth: int
+    ) -> list[object]:
+        self._spend([])
+        count = node.get("minItems")
+        count = count if isinstance(count, int) else 1
+        items = node.get("items")
+        if isinstance(items, dict) and items.get("$ref") in open_refs:
+            return []
+        result: list[object] = []
+        while len(result) < count and self.complete:
+            result.append(self._value(name, items, open_refs, depth + 1))
+        return result
 
     def _target(self, ref: str) -> object:
         """Return the schema a local ``#/...`` reference points at (``None`` if missing)."""
@@ -309,12 +356,21 @@ class _SchemaExample:
             )
         return node
 
-    @staticmethod
-    def _recurses(items: object, open_refs: tuple[str, ...]) -> bool:
-        return isinstance(items, dict) and items.get("$ref") in open_refs
+
+def _scalar_example(name: str, node: object, kind: object) -> object:
+    """Return an example for a node without object, array, reference, or branches."""
+    if not isinstance(node, dict):
+        return f"mock-{name}"
+    if any(keyword in node for keyword in ("const", "enum", "default", "examples")):
+        return _example_value(name, node)
+    if kind in {"integer", "number"}:
+        return _example_number(node, integer=kind == "integer")
+    if kind == "string" and node.get("format") in _FORMAT_EXAMPLES:
+        return _FORMAT_EXAMPLES[str(node["format"])]
+    return _example_value(name, {"type": kind})
 
 
-def _first_branch(node: JsonObject, open_refs: tuple[str, ...]) -> object:
+def _first_branch(node: JsonObject, open_refs: frozenset[str]) -> object:
     """Return the ``anyOf`` / ``oneOf`` / single ``allOf`` branch to follow, if any."""
     for keyword in ("anyOf", "oneOf", "allOf"):
         branches = node.get(keyword)

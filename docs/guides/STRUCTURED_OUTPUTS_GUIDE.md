@@ -159,8 +159,10 @@ Checked against the vendors' documentation on 2026-12-29.
 - For `json_object`, Gemini promises JSON but not that it is an object. Use a schema
   if that matters.
 
-- OpenAI models older than `gpt-4o-2024-08-06`, such as `gpt-4-turbo` in a custom
-  catalog, do not take a schema. Nexus skips them for `json_schema`.
+- For OpenAI, nexus knows the text model families whose model pages list structured
+  outputs: `gpt-4o` (from 2024-08-06), `gpt-4.1`, `gpt-5`, and `gpt-6`, with their
+  snapshots and fine-tunes. `gpt-4-turbo` and `gpt-3.5-turbo` get `json_object` only.
+  Any other OpenAI model in a custom catalog, such as `gpt-audio-1.5`, is skipped.
 
 A custom adapter takes part once its `supports_response_format(model, format_type)`
 returns `True` and its `complete` and `stream` accept a `response_format` argument.
@@ -194,29 +196,32 @@ fit:
 
 - **The answer was cut.** `finish_reason` is `length` and the JSON stops in the
   middle. Raise `max_tokens`; reasoning tokens count toward it at most providers.
-- **The model refused.** The refusal is plain text in `message.content`, and
-  `finish_reason` is `stop`. Nexus does not set OpenAI's separate `message.refusal`
-  field.
+- **The model refused.** `message.refusal` holds the explanation, `message.content` is
+  `null`, and `finish_reason` is `stop`, as at OpenAI. This covers OpenAI, Anthropic,
+  and Moonshot. Gemini has no refusal field; a blocked answer is empty text. Requests
+  without a `response_format` still get a refusal as ordinary text.
 - **The provider missed the schema.** Anthropic can report this for models later than
   Claude 5.5 (`schema_enforcement_failed`); nexus reports `stop` for it. On Claude
   5.5 and earlier, the capitalization of `enum` values can differ from your schema.
 
-So check `finish_reason`, then parse and validate:
+So check `refusal` and `finish_reason`, then parse and validate:
 
 ```python
 from pydantic import ValidationError
 
+if choice.message.refusal:
+    raise RuntimeError(f"model refused: {choice.message.refusal}")
 if choice.finish_reason == "length":
     raise RuntimeError("answer was cut; raise max_tokens")
 try:
     ticket = Ticket.model_validate_json(choice.message.content)
 except ValidationError:
-    ...  # a refusal or a mismatch: log it, ask again, or hand it to a person
+    ...  # a mismatch: log it, ask again, or hand it to a person
 ```
 
-The SDK's `parse()` helper does this check itself and raises: `pydantic.ValidationError`
-for a refusal or a mismatch, and `openai.LengthFinishReasonError` for a cut answer
-(checked with `openai` 3.76.1). To read the text of a refusal, call `create()` instead.
+The SDK's `parse()` helper returns a refusal with `parsed` set to `None`. It raises
+`openai.LengthFinishReasonError` for a cut answer and `pydantic.ValidationError` for a
+mismatch (checked with `openai` 3.76.1).
 
 With tools in the request, look at `message.tool_calls` first; `content` is `null`
 when the model only called tools.

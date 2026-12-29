@@ -361,3 +361,32 @@ def test_a_length_finish_passes_the_cut_json_through(gateway: GatewayFactory) ->
     with pytest.raises(json.JSONDecodeError):
         json.loads(_content(response))
     assert len(gw.formats) == 1, "the gateway must not retry"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_refusal_reaches_the_client_as_refusal_with_null_content(
+    gateway: GatewayFactory, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """The OpenAI SDK's ``parse()`` would otherwise read the refusal as JSON."""
+    refusal = "I can't help with that."
+
+    async def refuse(*args: object, **kwargs: object) -> ProviderResponse:
+        return ProviderResponse(
+            content="", refusal=refusal, model="m", input_tokens=1, output_tokens=1, cost_usd=0.0
+        )
+
+    monkeypatch.setattr(RecordingAdapter, "complete", refuse)
+    response = gateway(cache=True).chat(response_format=_schema_format(), stream=stream)
+    assert response.status_code == 200, response.text
+    if stream:
+        first = json.loads(response.text.split("\n\n")[0].removeprefix("data: "))
+        message = first["choices"][0]["delta"]
+    else:
+        message = response.json()["choices"][0]["message"]
+    assert message == {"role": "assistant", "content": None, "refusal": refusal}
+
+
+def test_answers_without_a_refusal_keep_their_message_shape(gateway: GatewayFactory) -> None:
+    for fields in ({}, {"response_format": _schema_format()}):
+        message = gateway().chat(**fields).json()["choices"][0]["message"]
+        assert set(message) == {"role", "content"}

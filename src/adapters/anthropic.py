@@ -271,11 +271,17 @@ class AnthropicAdapter(BaseProviderAdapter):
             )
         body = json_object(response)
         content = _extract_anthropic_text(body.get("content", []))
+        refusal: str | None = None
+        if response_format is not None and body.get("stop_reason") == "refusal":
+            # The text explains the refusal instead of following the schema.
+            refusal = content or "Claude refused the request without giving a reason."
+            content = ""
         tool_calls = _extract_anthropic_tool_calls(body.get("content", []))
         input_tokens = nested_int(body, ["usage", "input_tokens"])
         output_tokens = nested_int(body, ["usage", "output_tokens"])
         return ProviderResponse(
             content=content,
+            refusal=refusal,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
