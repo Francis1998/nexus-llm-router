@@ -22,6 +22,7 @@ from router.model_ids import (
     GEMINI_PRO_MODEL,
     GEMINI_SUPERSEDED_EVERYDAY_ID,
     MOONSHOT_BALANCED_MODEL,
+    MOONSHOT_EVERYDAY_ID,
     OPENAI_BALANCED_MODEL,
     OPENAI_EVERYDAY_MODEL,
     OPENAI_FRONTIER_MODEL,
@@ -10610,6 +10611,8 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
         {"vision", "tools", "long_context", "json", "streaming", "audio"}
     ),
     MOONSHOT_BALANCED_MODEL: frozenset({"tools", "long_context", "json", "streaming", "vision"}),
+    # Kimi K3.2 Flash: also outside the default catalog, listed for the same reason.
+    MOONSHOT_EVERYDAY_ID: frozenset({"tools", "long_context", "json", "streaming", "vision"}),
 }
 
 
@@ -10640,6 +10643,7 @@ _KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     GEMINI_EVERYDAY_ID: 1_048_576,
     GEMINI_SUPERSEDED_EVERYDAY_ID: 1_048_576,
     MOONSHOT_BALANCED_MODEL: 1_048_576,
+    MOONSHOT_EVERYDAY_ID: 1_048_576,
 }
 
 

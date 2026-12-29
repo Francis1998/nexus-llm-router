@@ -441,7 +441,7 @@ translated the same way.
   these name-only responses with calls by position, so results the client sent
   in another order (say, Tokyo's weather before Paris's) are reordered.
 
-### Kimi (Kimi K3.1 Pro, Kimi K3.1 Pro Highspeed)
+### Kimi (Kimi K3.1 Pro, Kimi K3.1 Pro Highspeed, Kimi K3.2 Flash)
 
 Kimi's API is OpenAI-compatible: `tools`, `tool_choice`,
 `parallel_tool_calls`, assistant `tool_calls`, `tool` results, and the
@@ -509,8 +509,8 @@ Pro) lists `tools`; `GET /v1/models` shows the same data in
 gate reads `NexusRouter.capability_catalog`, a
 [`ModelCapabilityCatalog`](CAPABILITY_CATALOG_GUIDE.md) seeded with those
 capabilities for every catalog model. When you add your own models to the
-catalog, declare their tool support (nexus already knows it for `gemini-helium` and
-`gemini-4-hydrogen`):
+catalog, declare their tool support (nexus already knows it for `gemini-helium`,
+`gemini-4-hydrogen` and `kimi-k3.2-flash`):
 
 ```python
 router = NexusRouter(settings, adapter_registry, model_catalog=my_catalog)

@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2478%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2479%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -169,8 +169,8 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 
 ## Current Model Stack
 
-Verified on 2026-12-13 against the provider docs, and the Google pages again on
-2026-12-24:
+Verified on 2026-12-13 against the provider docs, the Google pages again on
+2026-12-24, and the Kimi pages again on 2026-12-29:
 [OpenAI models](https://developers.openai.com/api/docs/models) (including
 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol), and the
@@ -184,7 +184,8 @@ Verified on 2026-12-13 against the provider docs, and the Google pages again on
 [pricing](https://aistudio.google.com/docs/pricing),
 [changelog](https://aistudio.google.com/docs/changelog) and
 [deprecations](https://aistudio.google.com/docs/deprecations), and
-[Kimi models](https://platform.kimi.ai/docs/models).
+[Kimi models](https://platform.kimi.ai/docs/models) and
+[pricing](https://platform.kimi.ai/docs/pricing/chat).
 
 Default catalog (`src/router/config.py`), in catalog order:
 
@@ -223,6 +224,7 @@ to it; see [How completions are priced](CONFIGURATION.md#how-completions-are-pri
 | `gemini-helium` | $1.50 / $7.50 | 1,048,576 | Released 2026-12-18; Google's model for high-volume and everyday work, on the free and paid tiers |
 | `gemini-4-hydrogen` | $1.50 / $7.50 | 1,048,576 | Succeeded by `gemini-helium` at the same price; still served and priced |
 | `gemini-3.5-flash-lite` | $0.30 / $2.50 | 1,048,576 | Google's fastest, lowest-cost model |
+| `kimi-k3.2-flash` | $0.30 / $1.20 | 1,048,576 | Released December 2026; Kimi's model for high-volume and latency-sensitive work. [How to opt in](CONFIGURATION.md#opt-in-to-kimi-k32-flash) |
 | `kimi-k3.1-pro-highspeed` | $4 / $20 | 1,048,576 | |
 | `kimi-k3` | $3 / $15 | 1,048,576 | |
 

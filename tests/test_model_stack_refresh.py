@@ -58,7 +58,7 @@ CURRENT_MODELS = {
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
     ),
-    "moonshot": ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
+    "moonshot": ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash", "kimi-k3"),
 }
 # A general prompt that no rule-based rule claims, so an explicit model is honored.
 GENERAL_PROMPT = (
@@ -107,6 +107,8 @@ LIST_PRICES: dict[str, tuple[float, float]] = {
     "gemini-3.5-flash-lite": (0.30, 2.50),
     "kimi-k3.1-pro": (2.0, 10.0),
     "kimi-k3.1-pro-highspeed": (4.0, 20.0),
+    # Added, and every Kimi row re-checked, on 2026-12-29.
+    "kimi-k3.2-flash": (0.30, 1.20),
     "kimi-k3": (3.0, 15.0),
 }
 
@@ -188,6 +190,8 @@ async def _captured_payload(
         # the same price. Its id has no "gemini-4" marker, so it needs its own.
         ("gemini-helium", ModelTier.MID),
         ("google/gemini-helium", ModelTier.MID),
+        # December 2026: Kimi's first Flash model is an economy model, not a K3 frontier one.
+        ("kimi-k3.2-flash", ModelTier.ECONOMY),
     ],
 )
 def test_infer_model_tier_classifies_current_lineups(model: str, tier: ModelTier) -> None:
@@ -371,6 +375,62 @@ def test_default_catalog_routes_to_current_models_with_matching_prices() -> None
     for model, candidate in catalog.items():
         expected = adapters[candidate.provider].estimate_cost(model, 1_000, 1_000)
         assert candidate.estimate_cost(1_000, 1_000) == pytest.approx(expected), model
+
+
+async def test_opt_in_kimi_flash_serves_tool_requests_at_list_price(tmp_path: Path) -> None:
+    """A catalog row is all an operator adds to pin Kimi K3.2 Flash, tools included.
+
+    Without built-in capabilities the tool gate skipped the model, so a request that
+    named it and offered a tool was answered by another model.
+    """
+    catalog = default_model_catalog()
+    catalog["kimi-k3.2-flash"] = catalog["kimi-k3.1-pro"].model_copy(
+        update={
+            "model": "kimi-k3.2-flash",
+            "quality_score": 0.70,
+            "input_cost_per_1k": 0.0003,
+            "output_cost_per_1k": 0.0012,
+        }
+    )
+    adapters: dict[str, BaseProviderAdapter] = {
+        name: MockProviderAdapter(name) for name in ("openai", "anthropic", "google")
+    }
+    adapters["moonshot"] = _adapters()["moonshot"]
+    router = NexusRouter(
+        RouterSettings(
+            audit_log_path=str(tmp_path / "audit.jsonl"),
+            spend_ledger_path=str(tmp_path / "spend.sqlite3"),
+        ),
+        AdapterRegistry(adapters),
+        model_catalog=catalog,
+    )
+    provider_response = MagicMock(status_code=200)
+    provider_response.json.return_value = {
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10_000, "completion_tokens": 2_000},
+    }
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.post = AsyncMock(return_value=provider_response)
+    tool = ToolDefinition(function=FunctionDefinition(name="get_status"))
+
+    with patch("adapters.moonshot.httpx.AsyncClient", return_value=client):
+        response = await router.complete(
+            RouterRequest(
+                request_id="opt-in-kimi",
+                messages=[ChatMessage(content=GENERAL_PROMPT)],
+                requested_model="kimi-k3.2-flash",
+                tool_config=ToolConfig(tools=(tool,)),
+            )
+        )
+
+    assert response.model_used == "kimi-k3.2-flash"
+    assert response.cost_usd == pytest.approx((10_000 * 0.30 + 2_000 * 1.20) / 1_000_000)
+    # Kimi rejects any temperature, top_p, n or penalty other than its fixed value.
+    payload = client.post.await_args.kwargs["json"]
+    assert payload["model"] == "kimi-k3.2-flash"
+    assert set(payload) == {"model", "messages", "max_completion_tokens", "tools"}
 
 
 @pytest.mark.parametrize("model", ["gemini-helium", "gemini-4-hydrogen"])
