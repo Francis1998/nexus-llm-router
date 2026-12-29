@@ -391,6 +391,7 @@ def test_unreadable_provider_answer_is_billed_and_never_logged(
         (SMALL, f"{SMALL}-2024-01-25", 200),
         ("text-embedding-ada-002", "text-embedding-ada-002-v2", 200),
         (SMALL, "text-embedding-3-large", 502),
+        (SMALL, "text-embedding-ada-002-v2", 502),
         (SMALL, f"{SMALL}-experimental", 502),
         (SMALL, "sample patient note", 502),
         (SMALL, 3, 502),
@@ -415,7 +416,8 @@ def test_vectors_of_another_model_are_refused(
     assert response.status_code == status_code, response.text
     assert "patient" not in response.text
     # The provider charges for the model it says it ran.
-    ran = reported if reported in EMBEDDING_MODELS else requested
+    other = {"text-embedding-3-large", "text-embedding-ada-002-v2"}
+    ran = str(reported).removesuffix("-v2") if reported in other else requested
     assert gw.ledger.summary().by_model == {
         ran: pytest.approx(EMBEDDING_MODELS[str(ran)].input_cost_per_1m)
     }
@@ -486,6 +488,53 @@ def test_missing_usage_is_billed_at_an_upper_bound(gateway: Callable[..., Gatewa
     assert body["usage"]["prompt_tokens"] == 18 + 8192
     assert body["nexus"]["usage_estimated"] is True
     assert gw.ledger.summary().total_cost_usd == pytest.approx((18 + 8192) * 0.02 / 1e6)
+
+
+def test_missing_usage_of_another_model_is_billed_with_that_models_limits(
+    gateway: Callable[..., Gateway], provider_http: Callable[..., list[httpx.Request]]
+) -> None:
+    provider_http(embeddings=[{"values": [0.0] * 128}], model=GEMINI)
+    gw = gateway({"google": GoogleGeminiAdapter("g-key", 5.0)})
+
+    response = gw.embed(model="gemini-embedding-001", input="x" * 10_000, dimensions=128)
+
+    assert response.status_code == 502
+    assert gw.ledger.summary().by_model == {GEMINI: pytest.approx(8192 * 0.20 / 1e6)}
+
+
+def test_google_budget_check_uses_the_amount_recorded_without_usage(
+    gateway: Callable[..., Gateway],
+) -> None:
+    """Google may report no token count; an admitted request must still fit the budget."""
+    gw = gateway(auth_mode="virtual_keys", master_key=MASTER_KEY)
+    headers = gw.create_key(max_budget_usd=0.0003)
+
+    refused = gw.embed(headers=headers, model=GEMINI, dimensions=128, input="x" * 4000)
+
+    assert _error(refused) == (402, "budget_exceeded", None)
+    assert gw.adapters["google"].calls == []
+    accepted = gw.embed(headers=headers, model=GEMINI, dimensions=128, input="x" * 1400)
+    assert accepted.status_code == 200
+
+
+def test_cancelled_request_still_stores_its_paid_answer(gateway: Callable[..., Gateway]) -> None:
+    """The provider charges for a call that has started, so a retry must find its answer."""
+    gw = gateway()
+    gw.adapters["openai"].outcomes = [0.05]
+    payload = EmbeddingCreateRequest(model=SMALL, input="refund policy", dimensions=8)
+    request = Request({"type": "http", "headers": []})
+
+    async def cancel_then_retry() -> int:
+        first = asyncio.create_task(main.create_embeddings(payload, request, "batch-1"))
+        await asyncio.sleep(0.01)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await asyncio.sleep(0.3)
+        return (await main.create_embeddings(payload, request, "batch-1")).status_code
+
+    assert asyncio.run(cancel_then_retry()) == 200
+    assert len(gw.adapters["openai"].calls) == gw.ledger.summary().request_count == 1
 
 
 def test_validation_errors_authenticate_first(gateway: Callable[..., Gateway]) -> None:

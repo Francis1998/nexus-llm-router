@@ -1039,7 +1039,7 @@ class NexusRouter:
         router_requests_total.labels(EMBEDDINGS_LABEL, state_machine.current_state.value).inc()
         state_machine.transition(RequestState.CLASSIFIED)
         texts = self._pii_scrubber.scrub_texts(request.texts)
-        estimated_cost = model.cost(estimate_embedding_tokens(texts))
+        estimated_cost = model.cost(estimate_embedding_tokens(model, texts))
         state_machine.transition(RequestState.ROUTED)
         attempt_errors: list[Exception] = []
 
@@ -1145,8 +1145,8 @@ class NexusRouter:
         number (up to 6.3 million), so it runs in a worker thread.
         """
         model = request.embedding_model
-        usage = billed_usage(answer, model, texts)
         billed = billed_model(answer.reported_model, model, self._embedding_catalog)
+        usage = billed_usage(answer, billed, texts)
         cost_usd = billed.cost(usage.input_tokens)
         self._settle_spend(
             request,

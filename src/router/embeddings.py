@@ -48,6 +48,7 @@ class EmbeddingModel(BaseModel):
     max_inputs: int = Field(default=MAX_EMBEDDING_INPUTS, ge=1)
     default_dimensions: int = Field(ge=1)
     min_dimensions: int | None = Field(default=None, ge=1)
+    may_omit_usage: bool = False
 
     def supports_dimensions(self, dimensions: int) -> bool:
         """Return whether the model can return vectors of this length on request.
@@ -110,6 +111,7 @@ EMBEDDING_MODELS = MappingProxyType(
                 input_cost_per_1m=0.20,
                 max_input_tokens=8192,
                 max_inputs=_MAX_GOOGLE_INPUTS,
+                may_omit_usage=True,
                 default_dimensions=3072,
                 min_dimensions=128,
             ),
@@ -119,6 +121,7 @@ EMBEDDING_MODELS = MappingProxyType(
                 input_cost_per_1m=0.15,
                 max_input_tokens=2048,
                 max_inputs=_MAX_GOOGLE_INPUTS,
+                may_omit_usage=True,
                 default_dimensions=3072,
                 min_dimensions=128,
             ),
@@ -173,9 +176,26 @@ class EmbeddingUsage:
     estimated: bool
 
 
-def estimate_embedding_tokens(texts: Sequence[str]) -> int:
-    """Return the token estimate used for the budget check before dispatch."""
+def estimate_embedding_tokens(model: EmbeddingModel, texts: Sequence[str]) -> int:
+    """Return the token estimate used for the budget check before dispatch.
+
+    Google's reference lists a token count in the answer, but some clients report
+    none. The check then uses the count that would be recorded, so that an admitted
+    request cannot cost more than the check allowed.
+    """
+    if model.may_omit_usage:
+        return _highest_tokens(model, texts)
     return sum(estimate_prompt_tokens(text) for text in texts)
+
+
+def _highest_tokens(model: EmbeddingModel, texts: Sequence[str]) -> int:
+    """Return one token per UTF-8 byte, up to the model's own limits.
+
+    This is several times what a tokenizer finds in ordinary text.
+    """
+    sizes = (len(text.encode("utf-8", "replace")) for text in texts)
+    tokens = sum(min(size, model.max_input_tokens) for size in sizes)
+    return min(tokens, model.max_request_tokens or tokens)
 
 
 def billed_usage(
@@ -184,14 +204,11 @@ def billed_usage(
     """Return the tokens to bill: the provider's count, else a deliberately high estimate.
 
     Recorded spend is never corrected later, so the fallback must not let a key
-    spend more than its budget. It counts one token per UTF-8 byte, several times
-    what a tokenizer finds in ordinary text, up to the model's own limits.
+    spend more than its budget.
     """
     if answer.input_tokens:
         return EmbeddingUsage(answer.input_tokens, estimated=False)
-    sizes = (len(text.encode("utf-8", "replace")) for text in texts)
-    tokens = sum(min(size, model.max_input_tokens) for size in sizes)
-    return EmbeddingUsage(min(tokens, model.max_request_tokens or tokens), estimated=True)
+    return EmbeddingUsage(_highest_tokens(model, texts), estimated=True)
 
 
 def texts_digest(texts: Sequence[str]) -> str:
@@ -224,8 +241,10 @@ def billed_model(
     """Return the model whose price applies: the one the provider says it ran, if known."""
     if is_same_model(reported, model.model):
         return model
-    ran = catalog.get((reported or "").rpartition("/")[2])
-    return ran if ran is not None and ran.provider == model.provider else model
+    for other in catalog.values():
+        if other.provider == model.provider and is_same_model(reported, other.model):
+            return other
+    return model
 
 
 def ordered_vectors(

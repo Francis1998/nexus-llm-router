@@ -114,7 +114,12 @@ from observability.tracing import configure_tracing
 from router.analyzer import estimate_prompt_tokens
 from router.audit import AuditLog
 from router.config import RouterSettings, load_settings
-from router.embeddings import EmbeddingRequest, EmbeddingResult, embedding_circuit
+from router.embeddings import (
+    EmbeddingModel,
+    EmbeddingRequest,
+    EmbeddingResult,
+    embedding_circuit,
+)
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
 from router.prompt_registry import PromptRegistry, RenderedPrompt
@@ -1333,11 +1338,36 @@ async def _create_embeddings(
         if isinstance(claim, IdempotencyRecord):
             return _billed_embeddings_response(claim.status_code, claim.response_json.encode())
         reservation = claim
+    # The provider charges for a call that has started, so a cancelled request must not
+    # stop it: its spend is recorded and its answer stored for a repeat of the key.
+    call = asyncio.create_task(
+        _call_embeddings(payload, request, caller, model, texts, x_tenant_id, reservation)
+    )
+    _embedding_calls.add(call)
+    call.add_done_callback(_embedding_calls.discard)
+    return await asyncio.shield(call)
+
+
+_embedding_calls: set[asyncio.Task[Response]] = set()
+"""Running embedding calls: the event loop itself keeps only weak references to tasks."""
+
+
+async def _call_embeddings(
+    payload: EmbeddingCreateRequest,
+    request: Request,
+    caller: _Caller,
+    model: EmbeddingModel,
+    texts: tuple[str, ...],
+    x_tenant_id: str | None,
+    reservation: IdempotencyReservation | None,
+) -> Response:
+    """Call the provider, then store and return its answer or the billed error."""
+    guards = get_gateway_guards()
     outcome: EmbeddingResult | GatewayError
     try:
         if reservation is not None:
             caller = _meter_embeddings(request, caller, model.model, x_tenant_id)
-        outcome = await router.embed(
+        outcome = await get_router().embed(
             EmbeddingRequest(
                 request_id=uuid4().hex,
                 api_key_id=caller.api_key_id,
@@ -1353,7 +1383,9 @@ async def _create_embeddings(
         )
     except BILLED_ERRORS as exception:
         outcome = routing_error(exception)
-    except BaseException as exception:
+    except Exception as exception:
+        # Not on cancellation (a shutdown): the provider may have charged by then, so the
+        # key stays held until its lease ends.
         if reservation is not None:
             guards.release_idempotency(reservation)
         if isinstance(exception, ROUTING_ERRORS):

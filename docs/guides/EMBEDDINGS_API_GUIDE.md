@@ -147,6 +147,8 @@ again. You get the stored answer, and the provider is not called or paid a secon
   can still fetch the answer.
 - While the first request is running, a second one with the same key gets a 409. The
   key is held long enough for every attempt, its timeout, and the waits between them.
+- If the gateway stops during the call, it cannot know whether the provider charged.
+  The key then stays held until that time ends (300 seconds by default).
 
 ## Why the gateway never switches the model
 
@@ -219,7 +221,7 @@ documents. Add these prefixes yourself; the gateway does not change your text.
 | Control | On `/v1/embeddings` |
 | --- | --- |
 | [Virtual keys](VIRTUAL_KEYS_GUIDE.md) | Same authentication, budget (402), requests per minute (429), and expiry. Put embedding model ids in the key's `models`. A key **without** a `models` list can use every embedding model. |
-| Budget check before the call | Estimated from the text length (about four characters per token). Spend is not reserved, so requests that run at the same time on one key can together exceed its budget, as on chat. |
+| Budget check before the call | Estimated from the text length: about four characters per token for OpenAI, one token per UTF-8 byte for Google, whose answers may come without a token count. For OpenAI the real count can be higher, mostly for text that is not English, so one request can take a key slightly over its budget; the next one is refused. Spend is not reserved, so requests that run at the same time on one key can together exceed its budget, as on chat. |
 | Spend ledger, `GET /v1/spend`, budget alerts | Settled cost by key, user, and model. |
 | Audit log and logs | One audit line with `"record_type": "embedding"`: requested and billed model, number of texts, tokens, cost, attempts, and a SHA-256 of the texts. Failed calls are logged by error class and HTTP status only. No texts and no vectors. |
 | Personal data scrubbing | `NEXUS_ENABLE_PII_SCRUBBING=true` replaces emails and phone numbers before the call. This changes the vectors, so use one setting for documents and queries. |
@@ -285,7 +287,8 @@ under the same keys, budgets, and audit log as its chat traffic.
 - Responses can be large. The largest one (2,048 vectors of 3072 numbers) is 34 MB
   with `base64` and 135 MB as JSON numbers; one such vector takes 16 KB in `base64`.
   Checking and writing it took 0.1 s and 1.5 s on a laptop. This runs beside other
-  requests, which waited at most 0.06 s. A proxy in front of the gateway may refuse or
+  requests. Reading the provider's answer does not: it held them up for 0.06 s, both
+  for the largest OpenAI answer and for 100 Google vectors. A proxy in front of the gateway may refuse or
   cut off bodies of this size, so check its limits. To stay small, use `base64`, fewer
   texts per request, or shorter vectors.
 
