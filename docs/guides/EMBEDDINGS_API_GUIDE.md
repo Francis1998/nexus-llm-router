@@ -165,8 +165,10 @@ index looking normal, and search results would be wrong from then on.
 So the model you name answers, or the request fails:
 
 - A timeout, a connection error, or HTTP 408, 409, 429, or 5xx is retried on the
-  **same model**, two attempts in total by default. A timed-out attempt may still
-  be billed by the provider, and the gateway cannot see that charge.
+  **same model**, two attempts in total by default. If no answer arrived before the
+  timeout, the provider may still have charged, and the gateway cannot see that. Once
+  the provider has sent a success status, the call counts as charged and is not
+  repeated, even if the rest of the answer is lost.
 - Missing or refused credentials are not retried. A request the provider refuses
   (400, 413, 422) is returned with the provider's status.
 - After three failures in a row the provider's embeddings are paused for 60 seconds.
@@ -182,14 +184,15 @@ to it.
 ## Checks on the provider's answer
 
 The gateway returns vectors only if there is exactly one per input, each has the
-expected length, and every value is a finite number. Vectors that arrive out of
+expected length, every value is a finite number, and at least one is not zero (an
+all-zero vector has no direction, so it cannot be compared). Vectors that arrive out of
 order are sorted by `index`. If the provider names the model that ran, it must be
 the one you asked for; a path, version, or date around the same id, such as
 `text-embedding-ada-002-v2`, is accepted. OpenAI's answers name the model. The
 Google reference shows no such field, so a missing name is accepted.
 
 Anything else is a 502 `invalid_provider_response`, including a success answer that
-cannot be read. The provider charges for it, so:
+cannot be read or that breaks off. The provider charges for it, so:
 
 - Its cost is recorded, from the provider's token count or, without one, the high
   estimate described above.
@@ -223,7 +226,7 @@ documents. Add these prefixes yourself; the gateway does not change your text.
 | Control | On `/v1/embeddings` |
 | --- | --- |
 | [Virtual keys](VIRTUAL_KEYS_GUIDE.md) | Same authentication, budget (402), requests per minute (429), and expiry. Put embedding model ids in the key's `models`. A key **without** a `models` list can use every embedding model. |
-| Budget check before the call | Estimated from the text length: about four characters per token for OpenAI, one token per UTF-8 byte for Google, whose answers may come without a token count. For OpenAI the real count can be higher, mostly for text that is not English, so one request can take a key slightly over its budget; the next one is refused. Spend is not reserved, so requests that run at the same time on one key can together exceed its budget, as on chat. |
+| Budget check before the call | Uses one token per UTF-8 byte, up to the model's token limits: the most a request can record. That is about four times the real cost of English text, so a key with very little budget left is refused a little early. Spend is not reserved, so requests that run at the same time on one key can together exceed its budget, as on chat. |
 | Spend ledger, `GET /v1/spend`, budget alerts | Settled cost by key, user, and model. |
 | Audit log and logs | One audit line with `"record_type": "embedding"`: requested and billed model, number of texts, tokens, cost, attempts, and a SHA-256 of the texts. Failed calls are logged by error class and HTTP status only. No texts and no vectors. |
 | Personal data scrubbing | `NEXUS_ENABLE_PII_SCRUBBING=true` replaces emails and phone numbers before the call. This changes the vectors, so use one setting for documents and queries. |
@@ -298,7 +301,7 @@ under the same keys, budgets, and audit log as its chat traffic.
 
 ## How this demo was recorded
 
-Recorded on 2026-12-24 from a real run of `scripts/serve_mock.py` and
+Recorded on 2026-12-29 from a real run of `scripts/serve_mock.py` and
 [`scripts/embeddings_api_demo.py`](../../scripts/embeddings_api_demo.py), which uses
 the official OpenAI Python SDK. The verbatim output below was rendered with
 `scripts/render_transcript_gif.py --rows 30 --type-steps 4 --font-size 13`.
@@ -313,7 +316,7 @@ $ curl -s "localhost:8794/v1/models?output_modalities=embeddings" -H "x-api-key:
 ["gemini-embedding-2",3072,0.2]
 ["gemini-embedding-001",3072,0.15]
 $ uv run --quiet --no-project --with openai python scripts/embeddings_api_demo.py --base-url http://localhost:8794/v1
-key 'search': models=['text-embedding-3-small'] budget=$0.000002
+key 'search': models=['text-embedding-3-small'] budget=$0.000005
 4 vectors x 512 dimensions, 41 tokens, $0.00000082
 
 How many days until a refund is issued?
@@ -323,7 +326,7 @@ How many days until a refund is issued?
 
 other model   HTTP 403 model_not_allowed: This API key may not use model 'gemini-embedding-2'. Allowed models: text-embedding-3-small.
 wrong length  HTTP 400 invalid_value: Invalid value for 'dimensions': 4096. text-embedding-3-small supports 1 to 1536.
-over budget   HTTP 402 budget_exceeded: API key budget exceeded for vk_68b1520fc3dee2c8adbd0d24: text-embedding-3-small is estimated at $0.000008 and $0.000001 is left in the budget window
+over budget   HTTP 402 budget_exceeded: API key budget exceeded for vk_4f2282af39bc37db2b3658a4: text-embedding-3-small is estimated at $0.000030 and $0.000004 is left in the budget window
 $ tail -n 1 migrations/audit-log.jsonl | jq '{chosen_model, input_count, input_sha256, dimensions, input_tokens, token_cost, state}'
 {
   "chosen_model": "text-embedding-3-small",

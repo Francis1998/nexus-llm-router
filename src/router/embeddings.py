@@ -18,7 +18,6 @@ from types import MappingProxyType
 from pydantic import BaseModel, ConfigDict, Field
 
 from adapters.base import ProviderEmbeddings
-from router.analyzer import estimate_prompt_tokens
 from router.schemas import ChatMessage, RouterRequest
 
 EMBEDDINGS_LABEL = "embeddings"
@@ -48,7 +47,6 @@ class EmbeddingModel(BaseModel):
     max_inputs: int = Field(default=MAX_EMBEDDING_INPUTS, ge=1)
     default_dimensions: int = Field(ge=1)
     min_dimensions: int | None = Field(default=None, ge=1)
-    may_omit_usage: bool = False
 
     def supports_dimensions(self, dimensions: int) -> bool:
         """Return whether the model can return vectors of this length on request.
@@ -111,7 +109,6 @@ EMBEDDING_MODELS = MappingProxyType(
                 input_cost_per_1m=0.20,
                 max_input_tokens=8192,
                 max_inputs=_MAX_GOOGLE_INPUTS,
-                may_omit_usage=True,
                 default_dimensions=3072,
                 min_dimensions=128,
             ),
@@ -121,7 +118,6 @@ EMBEDDING_MODELS = MappingProxyType(
                 input_cost_per_1m=0.15,
                 max_input_tokens=2048,
                 max_inputs=_MAX_GOOGLE_INPUTS,
-                may_omit_usage=True,
                 default_dimensions=3072,
                 min_dimensions=128,
             ),
@@ -176,22 +172,12 @@ class EmbeddingUsage:
     estimated: bool
 
 
-def estimate_embedding_tokens(model: EmbeddingModel, texts: Sequence[str]) -> int:
-    """Return the token estimate used for the budget check before dispatch.
-
-    Google's reference lists a token count in the answer, but some clients report
-    none. The check then uses the count that would be recorded, so that an admitted
-    request cannot cost more than the check allowed.
-    """
-    if model.may_omit_usage:
-        return _highest_tokens(model, texts)
-    return sum(estimate_prompt_tokens(text) for text in texts)
-
-
-def _highest_tokens(model: EmbeddingModel, texts: Sequence[str]) -> int:
+def highest_embedding_tokens(model: EmbeddingModel, texts: Sequence[str]) -> int:
     """Return one token per UTF-8 byte, up to the model's own limits.
 
-    This is several times what a tokenizer finds in ordinary text.
+    This is about four times what a tokenizer finds in English text. The budget
+    check before dispatch and the spend recorded without a provider count both use
+    it, so an admitted request never records more than the check allowed.
     """
     sizes = (len(text.encode("utf-8", "replace")) for text in texts)
     tokens = sum(min(size, model.max_input_tokens) for size in sizes)
@@ -208,7 +194,7 @@ def billed_usage(
     """
     if answer.input_tokens:
         return EmbeddingUsage(answer.input_tokens, estimated=False)
-    return EmbeddingUsage(_highest_tokens(model, texts), estimated=True)
+    return EmbeddingUsage(highest_embedding_tokens(model, texts), estimated=True)
 
 
 def texts_digest(texts: Sequence[str]) -> str:
@@ -262,8 +248,9 @@ def ordered_vectors(
 
     Raises:
         ValueError: If an input has no vector or several, or a vector has another
-            length or a value that is not a finite 32-bit float. A caller storing
-            such vectors would corrupt its index without noticing.
+            length, a value that is not a finite 32-bit float, or only zeros, which
+            have no direction and so no cosine similarity. A caller storing such
+            vectors would corrupt its index without noticing.
     """
     if len(answer.vectors) != count:
         raise ValueError(f"{len(answer.vectors)} vectors for {count} inputs")
@@ -279,5 +266,7 @@ def ordered_vectors(
             )
         if not all(map(isfinite, values)):
             raise ValueError(f"a vector with values that are not finite for input {index}")
+        if not any(values):
+            raise ValueError(f"an all-zero vector for input {index}")
         ordered.append(values)
     return tuple(ordered)

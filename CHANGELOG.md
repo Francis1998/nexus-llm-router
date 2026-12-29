@@ -19,7 +19,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 - **[Embeddings API](docs/guides/EMBEDDINGS_API_GUIDE.md)** (`POST /v1/embeddings`): OpenAI-compatible embeddings with `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, `gemini-embedding-2`, and `gemini-embedding-001`, under the same virtual keys, budgets, rate limits, spend ledger, audit log, timeout, and metrics as chat.
-  - A transient failure is retried on the same model only (`NEXUS_EMBEDDING_MAX_ATTEMPTS`, `NEXUS_EMBEDDING_RETRY_BACKOFF_SECONDS`). An answer from another model, or with missing, repeated, or wrongly sized vectors, is a 502, is still billed, and is replayed rather than paid again under the same `Idempotency-Key`.
+  - A transient failure is retried on the same model only (`NEXUS_EMBEDDING_MAX_ATTEMPTS`, `NEXUS_EMBEDDING_RETRY_BACKOFF_SECONDS`). An answer from another model, one that breaks off, or one with missing, repeated, wrongly sized, or all-zero vectors is a 502, is still billed, and is replayed rather than paid again under the same `Idempotency-Key`.
   - A request with an `Idempotency-Key` may return at most 100,000 numbers (texts × dimensions), because its answer is stored for replays. Google models take at most 100 texts per request, OpenAI models 2,048.
   - `python -m api.group_preflight --models` accepts embedding model ids, as virtual keys do.
   - Chat routing cannot select an embedding model, and a chat request that names one now gets a 400 instead of an answer from another model. `GET /v1/models` lists embedding models only with `output_modalities=embeddings` or `all`.

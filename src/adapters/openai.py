@@ -17,10 +17,10 @@ from adapters.embeddings import (
     UNREADABLE_ANSWER,
     openai_payload,
     parse_openai,
+    post_embeddings,
 )
 from adapters.http_utils import (
     JsonObject,
-    UnreadableResponseError,
     finish_reason,
     json_object,
     message_text,
@@ -158,12 +158,14 @@ class OpenAIAdapter(BaseProviderAdapter):
         """Return one OpenAI embedding vector per text."""
         if not self._api_key:
             raise ProviderError("OPENAI_API_KEY is not configured")
-        payload = openai_payload(model, texts, dimensions)
-        try:
-            body = await self._post(OPENAI_EMBEDDINGS_URL, payload)
-        except UnreadableResponseError:
-            return UNREADABLE_ANSWER
-        return parse_openai(body)
+        body = await post_embeddings(
+            self.provider_name,
+            OPENAI_EMBEDDINGS_URL,
+            openai_payload(model, texts, dimensions),
+            {"Authorization": f"Bearer {self._api_key}"},
+            self._timeout_seconds,
+        )
+        return UNREADABLE_ANSWER if body is None else parse_openai(body)
 
     async def _post(self, url: str, payload: dict[str, object]) -> JsonObject:
         """POST ``payload`` to an OpenAI endpoint and return the JSON body."""

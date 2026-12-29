@@ -41,7 +41,7 @@ from router.embeddings import (
     billed_model,
     billed_usage,
     embedding_circuit,
-    estimate_embedding_tokens,
+    highest_embedding_tokens,
     is_same_model,
     ordered_vectors,
     texts_digest,
@@ -1062,7 +1062,7 @@ class NexusRouter:
         router_requests_total.labels(EMBEDDINGS_LABEL, state_machine.current_state.value).inc()
         state_machine.transition(RequestState.CLASSIFIED)
         texts = self._pii_scrubber.scrub_texts(request.texts)
-        estimated_cost = model.cost(estimate_embedding_tokens(model, texts))
+        estimated_cost = model.cost(highest_embedding_tokens(model, texts))
         state_machine.transition(RequestState.ROUTED)
         attempt_errors: list[Exception] = []
 

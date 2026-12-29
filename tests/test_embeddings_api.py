@@ -10,7 +10,7 @@ import math
 import sqlite3
 import time
 from array import array
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -319,8 +319,19 @@ def test_invalid_requests_never_reach_a_provider(
         _answer((1, (1.0, 0.0)), (2, (0.0, 1.0))),
         _answer((0, (1.0, 0.0)), (1, (1.0, 0.0, 0.0))),
         _answer((0, (1.0, 0.0)), (1, (math.nan, 0.0))),
+        _answer((0, (1.0, 0.0)), (1, (0.0, -0.0))),
+        _answer((0, (1.0, 0.0)), (1, (1e-60, 0.0))),
     ],
-    ids=["too few", "too many", "repeated index", "index gap", "wrong length", "not finite"],
+    ids=[
+        "too few",
+        "too many",
+        "repeated index",
+        "index gap",
+        "wrong length",
+        "not finite",
+        "all zeros",
+        "zero as a 32-bit float",
+    ],
 )
 def test_mismatched_provider_answer_is_refused_but_billed_once(
     gateway: Callable[..., Gateway], answer: ProviderEmbeddings
@@ -407,7 +418,7 @@ def test_vectors_of_another_model_are_refused(
     """A dated, versioned, or prefixed name of the same model is not a conflict."""
     dimensions = EMBEDDING_MODELS[requested].default_dimensions
     provider_http(
-        data=[_vector(*[0.0] * dimensions)], model=reported, usage={"prompt_tokens": 1_000_000}
+        data=[_vector(*[1.0] * dimensions)], model=reported, usage={"prompt_tokens": 1_000_000}
     )
     gw = gateway({"openai": OpenAIAdapter("sk-test", 5.0)})
 
@@ -493,7 +504,7 @@ def test_missing_usage_is_billed_at_an_upper_bound(gateway: Callable[..., Gatewa
 def test_missing_usage_of_another_model_is_billed_with_that_models_limits(
     gateway: Callable[..., Gateway], provider_http: Callable[..., list[httpx.Request]]
 ) -> None:
-    provider_http(embeddings=[{"values": [0.0] * 128}], model=GEMINI)
+    provider_http(embeddings=[{"values": [1.0] * 128}], model=GEMINI)
     gw = gateway({"google": GoogleGeminiAdapter("g-key", 5.0)})
 
     response = gw.embed(model="gemini-embedding-001", input="x" * 10_000, dimensions=128)
@@ -502,19 +513,87 @@ def test_missing_usage_of_another_model_is_billed_with_that_models_limits(
     assert gw.ledger.summary().by_model == {GEMINI: pytest.approx(8192 * 0.20 / 1e6)}
 
 
-def test_google_budget_check_uses_the_amount_recorded_without_usage(
-    gateway: Callable[..., Gateway],
+@pytest.mark.parametrize("model", [SMALL, GEMINI])
+def test_admitted_request_never_records_more_than_the_budget(
+    gateway: Callable[..., Gateway], model: str
 ) -> None:
-    """Google may report no token count; an admitted request must still fit the budget."""
+    """The check before the call uses the amount recorded when the answer has no token count."""
     gw = gateway(auth_mode="virtual_keys", master_key=MASTER_KEY)
-    headers = gw.create_key(max_budget_usd=0.0003)
+    entry = EMBEDDING_MODELS[model]
+    budget = entry.cost(1_500)
+    headers = gw.create_key(max_budget_usd=budget)
+    no_usage = _answer((0, (1.0,) * 128), tokens=None)
+    gw.adapters[entry.provider].outcomes = [no_usage]
 
-    refused = gw.embed(headers=headers, model=GEMINI, dimensions=128, input="x" * 4000)
-
+    refused = gw.embed(headers=headers, model=model, dimensions=128, input="x" * 4_000)
     assert _error(refused) == (402, "budget_exceeded", None)
-    assert gw.adapters["google"].calls == []
-    accepted = gw.embed(headers=headers, model=GEMINI, dimensions=128, input="x" * 1400)
+    assert gw.adapters[entry.provider].calls == []
+
+    accepted = gw.embed(headers=headers, model=model, dimensions=128, input="x" * 1_400)
     assert accepted.status_code == 200
+    assert gw.ledger.summary().total_cost_usd == pytest.approx(entry.cost(1_400))
+
+
+class _BrokenBody(httpx.AsyncByteStream):
+    """A response body that stops after its first bytes: with an error, or by never ending."""
+
+    def __init__(self, failure: Exception | None) -> None:
+        self._failure = failure
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"data": ['
+        if self._failure is not None:
+            raise self._failure
+        await asyncio.sleep(30)
+
+
+@pytest.mark.parametrize("model", [SMALL, GEMINI])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadError("connection reset"),
+        httpx.RemoteProtocolError("incomplete body"),
+        httpx.DecodingError("bad gzip data"),
+        None,
+    ],
+    ids=["reset", "cut off", "undecodable", "request timeout"],
+)
+def test_answer_lost_after_a_success_status_is_billed_and_not_repeated(
+    gateway: Callable[..., Gateway],
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    failure: Exception | None,
+) -> None:
+    """With the success status the provider has done the work, so a second call pays again."""
+    calls: list[httpx.Request] = []
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, stream=_BrokenBody(failure))
+
+    monkeypatch.setattr(
+        "httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    gw = gateway(
+        {"openai": OpenAIAdapter("sk-test", 5.0), "google": GoogleGeminiAdapter("g-key", 5.0)},
+        provider_settings=ProviderSettings(request_timeout_seconds=0.2),
+    )
+    headers = {"Idempotency-Key": "batch-1"}
+
+    responses = [gw.embed(headers=headers, model=model, dimensions=128) for _ in range(2)]
+
+    assert [_error(response)[:2] for response in responses] == [
+        (502, "invalid_provider_response")
+    ] * 2
+    assert len(calls) == 1
+    # 13 bytes of text: the high estimate, because the token count was lost too.
+    assert gw.ledger.summary().by_model == {
+        model: pytest.approx(EMBEDDING_MODELS[model].cost(13))
+    }
+    (line,) = gw.audit_lines()
+    assert (line["state"], line["usage_estimated"]) == ("FAILED", True)
 
 
 def test_cancelled_request_still_stores_its_paid_answer(gateway: Callable[..., Gateway]) -> None:
@@ -858,9 +937,10 @@ def test_virtual_key_limits_apply(gateway: Callable[..., Gateway]) -> None:
 
 def test_key_budget_counts_settled_embedding_spend(gateway: Callable[..., Gateway]) -> None:
     gw = gateway(auth_mode="virtual_keys", master_key=MASTER_KEY)
-    headers = gw.create_key(max_budget_usd=0.00003)
+    headers = gw.create_key(max_budget_usd=0.00009)
 
-    first = gw.embed(headers=headers, input="x" * 4000)  # 1,000 tokens, $0.00002
+    # Checked as 4,000 tokens ($0.00008), recorded as the 1,000 the provider reports.
+    first = gw.embed(headers=headers, input="x" * 4000)
     second = gw.embed(headers=headers, input="x" * 4000)
 
     assert first.status_code == 200

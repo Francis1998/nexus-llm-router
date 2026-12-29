@@ -8,8 +8,14 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
-from adapters.embeddings import UNREADABLE_ANSWER, google_payload, google_url, parse_google
-from adapters.http_utils import JsonObject, UnreadableResponseError, json_object, nested_int
+from adapters.embeddings import (
+    UNREADABLE_ANSWER,
+    google_payload,
+    google_url,
+    parse_google,
+    post_embeddings,
+)
+from adapters.http_utils import JsonObject, json_object, nested_int
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
     arguments_object,
@@ -155,7 +161,17 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             raise ProviderError("GOOGLE_API_KEY is not configured")
         payload = _build_gemini_payload(messages, max_tokens, tool_config, response_format)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        body = await self._post(url, payload, self._api_key)
+        # Send the key as a header, never as ``?key=``: httpx logs every request
+        # URL at INFO, which would write the key to the gateway logs.
+        headers = {"x-goog-api-key": self._api_key}
+        async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+            response = await client.post(url, json=payload, headers=headers)
+        if response.status_code >= 400:
+            raise ProviderError(
+                f"google request failed with status {response.status_code}",
+                status_code=response.status_code,
+            )
+        body = json_object(response)
         candidates = body.get("candidates", [])
         content = _extract_gemini_text(candidates)
         tool_calls = _extract_gemini_tool_calls(candidates, request_seed(payload))
@@ -183,26 +199,15 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         """Return one Gemini embedding vector per text."""
         if not self._api_key:
             raise ProviderError("GOOGLE_API_KEY is not configured")
-        payload = google_payload(model, texts, dimensions)
-        try:
-            body = await self._post(google_url(model), payload, self._api_key)
-        except UnreadableResponseError:
-            return UNREADABLE_ANSWER
-        return parse_google(model, body)
-
-    async def _post(self, url: str, payload: JsonObject, api_key: str) -> JsonObject:
-        """POST ``payload`` to a Gemini API endpoint and return the JSON body."""
-        # Send the key as a header, never as ``?key=``: httpx logs every request
-        # URL at INFO, which would write the key to the gateway logs.
-        headers = {"x-goog-api-key": api_key}
-        async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-            response = await client.post(url, json=payload, headers=headers)
-        if response.status_code >= 400:
-            raise ProviderError(
-                f"google request failed with status {response.status_code}",
-                status_code=response.status_code,
-            )
-        return json_object(response)
+        # A header, never ``?key=``: httpx logs every request URL at INFO.
+        body = await post_embeddings(
+            self.provider_name,
+            google_url(model),
+            google_payload(model, texts, dimensions),
+            {"x-goog-api-key": self._api_key},
+            self._timeout_seconds,
+        )
+        return UNREADABLE_ANSWER if body is None else parse_google(model, body)
 
     async def stream(
         self,

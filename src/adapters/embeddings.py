@@ -6,6 +6,7 @@ then refuses. A success status means the provider charged for the call, so even 
 unreadable body has to reach the code that records spend.
 """
 
+import asyncio
 import base64
 import math
 import sys
@@ -15,7 +16,7 @@ from collections.abc import Sequence
 import httpx
 
 from adapters.base import IndexedVector, ProviderEmbeddings, ProviderError
-from adapters.http_utils import JsonObject, nested_int
+from adapters.http_utils import JsonObject, UnreadableResponseError, json_object, nested_int
 
 OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings"
 
@@ -30,7 +31,7 @@ _TRANSIENT_STATUS_CODES = frozenset({408, 409, 429})
 _MAX_REPORTED_TOKENS = 2**31 - 1
 
 UNREADABLE_ANSWER = ProviderEmbeddings(vectors=(), input_tokens=None)
-"""Stands for a success response whose body could not be parsed."""
+"""Stands for a success response whose body was lost or could not be parsed."""
 
 
 def is_transient(error: Exception) -> bool:
@@ -45,6 +46,47 @@ def is_transient(error: Exception) -> bool:
     return status_code is not None and (
         status_code in _TRANSIENT_STATUS_CODES or status_code >= 500
     )
+
+
+async def post_embeddings(
+    provider: str, url: str, payload: JsonObject, headers: dict[str, str], timeout_seconds: float
+) -> JsonObject | None:
+    """POST an embeddings request and return the JSON answer, or ``None`` for an unreadable one.
+
+    Status and body are read separately. Once a success status has arrived, the
+    provider charges for the call, so a connection that breaks later, or a request
+    timeout that ends the reading, must not look like a failure that can be retried.
+
+    Args:
+        provider: Provider name for error messages.
+        url: Endpoint URL.
+        payload: Request body.
+        headers: Credential headers.
+        timeout_seconds: Limit for connecting and for each read.
+
+    Returns:
+        The JSON object, or ``None`` when the provider answered but the answer was lost.
+
+    Raises:
+        ProviderError: If the provider answered with another status.
+        httpx.TransportError: If no status arrived.
+    """
+    async with (
+        httpx.AsyncClient(timeout=timeout_seconds) as client,
+        client.stream("POST", url, json=payload, headers=headers) as response,
+    ):
+        if not response.is_success:
+            raise ProviderError(
+                f"{provider} request failed with status {response.status_code}",
+                status_code=response.status_code,
+            )
+        try:
+            await response.aread()
+            return json_object(response)
+        except (httpx.RequestError, UnreadableResponseError, asyncio.CancelledError):
+            # The router's timeout arrives as a cancellation. What is left to do, recording
+            # the spend, is short, so not passing the cancellation on delays nobody.
+            return None
 
 
 def openai_payload(model: str, texts: Sequence[str], dimensions: int | None) -> JsonObject:

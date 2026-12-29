@@ -42,7 +42,7 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://localhost:8794/v1")
     args = parser.parse_args()
 
-    limits = {"alias": "search", "models": [MODEL], "max_budget_usd": 0.000002}
+    limits = {"alias": "search", "models": [MODEL], "max_budget_usd": 0.000005}
     master = {"Authorization": f"Bearer {os.environ['NEXUS_MASTER_KEY']}"}
     created = httpx.post(f"{args.base_url}/keys", json=limits, headers=master).raise_for_status()
     client = OpenAI(base_url=args.base_url, api_key=created.json()["key"], max_retries=0)
