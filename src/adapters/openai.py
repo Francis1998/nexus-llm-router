@@ -5,7 +5,8 @@ tool calls use the Responses API, which every GPT-6.x model supports and
 GPT-6.2 / GPT-6.3 require for tool calling.
 """
 
-from collections.abc import AsyncIterator, Sequence
+import re
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
 
 import httpx
@@ -24,10 +25,12 @@ from adapters.http_utils import (
     json_object,
     message_text,
     nested_int,
+    refusal_text,
 )
 from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
 from router.config import list_rates
 from router.model_ids import GPT6_LONG_PROMPT_THRESHOLD_TOKENS
+from router.response_format import ResponseFormat
 from router.schemas import (
     MIN_TOOL_OUTPUT_TOKENS,
     ChatMessage,
@@ -40,6 +43,15 @@ from router.schemas import (
 )
 
 _LEGACY_MAX_TOKENS_PREFIXES = ("gpt-4", "gpt-3.5")
+# Text models whose OpenAI model page lists structured outputs (checked 2026-12-29),
+# with an optional snapshot date or a fine-tune's ``ft:`` prefix and suffix.
+_JSON_SCHEMA_MODELS = re.compile(
+    r"(ft:)?(?!gpt-4o-2024-05-13)"
+    r"(gpt-4o(-mini)?|gpt-4\.1(-mini|-nano)?|gpt-5(\.\d+)?(-mini|-nano)?"
+    r"|gpt-(5|6)(\.\d+)?-(astra|sol|terra|luna))"
+    r"(-\d{4}-\d{2}-\d{2})?(:.*)?"
+)
+_JSON_MODE_ONLY_MODELS = re.compile(r"gpt-4o-2024-05-13|gpt-4-turbo(-.+)?|gpt-3\.5-turbo(-.+)?")
 _CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 
@@ -89,6 +101,7 @@ class OpenAIAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a normalized OpenAI completion."""
         if not self._api_key:
@@ -101,9 +114,9 @@ class OpenAIAdapter(BaseProviderAdapter):
                     f"max_output_tokens >= {MIN_TOOL_OUTPUT_TOKENS}; got max_tokens={max_tokens}",
                     status_code=400,
                 )
-            payload = _responses_payload(model, messages, max_tokens, tool_config)
+            payload = _responses_payload(model, messages, max_tokens, tool_config, response_format)
             body = await self._post(_RESPONSES_URL, payload)
-            return self._normalize_responses_body(model, body)
+            return self._normalize_responses_body(model, body, response_format)
         chat_payload: dict[str, object] = {
             "model": model,
             "messages": openai_chat_messages(messages),
@@ -115,17 +128,23 @@ class OpenAIAdapter(BaseProviderAdapter):
             chat_payload["max_tokens"] = max_tokens
         else:
             chat_payload["max_completion_tokens"] = max_tokens
+        if response_format is not None:
+            chat_payload["response_format"] = response_format.to_openai()
         body = await self._post(_CHAT_COMPLETIONS_URL, chat_payload)
         choices = body.get("choices", [])
         content = ""
+        refusal: str | None = None
         stop_reason: object = None
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             content = message_text(choices[0].get("message"))
+            if response_format is not None:
+                refusal = refusal_text(choices[0].get("message"))
             stop_reason = choices[0].get("finish_reason")
         input_tokens = nested_int(body, ["usage", "prompt_tokens"])
         output_tokens = nested_int(body, ["usage", "completion_tokens"])
         return ProviderResponse(
-            content=content,
+            content="" if refusal else content,
+            refusal=refusal,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -158,9 +177,12 @@ class OpenAIAdapter(BaseProviderAdapter):
             )
         return json_object(response)
 
-    def _normalize_responses_body(self, model: str, body: JsonObject) -> ProviderResponse:
+    def _normalize_responses_body(
+        self, model: str, body: JsonObject, response_format: ResponseFormat | None = None
+    ) -> ProviderResponse:
         """Normalize a Responses API ``response`` (text, function calls, usage)."""
         text_parts: list[str] = []
+        refusals: list[str] = []
         tool_calls: list[ToolCall] = []
         output = body.get("output")
         for item in output if isinstance(output, list) else []:
@@ -168,6 +190,8 @@ class OpenAIAdapter(BaseProviderAdapter):
                 continue
             if item.get("type") == "message":
                 text_parts.extend(_output_text(item.get("content")))
+                if response_format is not None:
+                    refusals.extend(_output_text(item.get("content"), {"refusal": "refusal"}))
             elif item.get("type") == "function_call":
                 call = _function_call(item)
                 if call is not None:
@@ -177,7 +201,8 @@ class OpenAIAdapter(BaseProviderAdapter):
         input_tokens = nested_int(body, ["usage", "input_tokens"])
         output_tokens = nested_int(body, ["usage", "output_tokens"])
         return ProviderResponse(
-            content="".join(text_parts),
+            content="" if refusals else "".join(text_parts),
+            refusal="".join(refusals) or None,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -192,11 +217,28 @@ class OpenAIAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream normalized OpenAI text chunks, then the final response."""
-        response = await self._complete_once(model, messages, max_tokens, tool_config)
+        response = await self._complete_once(
+            model, messages, max_tokens, tool_config, response_format
+        )
         yield response.content
         yield response
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether OpenAI documents the format for the model's family.
+
+        Audio, speech, and unknown models are left out: a wrong yes costs the
+        client a provider 400 instead of a fallback that works.
+        """
+        if format_type == "json_schema":
+            return _JSON_SCHEMA_MODELS.fullmatch(model) is not None
+        if format_type == "json_object":
+            return any(
+                family.fullmatch(model) for family in (_JSON_SCHEMA_MODELS, _JSON_MODE_ONLY_MODELS)
+            )
+        return False
 
     def has_price(self, model: str) -> bool:
         """Return whether the OpenAI price table lists ``model``."""
@@ -225,14 +267,19 @@ def _replays_tools(messages: list[ChatMessage]) -> bool:
 
 
 def _responses_payload(
-    model: str, messages: list[ChatMessage], max_tokens: int, tool_config: ToolConfig | None
+    model: str,
+    messages: list[ChatMessage],
+    max_tokens: int,
+    tool_config: ToolConfig | None,
+    response_format: ResponseFormat | None = None,
 ) -> dict[str, object]:
     """Translate a chat conversation with tools into a Responses API request.
 
     System messages become ``developer`` input messages in place, assistant
     ``tool_calls`` become ``function_call`` items, and ``tool`` results become
     ``function_call_output`` items paired by ``call_id``. ``store`` is false:
-    nexus is stateless and resends the conversation every turn.
+    nexus is stateless and resends the conversation every turn. The Responses API
+    takes the response format as ``text.format``, with the schema fields inline.
     """
     payload: dict[str, object] = {
         "model": model,
@@ -240,6 +287,10 @@ def _responses_payload(
         "max_output_tokens": max_tokens,
         "store": False,
     }
+    if response_format is not None:
+        chat_format = response_format.to_openai()
+        schema_fields = chat_format.pop("json_schema", {})
+        payload["text"] = {"format": {**chat_format, **schema_fields}}
     if tool_config is None:
         return payload
     payload["tools"] = [
@@ -291,15 +342,21 @@ def _responses_input(messages: list[ChatMessage]) -> list[JsonObject]:
     return items
 
 
-def _output_text(content: object) -> list[str]:
-    """Return the text of a Responses ``message`` item's ``output_text`` / ``refusal`` parts."""
+_TEXT_PARTS = {"output_text": "text", "refusal": "refusal"}
+
+
+def _output_text(content: object, part_fields: Mapping[str, str] = _TEXT_PARTS) -> list[str]:
+    """Return the text of a Responses ``message`` item's ``output_text`` / ``refusal`` parts.
+
+    ``part_fields`` maps the part types to read to the field holding their text.
+    """
     texts: list[str] = []
     for part in content if isinstance(content, list) else []:
         if not isinstance(part, dict):
             continue
-        field = {"output_text": "text", "refusal": "refusal"}.get(str(part.get("type")))
+        field = part_fields.get(str(part.get("type")))
         value = part.get(field) if field else None
-        if isinstance(value, str):
+        if isinstance(value, str) and value:
             texts.append(value)
     return texts
 

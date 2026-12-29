@@ -283,7 +283,9 @@ def _invalid(param: str, reason: str) -> GatewayError:
 
 
 def tool_call_stream_frames(response: RouterResponse) -> list[str]:
-    """Render a finished tool-calling completion as OpenAI ``chat.completion.chunk`` SSE frames.
+    """Render a finished completion as OpenAI ``chat.completion.chunk`` SSE frames.
+
+    Used for tool calling and for JSON response formats.
 
     The provider call is not streamed: nexus waits for the complete answer and
     then sends a role chunk (carrying any text), one ``delta.tool_calls`` chunk
@@ -310,7 +312,10 @@ def tool_call_stream_frames(response: RouterResponse) -> list[str]:
         }
         return f"data: {json.dumps(chunk)}\n\n"
 
-    frames = [frame({"role": "assistant", "content": response.content or None})]
+    opening: dict[str, object] = {"role": "assistant", "content": response.content or None}
+    if response.refusal is not None:
+        opening["refusal"] = response.refusal
+    frames = [frame(opening)]
     frames.extend(
         frame(
             {

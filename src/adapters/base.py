@@ -4,7 +4,9 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
+from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolConfig
 
 
@@ -56,6 +58,9 @@ class BaseProviderAdapter(ABC):
     requests. Adapters translate it, assistant ``tool_calls``, and ``tool``
     results to their provider's function-calling format and report the model's
     calls in ``ProviderResponse.tool_calls``. Adapters never execute tools.
+
+    ``response_format`` is passed the same way, and only to adapters whose
+    :meth:`supports_response_format` accepts its type.
     """
 
     provider_name: str
@@ -66,15 +71,35 @@ class BaseProviderAdapter(ABC):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
-        """Call :meth:`complete`, passing ``tool_config`` only when the request has tools.
+        """Call :meth:`complete`, passing only the options the request uses.
 
         ``stream`` implementations that wrap ``complete`` use this so subclasses
-        overriding ``complete`` without ``tool_config`` keep working.
+        overriding ``complete`` without those options keep working.
         """
-        if tool_config is None:
-            return await self.complete(model, messages, max_tokens)
-        return await self.complete(model, messages, max_tokens, tool_config=tool_config)
+        options: dict[str, Any] = {}
+        if tool_config is not None:
+            options["tool_config"] = tool_config
+        if response_format is not None:
+            options["response_format"] = response_format
+        return await self.complete(model, messages, max_tokens, **options)
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether the adapter can ask ``model`` for this kind of JSON output.
+
+        The router skips a model that cannot. The default is ``False``, so an
+        adapter written before ``response_format`` never drops it silently.
+
+        Args:
+            model: Provider model name.
+            format_type: ``json_object`` or ``json_schema``.
+
+        Returns:
+            ``True`` when ``complete`` and ``stream`` honor the format.
+        """
+        del model, format_type
+        return False
 
     @abstractmethod
     async def complete(
@@ -83,6 +108,7 @@ class BaseProviderAdapter(ABC):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a non-streaming completion.
 
@@ -91,6 +117,7 @@ class BaseProviderAdapter(ABC):
             messages: Chat messages.
             max_tokens: Maximum completion tokens.
             tool_config: Tools offered to the model, when the request has any.
+            response_format: JSON output the answer must have, when the request sets one.
 
         Returns:
             Normalized provider response.
@@ -103,6 +130,7 @@ class BaseProviderAdapter(ABC):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream completion chunks.
 
@@ -111,6 +139,7 @@ class BaseProviderAdapter(ABC):
             messages: Chat messages.
             max_tokens: Maximum completion tokens.
             tool_config: Tools offered to the model, when the request has any.
+            response_format: JSON output the answer must have, when the request sets one.
 
         Yields:
             Text chunks from the provider, optionally followed by one final

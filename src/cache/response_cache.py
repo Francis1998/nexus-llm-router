@@ -23,10 +23,10 @@ class ResponseCache:
     """Exact-match response cache keyed by every generation-affecting input.
 
     Keys cover model, messages (including assistant tool calls and tool
-    results), offered tools and ``tool_choice``, temperature, ``max_tokens``,
-    and the routing strategy, and may be optionally namespaced by tenant so
-    multi-tenant gateways do not share completions across customers. Entries
-    expire after ``ttl_seconds``.
+    results), offered tools and ``tool_choice``, the response format,
+    temperature, ``max_tokens``, and the routing strategy, and may be optionally
+    namespaced by tenant so multi-tenant gateways do not share completions
+    across customers. Entries expire after ``ttl_seconds``.
     """
 
     def __init__(self, ttl_seconds: float = 300.0, *, enabled: bool = True) -> None:
@@ -65,6 +65,7 @@ class ResponseCache:
         max_tokens: int | None = None,
         strategy: str | None = None,
         tools: Mapping[str, Any] | None = None,
+        response_format: str | None = None,
     ) -> str:
         """Build a stable SHA-256 cache key.
 
@@ -81,10 +82,13 @@ class ResponseCache:
             tools: Canonical tool settings (``ToolConfig.canonical()``): a
                 completion produced for one set of tools or ``tool_choice``
                 must not be replayed for another.
+            response_format: ``ResponseFormat.canonical_json()``: a text answer
+                must not be replayed for a JSON request, or one schema's answer
+                for another.
 
         Returns:
-            Hex digest cache key. Requests without tools keep the keys earlier
-            builds produced.
+            Hex digest cache key. Requests without tools or a response format
+            keep the keys earlier builds produced.
         """
         normalized_messages: list[dict[str, object]] = []
         for message in messages:
@@ -109,6 +113,8 @@ class ResponseCache:
         }
         if tools is not None:
             payload["tools"] = dict(tools)
+        if response_format is not None:
+            payload["response_format"] = response_format
         blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 

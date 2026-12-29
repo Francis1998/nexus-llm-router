@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2483%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2517%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -102,6 +102,7 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | Budget alerts | Per-key soft budgets and alert thresholds (default 50 / 80 / 95 % of the hard budget) plus the first 402 per budget window become `budget.*` events recorded once per key and window, audit-logged, and delivered to Standard Webhooks signed endpoints with exponential-backoff retries and an SSRF guard; `GET /v1/keys/{key_id}/alerts` shows delivery status, `POST /v1/alerts/test` sends a signed test event; off by default (`NEXUS_BUDGET_ALERTS_ENABLED`) | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
 | Prompt registry | Durable SQLite registry (`/v1/prompts`) of versioned prompt templates with immutable integer versions, SHA-256 content digests, single-pass injection-safe `{{variable}}` substitution, environment labels (`production`, `staging`) for zero-deploy promotion and instant rollback, dry-run `/render`, and first-class `prompt_id` execution on `/v1/chat/completions` with audit provenance and `X-Nexus-Prompt-*` headers | [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) |
 | Tool calling | OpenAI `tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, and `role: "tool"` results on `POST /v1/chat/completions` (streaming too), translated for OpenAI (Responses API), Anthropic, Gemini, Kimi, and the mock provider; tool requests only route to tool-capable models (400 `tool_calling_unsupported` otherwise), and nexus never executes tools | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) |
+| Structured outputs | OpenAI `response_format` (`json_object`, `json_schema`) on `POST /v1/chat/completions`, translated for OpenAI, Anthropic, Gemini, Kimi, and the mock provider and kept on every fallback; models whose provider lacks the mode are skipped (400 `response_format_unsupported` when none is left) | [Structured outputs guide](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md) |
 | Claude Code gateway | Anthropic tool use on `POST /v1/messages`: `tools`, `tool_choice` (`auto` / `any` / `tool` / `none`), `tool_use` / `tool_result` blocks, and mid-conversation `system` messages, routed to tool-capable models of every provider (Claude Opus 5.5, GPT-6.2 Sol, Gemini 4 Neon, Kimi K3.1 Pro) behind virtual keys and budgets; synthesized `input_json_delta` streaming, `count_tokens` with tools, and `NEXUS_MESSAGES_MODEL_MAP` to map Claude Code's model ids to any provider | [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md) |
 | Feedback loop | `POST /v1/feedback` rates a completed request by its `request_id` (tenant-scoped, idempotent), `GET /v1/feedback/summary` reports Wilson and normal-approximation intervals per model, strategy, domain, or provider, and `feedback-aware` routes by Thompson sampling with a seeded, replayable draw | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) |
 | Reliability | per-provider circuit breakers, health-ranked fallback chains, and no fallback splicing once a stream has started | [Failover-priority guide](docs/guides/FAILOVER_PRIORITY_GUIDE.md), [Fallback scoreboard guide](docs/guides/FALLBACK_SCOREBOARD_GUIDE.md) |
@@ -155,6 +156,7 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 | run Claude Code (or any Anthropic tool loop) on any provider through nexus | [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md) |
 | fill a client's model picker with nexus models | [Models API guide](docs/guides/MODELS_API_GUIDE.md) |
 | give an agent tools (OpenAI function calling across every provider) | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) |
+| get JSON that follows a schema from any provider | [Structured outputs guide](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md) |
 | rate answers and route by user feedback | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) |
 | give each team its own API key, budget, and model list | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
 | get a signed webhook before a key runs out of budget | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
@@ -380,6 +382,10 @@ Tool calling (`tools` → `tool_calls` → the client's `role: "tool"` result �
 
 ![Nexus tool calling demo](assets/demo/tool-calling.gif)
 
+Structured outputs (`response_format`: a pydantic schema, a fallback that keeps the format, `json_object` skipping Claude, two 400s, a stream, and an answer cut by `max_tokens`) with mock providers:
+
+![Nexus structured outputs demo](assets/demo/structured-outputs.gif)
+
 Anthropic tool use on `POST /v1/messages` as Claude Code sends it (`tools` → `tool_use` → the client's `tool_result` → the final answer under Claude Code's model id mapped to GPT-6.2 Sol, then the streamed `input_json_delta` events, `count_tokens` with tools, and two 400s) against the mock-provider server — see the [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md):
 
 ![Nexus Anthropic tool use demo](assets/demo/messages-tool-use.gif)
@@ -530,6 +536,7 @@ Soft rate-limit avoidance demo:
 - **Semantic fuzzy cache** (trigram Jaccard) for near-duplicate prompts
 - **SSE streaming** for `stream=true` chat completions
 - **Tool calling** on `POST /v1/chat/completions`: OpenAI `tools` (up to 128 function tools), `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, and `role: "tool"` results, translated to the OpenAI Responses API (GPT-6.2 requires it for tools), Anthropic `tool_use` / `tool_result`, Gemini `functionDeclarations` / `functionResponse` (thought signatures round-trip in the call id), and Kimi; unpaired calls and results are 400s, tool requests route only to tool-capable models, streams carry `delta.tool_calls`, and arguments and results never reach logs or the audit trail — see `docs/guides/TOOL_CALLING_GUIDE.md`
+- **Structured outputs** on `POST /v1/chat/completions`: OpenAI `response_format` with `json_object` or a strict `json_schema`, sent as each provider's own field, part of the response-cache key and the budget estimate — see `docs/guides/STRUCTURED_OUTPUTS_GUIDE.md`
 - **OpenAI Responses API** (`POST /v1/responses`): text-only subset with the official SSE event stream, OpenAI error envelopes, and a `nexus` routing block — see `docs/guides/RESPONSES_API_GUIDE.md`
 - **Anthropic Messages API** (`POST /v1/messages`, `POST /v1/messages/count_tokens`): text and client tool use for Anthropic SDK apps (`base_url` swap), with Anthropic SSE events, Anthropic error envelopes, `x-api-key` auth, gateway-enforced `stop_sequences`, and a `nexus` routing block; server tools and thinking are rejected with a 400 naming them — see `docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md`
 - **Claude Code gateway**: `tools`, `tool_choice`, `tool_use` / `tool_result` blocks, and mid-conversation `system` messages on `/v1/messages`, translated into the same tool-calling request as `/v1/chat/completions` (capability gate, every adapter, ids kept verbatim), synthesized `input_json_delta` streaming, Anthropic-style validation, and `NEXUS_MESSAGES_MODEL_MAP` — see `docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md`
@@ -803,6 +810,7 @@ Select a strategy with `X-Router-Strategy`:
 | [Models API guide](docs/guides/MODELS_API_GUIDE.md) | OpenAI-compatible model discovery (`GET /v1/models`) with pricing, limits, capabilities, and live health |
 | [Embeddings API guide](docs/guides/EMBEDDINGS_API_GUIDE.md) | OpenAI-compatible embeddings (`POST /v1/embeddings`) with OpenAI and Google models: limits, prices, why the model is never switched, errors |
 | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) | OpenAI tool / function calling on `POST /v1/chat/completions` across OpenAI (Responses API), Anthropic, Gemini, and Kimi, capability-aware routing, streaming, errors, limitations |
+| [Structured outputs guide](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md) | `response_format` with JSON schemas or JSON mode: curl and pydantic examples, support by provider, portable schemas, streaming, caching, errors, limits |
 | [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md) | Anthropic tool use on `POST /v1/messages` for Claude Code and agent loops: setup, model mapping, what works, tool-use reference, streaming events, errors, safety, comparison with claude-code-router and LiteLLM |
 | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) | Request feedback API, Wilson/normal summaries, and `feedback-aware` Thompson-sampling routing |
 | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) | Admin-issued gateway keys with per-key budgets and windows, model allowlists, RPM limits, expiry, rotation, and revocation, enforced on every model endpoint |
@@ -865,4 +873,4 @@ Select a strategy with `X-Router-Strategy`:
 
 Apache-2.0 © [Francis1998](https://github.com/Francis1998)
 
-*Last updated: 2026-12-24*
+*Last updated: 2026-12-29*

@@ -11048,7 +11048,8 @@ class TenantSoftIsolationStrategy(RoutingStrategy):
 class StructuredOutputPreferStrategy(RoutingStrategy):
     """Prefer models with JSON / structured-output capability when requested.
 
-    When ``metadata.requires_json`` or ``metadata.structured_output`` is
+    When the request has a JSON ``response_format``, or
+    ``metadata.requires_json`` or ``metadata.structured_output`` is
     truthy (``true`` / ``1`` / ``yes`` / ``on``, or any other non-empty
     non-falsy token), rank healthy domain-eligible candidates by whether they
     support structured/JSON output, then by quality (descending) and cost
@@ -11100,6 +11101,8 @@ class StructuredOutputPreferStrategy(RoutingStrategy):
     @classmethod
     def _wants_structured_output(cls, request: RouterRequest) -> bool:
         """Return whether the request asks for structured / JSON output."""
+        if request.response_format is not None:
+            return True
         return cls._is_truthy(request.metadata.get("requires_json")) or cls._is_truthy(
             request.metadata.get("structured_output")
         )

@@ -335,6 +335,8 @@ adapters do not surface provider cache/reasoning counters yet.
   completion, so `incomplete_details.reason` is only ever `max_output_tokens`.
 - **Text only, stateless.** No tools, structured outputs, multimodal parts,
   stored responses, or `GET`/`DELETE /v1/responses/{id}` (see the field table).
+  For JSON output use
+  [`response_format` on chat completions](STRUCTURED_OUTPUTS_GUIDE.md).
 - **Sampling parameters are not forwarded** to providers (`temperature` is
   validated, echoed, and cached on; `top_p` is ignored).
 - **Token details are zero.** `cached_tokens` and `reasoning_tokens` are not
