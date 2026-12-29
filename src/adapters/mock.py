@@ -1,14 +1,26 @@
 """Deterministic provider adapter for tests and demos."""
 
 import json
+import math
 from collections.abc import AsyncIterator
 from datetime import datetime
 
 from adapters.base import BaseProviderAdapter, ProviderError
 from adapters.tool_calls import JsonObject, request_seed, stable_call_id
+from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolCall, ToolCallFunction, ToolConfig
 
 _RESULT_PREVIEW_CHARS = 120
+_MAX_EXAMPLE_CHARS = 64 * 1024
+_MAX_EXAMPLE_DEPTH = 64
+_FORMAT_EXAMPLES = {
+    "date": "2026-01-01",
+    "date-time": "2026-01-01T00:00:00Z",
+    "email": "mock@example.com",
+    "time": "00:00:00Z",
+    "uri": "https://example.com/mock",
+    "uuid": "00000000-0000-4000-8000-000000000000",
+}
 
 
 class MockProviderAdapter(BaseProviderAdapter):
@@ -23,6 +35,12 @@ class MockProviderAdapter(BaseProviderAdapter):
     instead (system messages after the results, and text sent in the same turn
     as them, do not change that). Like every adapter, the mock never executes a
     tool.
+
+    A text answer to a request with a ``response_format`` is JSON: an example
+    built from the schema (see :func:`schema_example`), or a small object for
+    ``json_object``. Its length sets the reported output tokens, and a smaller
+    ``max_tokens`` cuts it short, as at a real provider. The mock named ``anthropic`` offers no
+    ``json_object``, like the real one.
     """
 
     def __init__(self, provider_name: str, fail: bool = False, output_tokens: int = 16) -> None:
@@ -44,6 +62,7 @@ class MockProviderAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a deterministic mock completion (or tool call)."""
         if self._fail:
@@ -63,8 +82,11 @@ class MockProviderAdapter(BaseProviderAdapter):
                 finish_reason="length" if truncated else "tool_calls",
                 tool_calls=tool_calls,
             )
+        content = _mock_answer(model, messages)
+        if response_format is not None:
+            content, output_tokens, truncated = _mock_json(content, response_format, max_tokens)
         return ProviderResponse(
-            content=_mock_answer(model, messages),
+            content=content,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -78,15 +100,25 @@ class MockProviderAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream deterministic mock chunks, then the final response."""
-        response = await self._complete_once(model, messages, max_tokens, tool_config)
+        response = await self._complete_once(
+            model, messages, max_tokens, tool_config, response_format
+        )
         # Split into a few chunks so SSE clients exercise multi-frame parsing.
         words = response.content.split(" ")
         for index, word in enumerate(words):
             suffix = " " if index < len(words) - 1 else ""
             yield f"{word}{suffix}"
         yield response
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether the provider this mock stands in for offers the format."""
+        del model
+        if format_type == "json_object":
+            return self.provider_name != "anthropic"
+        return format_type == "json_schema"
 
     def estimate_cost(
         self, model: str, input_tokens: int, output_tokens: int, *, at: datetime | None = None
@@ -178,6 +210,205 @@ def _example_value(name: str, schema: object) -> object:
     if schema_type == "null":
         return None
     return f"mock-{name}"
+
+
+def _mock_json(
+    answer: str, response_format: ResponseFormat, max_tokens: int
+) -> tuple[str, int, bool]:
+    """Return the mock's JSON answer, its output tokens, and whether it was cut short.
+
+    Raises:
+        ProviderError: With HTTP 400 when no example can be built. The schema comes
+            from the client, so it must never count as a provider failure.
+    """
+    max_chars = min(max_tokens * 4, _MAX_EXAMPLE_CHARS)
+    complete = True
+    if response_format.json_schema is None:
+        content = json.dumps({"answer": answer})
+    else:
+        example = _SchemaExample(response_format.json_schema.definition, max_chars)
+        try:
+            content = json.dumps(example.build())
+        except Exception as error:
+            raise ProviderError(
+                f"the mock cannot build an example for this schema ({type(error).__name__})",
+                status_code=400,
+            ) from error
+        complete = example.complete
+    if not complete or len(content) > max_chars:
+        # Always drop something, so that a cut answer never parses as a whole one.
+        content = content[: min(max_chars, len(content) - 1)]
+        complete = False
+    return content, math.ceil(len(content) / 4), not complete
+
+
+def schema_example(schema: JsonObject) -> object:
+    """Build a deterministic value that fits a simple response schema.
+
+    Unlike :func:`schema_example_arguments` it follows local ``$ref``, takes the
+    first non-null ``anyOf`` / ``oneOf`` branch, fills ``minItems``, and respects
+    inclusive and exclusive number bounds, which covers what pydantic and zod
+    generate for ordinary models. It ignores ``pattern`` and string lengths.
+
+    Args:
+        schema: Root JSON Schema.
+
+    Returns:
+        A JSON-serializable value.
+    """
+    return _SchemaExample(schema, _MAX_EXAMPLE_CHARS).build()
+
+
+class _SchemaExample:
+    """Example of a schema, expanded until it reaches ``max_chars`` or the depth limit.
+
+    ``complete`` turns ``False`` when a limit stopped the expansion. A few bytes of
+    schema can ask for gigabytes (``minItems``) or for thousands of nested levels
+    (a chain of ``$ref``), so both are bounded while expanding.
+    """
+
+    def __init__(self, root: JsonObject, max_chars: int) -> None:
+        self._root = root
+        self._chars_left = max_chars
+        self.complete = True
+
+    def build(self) -> object:
+        """Return the example of the root schema."""
+        return self._value("answer", self._root, frozenset(), 0)
+
+    def _spend(self, value: object) -> None:
+        self._chars_left -= len(json.dumps(value))
+        if self._chars_left < 0:
+            self.complete = False
+
+    def _value(self, name: str, node: object, open_refs: frozenset[str], depth: int) -> object:
+        """Return an example of ``node``; ``null`` where a recursive schema has to stop."""
+        if depth > _MAX_EXAMPLE_DEPTH:
+            self.complete = False
+        if not self.complete:
+            return None
+        while isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                node = None if ref in open_refs else self._target(ref)
+                if node is None:
+                    self._spend(None)
+                    return None
+                open_refs |= {ref}
+                continue
+            branch = _first_branch(node, open_refs)
+            if branch is None:
+                break
+            node = branch
+        kind = node.get("type") if isinstance(node, dict) else None
+        if isinstance(kind, list):
+            kind = next((entry for entry in kind if entry != "null"), "null")
+        fixed = isinstance(node, dict) and any(
+            keyword in node for keyword in ("const", "enum", "default", "examples")
+        )
+        if isinstance(node, dict) and not fixed:
+            if kind == "object" or "properties" in node:
+                return self._object(node, open_refs, depth)
+            if kind == "array":
+                return self._array(name, node, open_refs, depth)
+        value = _scalar_example(name, node, kind)
+        self._spend(value)
+        return value
+
+    def _object(self, node: JsonObject, open_refs: frozenset[str], depth: int) -> JsonObject:
+        self._spend({})
+        properties = node.get("properties")
+        if not isinstance(properties, dict):
+            return {}
+        required = node.get("required")
+        names = required if isinstance(required, list) and required else list(properties)
+        result: JsonObject = {}
+        for name, schema in properties.items():
+            if name in names and self.complete:
+                self._spend(name)
+                result[name] = self._value(name, schema, open_refs, depth + 1)
+        return result
+
+    def _array(
+        self, name: str, node: JsonObject, open_refs: frozenset[str], depth: int
+    ) -> list[object]:
+        self._spend([])
+        count = node.get("minItems")
+        count = count if isinstance(count, int) else 1
+        items = node.get("items")
+        if isinstance(items, dict) and items.get("$ref") in open_refs:
+            return []
+        result: list[object] = []
+        while len(result) < count and self.complete:
+            result.append(self._value(name, items, open_refs, depth + 1))
+        return result
+
+    def _target(self, ref: str) -> object:
+        """Return the schema a local ``#/...`` reference points at (``None`` if missing)."""
+        if not ref.startswith("#"):
+            return None
+        node: object = self._root
+        for part in ref.removeprefix("#").split("/")[1:]:
+            node = (
+                node.get(part.replace("~1", "/").replace("~0", "~"))
+                if isinstance(node, dict)
+                else None
+            )
+        return node
+
+
+def _scalar_example(name: str, node: object, kind: object) -> object:
+    """Return an example for a node without object, array, reference, or branches."""
+    if not isinstance(node, dict):
+        return f"mock-{name}"
+    if any(keyword in node for keyword in ("const", "enum", "default", "examples")):
+        return _example_value(name, node)
+    if kind in {"integer", "number"}:
+        return _example_number(node, integer=kind == "integer")
+    if kind == "string" and node.get("format") in _FORMAT_EXAMPLES:
+        return _FORMAT_EXAMPLES[str(node["format"])]
+    return _example_value(name, {"type": kind})
+
+
+def _first_branch(node: JsonObject, open_refs: frozenset[str]) -> object:
+    """Return the ``anyOf`` / ``oneOf`` / single ``allOf`` branch to follow, if any."""
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        branches = node.get(keyword)
+        if not isinstance(branches, list) or not branches:
+            continue
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            if branch.get("type") != "null" and branch.get("$ref") not in open_refs:
+                return branch
+        return branches[-1]
+    return None
+
+
+def _example_number(node: JsonObject, *, integer: bool) -> int | float:
+    """Return a number inside the node's inclusive and exclusive bounds."""
+
+    def bound(keyword: str) -> int | float | None:
+        value = node.get(keyword)
+        return value if isinstance(value, int | float) else None
+
+    minimum, above = bound("minimum"), bound("exclusiveMinimum")
+    maximum, below = bound("maximum"), bound("exclusiveMaximum")
+    if integer:
+        minimum = None if minimum is None else math.ceil(minimum)
+        above = None if above is None else math.floor(above)
+        maximum = None if maximum is None else math.floor(maximum)
+        below = None if below is None else math.ceil(below)
+    lows = [value for value in (minimum, above) if value is not None]
+    highs = [value for value in (maximum, below) if value is not None]
+    if not lows:
+        return min(1, min(highs) - 1) if highs else 1
+    low = max(lows)
+    if low != above:
+        return low
+    if integer or not highs:
+        return low + 1
+    return (low + min(highs)) / 2
 
 
 def _mock_answer(model: str, messages: list[ChatMessage]) -> str:

@@ -43,6 +43,10 @@ an answer is never replayed for another tool set or another tool result, and a
 cached tool-call answer replays its `tool_calls`. Keys of requests without
 tools are unchanged (see the [tool calling guide](TOOL_CALLING_GUIDE.md)).
 
+A `response_format` other than `text` is part of the key, so a text answer is never
+replayed for a JSON request, or one schema's answer for another (see the
+[structured outputs guide](STRUCTURED_OUTPUTS_GUIDE.md)).
+
 ## Configuration
 
 ```bash

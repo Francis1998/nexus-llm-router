@@ -88,6 +88,20 @@ def message_text(message: object) -> str:
     return content if isinstance(content, str) else ""
 
 
+def refusal_text(message: object) -> str | None:
+    """Return the ``refusal`` of an OpenAI-compatible message, or ``None`` when it answered.
+
+    Args:
+        message: The ``choices[i].message`` object.
+
+    Returns:
+        The model's reason for declining, kept apart from ``content`` so a client
+        that asked for JSON does not try to parse it.
+    """
+    refusal = message.get("refusal") if isinstance(message, dict) else None
+    return refusal if isinstance(refusal, str) and refusal else None
+
+
 def nested_int(payload: JsonObject, path: list[str], default: int = 0) -> int:
     """Read a nested integer field.
 

@@ -15,7 +15,7 @@ def estimate_prompt_tokens(prompt_text: str) -> int:
 
     Args:
         prompt_text: Text to estimate: ``RouterRequest.token_estimate_text``
-            (the prompt plus any tool schemas and earlier tool calls), or
+            (the prompt plus any tool schemas, earlier tool calls, and response schema), or
             ``RouterRequest.prompt_text`` for text-only requests.
 
     Returns:

@@ -71,7 +71,9 @@ For a request that uses tools (it offers `tools` or replays tool calls and
 results), the engine then keeps only the attempts whose capability data lists
 `tools`, in the strategy's order, and fails with `ToolCallingUnsupportedError`
 (HTTP 400 `tool_calling_unsupported`) before dispatch when none qualifies; see
-[Tool Calling](#tool-calling).
+[Tool Calling](#tool-calling). A request with a JSON `response_format` is filtered the
+same way by `BaseProviderAdapter.supports_response_format()`; see
+[Structured Outputs](#structured-outputs).
 
 ## Act
 
@@ -284,6 +286,18 @@ POST /v1/chat/completions {tools, tool_choice, messages with tool_calls / role: 
    names only; PII scrubbing covers replayed arguments and tool results.
 
 See [docs/guides/TOOL_CALLING_GUIDE.md](docs/guides/TOOL_CALLING_GUIDE.md).
+
+### Structured Outputs
+
+`response_format` on `/v1/chat/completions` is parsed into a frozen `ResponseFormat`
+(`src/router/response_format.py`, which bounds its size and depth) and travels as
+`RouterRequest.response_format`; `{"type": "text"}` becomes `None`. The engine keeps the
+attempts whose adapter declares the mode (`supports_response_format`, `False` by
+default) and passes the format to each of them. Whether a mode exists is a property of
+the provider's API, so it lives in the adapter rather than in the per-model capability
+data. Cache keys, the idempotency scope, and the token estimate use
+`ResponseFormat.canonical_json()`. Streams are answered like streamed tool requests.
+See [docs/guides/STRUCTURED_OUTPUTS_GUIDE.md](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md).
 
 ### Anthropic tool use on `/v1/messages`
 

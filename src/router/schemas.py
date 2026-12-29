@@ -14,6 +14,8 @@ from pydantic import (
     model_validator,
 )
 
+from router.response_format import StructuredFormat
+
 
 class DomainTag(StrEnum):
     """Supported task domains extracted during observation."""
@@ -377,6 +379,7 @@ class RouterRequest(BaseModel):
     stream: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     tool_config: ToolConfig | None = None
+    response_format: StructuredFormat = None
     prompt_id: str | None = None
     prompt_version: int | None = None
     prompt_digest: str | None = None
@@ -400,9 +403,9 @@ class RouterRequest(BaseModel):
     def token_estimate_text(self) -> str:
         """Return the text the prompt-token estimate counts.
 
-        Providers bill tool definitions and the assistant's earlier tool calls
-        as prompt tokens, so they are appended to ``prompt_text``. Requests
-        without tools estimate exactly ``prompt_text``.
+        Providers bill tool definitions, the assistant's earlier tool calls, and
+        a response schema as prompt tokens, so they are appended to
+        ``prompt_text``. Requests without any estimate exactly ``prompt_text``.
         """
         parts = [self.prompt_text]
         if self.tool_config is not None:
@@ -412,6 +415,8 @@ class RouterRequest(BaseModel):
             for message in self.messages
             for call in message.tool_calls or ()
         )
+        if self.response_format is not None and self.response_format.type == "json_schema":
+            parts.append(self.response_format.canonical_json())
         return "\n".join(parts)
 
 
@@ -521,7 +526,11 @@ when the model stopped to call tools, otherwise ``stop``."""
 
 
 class ProviderResponse(BaseModel):
-    """Provider-normalized completion response."""
+    """Provider-normalized completion response.
+
+    ``refusal`` is set only for requests with a ``response_format``: the model
+    declined, and ``content`` is empty. Other requests get the refusal as text.
+    """
 
     content: str
     model: str
@@ -530,13 +539,15 @@ class ProviderResponse(BaseModel):
     cost_usd: float = Field(ge=0.0)
     finish_reason: FinishReason = "stop"
     tool_calls: list[ToolCall] = Field(default_factory=list)
+    refusal: str | None = None
 
 
 class RouterResponse(BaseModel):
     """Unified completion response returned by Nexus LLM Router.
 
-    ``tool_calls`` is excluded from serialization: the API renders it in
-    ``choices[0].message`` and the ``router`` block does not repeat arguments.
+    ``tool_calls`` and ``refusal`` are excluded from serialization: the API
+    renders them in ``choices[0].message`` and the ``router`` block does not
+    repeat them.
     """
 
     content: str
@@ -550,6 +561,7 @@ class RouterResponse(BaseModel):
     request_id: str
     finish_reason: FinishReason = "stop"
     tool_calls: list[ToolCall] = Field(default_factory=list, exclude=True)
+    refusal: str | None = Field(default=None, exclude=True)
 
 
 class AuditRecord(BaseModel):

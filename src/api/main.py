@@ -1,5 +1,6 @@
 """FastAPI application for Nexus LLM Router."""
 
+import hashlib
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -27,6 +28,7 @@ from api import prompts as prompts_api
 from api.alerts import ALERTS_TEST_PATH, KEY_ALERTS_PATH, AlertAdmin, AlertEventType
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
 from api.errors import (
+    RESPONSE_FORMAT_UNSUPPORTED,
     ROUTING_ERRORS,
     GatewayError,
     anthropic_error_body,
@@ -60,6 +62,7 @@ from api.prompts import (
     PromptRenderRequest,
     PromptVersionCreateRequest,
 )
+from api.response_format import json_mode_error, response_format_validation_error
 from api.responses import (
     RESPONSES_PATH,
     complete_response,
@@ -110,6 +113,7 @@ from router.config import RouterSettings, load_settings
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
 from router.prompt_registry import PromptRegistry, RenderedPrompt
+from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
     KeyLimits,
@@ -645,7 +649,9 @@ def _anthropic_api_key_id(request: Request) -> str:
 _CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 
 
-def _idempotency_scope(idempotency_key: str, path: str) -> str:
+def _idempotency_scope(
+    idempotency_key: str, path: str, response_format: ResponseFormat | None = None
+) -> str:
     """Return the stored key for an ``Idempotency-Key`` sent to one endpoint.
 
     The path keeps endpoints apart, so a Responses key never replays a chat body.
@@ -655,8 +661,14 @@ def _idempotency_scope(idempotency_key: str, path: str) -> str:
     key can start with one. Records that earlier builds stored under client-chosen
     tenants (``X-Tenant-Id`` or end-user ids, which could spell another caller's
     scope) therefore never replay, even when old and new instances share a store.
+    A requested JSON format is part of the scope, so a key first used for a text
+    answer (or another schema) never replays it as the JSON one.
     """
-    return f"\n{path}\n{idempotency_key}"
+    scope = f"\n{path}\n{idempotency_key}"
+    if response_format is None:
+        return scope
+    digest = hashlib.sha256(response_format.canonical_json().encode("utf-8")).hexdigest()
+    return f"{scope}\nresponse_format:{digest}"
 
 
 def _claim_idempotency(
@@ -692,6 +704,11 @@ async def _complete_cached(
         max_tokens=router_request.max_tokens,
         strategy=(router_request.strategy or get_settings().default_strategy).value,
         tools=router_request.tool_config.canonical() if router_request.tool_config else None,
+        response_format=(
+            router_request.response_format.canonical_json()
+            if router_request.response_format
+            else None
+        ),
     )
     cached = cache.get(cache_key)
     if cached is not None and not isinstance(cached, RouterResponse):
@@ -888,6 +905,8 @@ async def chat_completions(
         return JSONResponse(status_code=invalid.status_code, content=invalid.to_openai_body())
     if (invalid := tool_request_error(payload)) is not None:
         return JSONResponse(status_code=invalid.status_code, content=invalid.to_openai_body())
+    if (invalid := json_mode_error(payload.response_format, effective_messages)) is not None:
+        return _openai_error(invalid)
     try:
         strategy = _parse_strategy(x_router_strategy)
         if strategy is None and rendered_prompt is not None:
@@ -906,7 +925,9 @@ async def chat_completions(
     reservation: IdempotencyReservation | None = None
     prompt_headers = _prompt_headers(rendered_prompt)
     if idempotency_key:
-        scoped_key = _idempotency_scope(idempotency_key, _CHAT_COMPLETIONS_PATH)
+        scoped_key = _idempotency_scope(
+            idempotency_key, _CHAT_COMPLETIONS_PATH, payload.response_format
+        )
         existing: IdempotencyRecord | None
         if payload.stream:
             # Streams are never stored, so they only replay a completed response.
@@ -940,13 +961,14 @@ async def chat_completions(
             max_tokens=effective_max_tokens,
             stream=payload.stream,
             tool_config=payload.tool_config(),
+            response_format=payload.response_format,
             prompt_id=rendered_prompt.prompt_id if rendered_prompt is not None else None,
             prompt_version=rendered_prompt.version if rendered_prompt is not None else None,
             prompt_digest=rendered_prompt.digest if rendered_prompt is not None else None,
         )
         if payload.stream:
-            if router_request.uses_tools:
-                stream_response = await _stream_tool_completion(router_request)
+            if router_request.uses_tools or router_request.response_format is not None:
+                stream_response = await _stream_buffered_completion(router_request)
             else:
                 stream_response = _stream_chat_completion(router_request)
             if prompt_headers:
@@ -983,9 +1005,10 @@ async def request_validation_error_handler(
     ``/v1/messages*`` the Anthropic one, and ``/v1/feedback*`` an
     OpenAI-envelope 422. On ``/v1/chat/completions`` an invalid tool-calling
     field (``tools``, ``tool_choice``, ``parallel_tool_calls``, or a message's
-    ``tool_calls`` / ``tool_call_id``) gets an OpenAI-envelope 400, and so does
-    text that is not valid Unicode on any route but ``/v1/messages*``; every other
-    error there, and on every other route, keeps FastAPI's 422s.
+    ``tool_calls`` / ``tool_call_id``) or ``response_format`` gets an
+    OpenAI-envelope 400, and so does text that is not valid Unicode on any route
+    but ``/v1/messages*``; every other error there, and on every other route, keeps
+    FastAPI's 422s.
 
     Args:
         request: FastAPI request object.
@@ -1022,11 +1045,11 @@ async def request_validation_error_handler(
     if (invalid := unicode_error(exception.errors())) is not None:
         return _openai_error(invalid)
     if path == _CHAT_COMPLETIONS_PATH:
-        tool_error = tool_validation_error(exception.errors())
-        if tool_error is not None:
-            return JSONResponse(
-                status_code=tool_error.status_code, content=tool_error.to_openai_body()
-            )
+        field_error = tool_validation_error(
+            exception.errors()
+        ) or response_format_validation_error(exception.errors())
+        if field_error is not None:
+            return _openai_error(field_error)
     if path != RESPONSES_PATH:
         return await request_validation_exception_handler(request, exception)
     error = validation_error(exception.errors())
@@ -1460,21 +1483,24 @@ async def count_message_tokens(
 def _chat_error(error: GatewayError) -> Exception:
     """Return the exception that answers a failed ``/v1/chat/completions`` request.
 
-    ``tool_calling_unsupported`` gets the OpenAI ``{"error": {...}}`` envelope,
-    like every other tool-calling 400; other routing errors keep the route's
-    FastAPI ``{"detail": ...}`` body.
+    ``tool_calling_unsupported`` and ``response_format_unsupported`` get the
+    OpenAI ``{"error": {...}}`` envelope, like every other 400 about those fields;
+    other routing errors keep the route's FastAPI ``{"detail": ...}`` body.
     """
     if error.code == TOOL_CALLING_UNSUPPORTED:
         return ToolCallingRequestError(error)
+    if error.code == RESPONSE_FORMAT_UNSUPPORTED:
+        return error
     return HTTPException(error.status_code, detail=error.message)
 
 
-async def _stream_tool_completion(router_request: RouterRequest) -> StreamingResponse:
-    """Answer a streamed tool-calling request from one non-streaming provider call.
+async def _stream_buffered_completion(router_request: RouterRequest) -> StreamingResponse:
+    """Answer a streamed tool or JSON-format request from one non-streaming provider call.
 
     The routed completion is fetched in full (spend, audit, and fallbacks work
     exactly as for non-streaming requests), then sent as OpenAI
-    ``chat.completion.chunk`` frames with ``delta.tool_calls``. Routing errors
+    ``chat.completion.chunk`` frames: the whole text (a complete JSON document
+    for a JSON format) in one delta, then any ``delta.tool_calls``. Routing errors
     therefore surface as HTTP errors before any event is sent, never as a
     half-written stream.
     """
