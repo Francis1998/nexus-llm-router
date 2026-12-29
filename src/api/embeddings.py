@@ -13,12 +13,23 @@ from collections.abc import Mapping
 
 from api.errors import GatewayError
 from api.schemas import EmbeddingCreateRequest
-from router.embeddings import MAX_EMBEDDING_INPUTS, EmbeddingModel, EmbeddingResult
+from router.config import RouterSettings
+from router.embeddings import EmbeddingModel, EmbeddingResult
 
 EMBEDDINGS_PATH = "/v1/embeddings"
 
+MAX_REPLAYABLE_VALUES = 100_000
+"""Most vector numbers (texts x dimensions) in a request with an ``Idempotency-Key``.
 
-def input_texts(payload: EmbeddingCreateRequest) -> tuple[str, ...]:
+Its answer is kept in SQLite, for 24 hours by default. This many numbers take 0.5 MB as
+base64 and about 2 MB as JSON; the largest answer to a request without the header takes
+34 MB and 135 MB.
+"""
+
+_LEASE_MARGIN_SECONDS = 60.0
+
+
+def input_texts(payload: EmbeddingCreateRequest, model: EmbeddingModel) -> tuple[str, ...]:
     """Return the texts of ``input``: a string, or a list of strings.
 
     Token-id arrays are refused. Google's API has no such input, and a gateway
@@ -26,6 +37,7 @@ def input_texts(payload: EmbeddingCreateRequest) -> tuple[str, ...]:
 
     Args:
         payload: Parsed request body.
+        model: The requested model, whose batch limit applies.
 
     Returns:
         The texts in request order.
@@ -51,11 +63,11 @@ def input_texts(payload: EmbeddingCreateRequest) -> tuple[str, ...]:
             code="empty_array",
             param="input",
         )
-    if len(texts) > MAX_EMBEDDING_INPUTS:
+    if len(texts) > model.max_inputs:
         raise GatewayError(
             400,
-            f"Invalid 'input': {len(texts)} texts, but one request takes at most "
-            f"{MAX_EMBEDDING_INPUTS}. Split the batch.",
+            f"Invalid 'input': {len(texts)} texts, but one {model.model} request takes at most "
+            f"{model.max_inputs}. Split the batch.",
             code="array_above_max_length",
             param="input",
         )
@@ -113,6 +125,36 @@ def check_dimensions(model: EmbeddingModel, dimensions: int | None) -> None:
     )
 
 
+def check_replayable(text_count: int, dimensions: int) -> None:
+    """Raise a 400 when the answer would be too large to keep for an ``Idempotency-Key``.
+
+    The check runs before the provider is called. Dropping a large answer afterwards
+    would leave the client with a key that does not protect it from paying twice.
+    """
+    values = text_count * dimensions
+    if values > MAX_REPLAYABLE_VALUES:
+        raise GatewayError(
+            400,
+            f"With an Idempotency-Key, one request may return at most {MAX_REPLAYABLE_VALUES} "
+            f"numbers, because the answer is stored for replays; {text_count} texts of "
+            f"{dimensions} dimensions return {values}. Split the batch or omit the header.",
+            code="invalid_value",
+            param="Idempotency-Key",
+        )
+
+
+def lease_seconds(settings: RouterSettings) -> float:
+    """Return how long a running request holds its ``Idempotency-Key``.
+
+    A lease shorter than the request would let a repeat of the key start a second,
+    billed call, so it covers every attempt's timeout and the waits between attempts.
+    """
+    attempts = settings.embedding_max_attempts
+    waits = settings.embedding_retry_backoff_seconds * (2 ** (attempts - 1) - 1)
+    calls = settings.provider_settings.request_timeout_seconds * attempts
+    return max(settings.idempotency_lease_seconds, calls + waits + _LEASE_MARGIN_SECONDS)
+
+
 def idempotency_path(payload: EmbeddingCreateRequest) -> str:
     """Return the ``Idempotency-Key`` scope: the endpoint plus a digest of the body.
 
@@ -123,8 +165,12 @@ def idempotency_path(payload: EmbeddingCreateRequest) -> str:
     return f"{EMBEDDINGS_PATH}\n{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
 
 
-def render(result: EmbeddingResult, encoding_format: str | None) -> dict[str, object]:
-    """Return the OpenAI ``list`` of ``embedding`` objects plus a ``nexus`` block.
+def render(result: EmbeddingResult, encoding_format: str | None) -> bytes:
+    """Return the JSON of an OpenAI ``list`` of ``embedding`` objects plus a ``nexus`` block.
+
+    The vectors are written one at a time. Python's JSON encoder does not let other
+    threads run during a call, so one call for a large answer would stop the event
+    loop even from a worker thread.
 
     Args:
         result: Checked vectors in input order.
@@ -132,30 +178,37 @@ def render(result: EmbeddingResult, encoding_format: str | None) -> dict[str, ob
             the OpenAI SDKs request and decode by default), otherwise JSON numbers.
 
     Returns:
-        JSON-serializable response body.
+        The response body.
     """
-    encode = _base64_floats if encoding_format == "base64" else list
-    return {
-        "object": "list",
-        "data": [
-            {"object": "embedding", "index": index, "embedding": encode(vector)}
-            for index, vector in enumerate(result.vectors)
-        ],
-        "model": result.model,
-        "usage": {"prompt_tokens": result.input_tokens, "total_tokens": result.input_tokens},
-        "nexus": {
-            "request_id": result.request_id,
-            "provider": result.provider,
-            "cost_usd": result.cost_usd,
-            "latency_ms": result.latency_ms,
-            "attempts": result.attempts,
-            "usage_estimated": result.usage_estimated,
+    encode = _base64_json if encoding_format == "base64" else _numbers_json
+    data = ",".join(
+        f'{{"object":"embedding","index":{index},"embedding":{encode(vector)}}}'
+        for index, vector in enumerate(result.vectors)
+    )
+    rest = json.dumps(
+        {
+            "model": result.model,
+            "usage": {"prompt_tokens": result.input_tokens, "total_tokens": result.input_tokens},
+            "nexus": {
+                "request_id": result.request_id,
+                "provider": result.provider,
+                "cost_usd": result.cost_usd,
+                "latency_ms": result.latency_ms,
+                "attempts": result.attempts,
+                "usage_estimated": result.usage_estimated,
+            },
         },
-    }
+        separators=(",", ":"),
+    )
+    return f'{{"object":"list","data":[{data}],{rest[1:]}'.encode()
 
 
-def _base64_floats(vector: tuple[float, ...]) -> str:
-    packed = array("f", vector)
+def _numbers_json(vector: "array[float]") -> str:
+    return json.dumps(vector.tolist(), separators=(",", ":"))
+
+
+def _base64_json(vector: "array[float]") -> str:
     if sys.byteorder == "big":
-        packed.byteswap()
-    return base64.b64encode(packed.tobytes()).decode("ascii")
+        vector = array("f", vector)
+        vector.byteswap()
+    return f'"{base64.b64encode(vector.tobytes()).decode("ascii")}"'

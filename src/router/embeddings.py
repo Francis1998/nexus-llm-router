@@ -25,7 +25,14 @@ EMBEDDINGS_LABEL = "embeddings"
 """``strategy`` label of embedding requests in the router metrics."""
 
 MAX_EMBEDDING_INPUTS = 2048
-"""Most texts in one request: OpenAI's documented limit, applied to every model."""
+"""Most texts in one request: OpenAI's documented limit."""
+
+_MAX_GOOGLE_INPUTS = 100
+"""Most entries in one ``batchEmbedContents`` call.
+
+Google's reference does not state it; the API answers a larger call with "at most 100
+requests can be in one batch" (https://github.com/vercel/ai/issues/16101).
+"""
 
 
 class EmbeddingModel(BaseModel):
@@ -38,6 +45,7 @@ class EmbeddingModel(BaseModel):
     input_cost_per_1m: float = Field(gt=0.0)
     max_input_tokens: int = Field(ge=1)
     max_request_tokens: int | None = Field(default=None, ge=1)
+    max_inputs: int = Field(default=MAX_EMBEDDING_INPUTS, ge=1)
     default_dimensions: int = Field(ge=1)
     min_dimensions: int | None = Field(default=None, ge=1)
 
@@ -65,7 +73,7 @@ class EmbeddingModel(BaseModel):
 #   Google  https://aistudio.google.com/docs/pricing
 #           https://aistudio.google.com/docs/models/gemini-embedding-2
 #           https://aistudio.google.com/docs/models/gemini-embedding-001 (shuts down 2028-05-14)
-# Google documents no limit on the tokens or texts of one batchEmbedContents call.
+# Google documents no limit on the tokens of one batchEmbedContents call.
 EMBEDDING_MODELS = MappingProxyType(
     {
         entry.model: entry
@@ -101,6 +109,7 @@ EMBEDDING_MODELS = MappingProxyType(
                 provider="google",
                 input_cost_per_1m=0.20,
                 max_input_tokens=8192,
+                max_inputs=_MAX_GOOGLE_INPUTS,
                 default_dimensions=3072,
                 min_dimensions=128,
             ),
@@ -109,6 +118,7 @@ EMBEDDING_MODELS = MappingProxyType(
                 provider="google",
                 input_cost_per_1m=0.15,
                 max_input_tokens=2048,
+                max_inputs=_MAX_GOOGLE_INPUTS,
                 default_dimensions=3072,
                 min_dimensions=128,
             ),
@@ -142,12 +152,12 @@ class EmbeddingRequest(RouterRequest):
 
 @dataclass(frozen=True, slots=True)
 class EmbeddingResult:
-    """Vectors in input order, plus what the request used and cost."""
+    """Vectors in input order as 32-bit floats, plus what the request used and cost."""
 
     request_id: str
     model: str
     provider: str
-    vectors: tuple[tuple[float, ...], ...]
+    vectors: "tuple[array[float], ...]"
     input_tokens: int
     usage_estimated: bool
     cost_usd: float
@@ -168,11 +178,20 @@ def estimate_embedding_tokens(texts: Sequence[str]) -> int:
     return sum(estimate_prompt_tokens(text) for text in texts)
 
 
-def billed_usage(answer: ProviderEmbeddings, texts: Sequence[str]) -> EmbeddingUsage:
-    """Return the tokens to bill: the provider's count, else the gateway's estimate."""
+def billed_usage(
+    answer: ProviderEmbeddings, model: EmbeddingModel, texts: Sequence[str]
+) -> EmbeddingUsage:
+    """Return the tokens to bill: the provider's count, else a deliberately high estimate.
+
+    Recorded spend is never corrected later, so the fallback must not let a key
+    spend more than its budget. It counts one token per UTF-8 byte, several times
+    what a tokenizer finds in ordinary text, up to the model's own limits.
+    """
     if answer.input_tokens:
         return EmbeddingUsage(answer.input_tokens, estimated=False)
-    return EmbeddingUsage(estimate_embedding_tokens(texts), estimated=True)
+    sizes = (len(text.encode("utf-8", "replace")) for text in texts)
+    tokens = sum(min(size, model.max_input_tokens) for size in sizes)
+    return EmbeddingUsage(min(tokens, model.max_request_tokens or tokens), estimated=True)
 
 
 def texts_digest(texts: Sequence[str]) -> str:
@@ -211,8 +230,8 @@ def billed_model(
 
 def ordered_vectors(
     answer: ProviderEmbeddings, *, count: int, dimensions: int
-) -> tuple[tuple[float, ...], ...]:
-    """Return one vector per input, in input order.
+) -> "tuple[array[float], ...]":
+    """Return one vector per input, in input order, as 32-bit floats.
 
     Args:
         answer: Vectors as the provider returned them, each with its input index.
@@ -232,12 +251,14 @@ def ordered_vectors(
     by_index = {vector.index: vector.values for vector in answer.vectors}
     if by_index.keys() != set(range(count)):
         raise ValueError("vector indexes that do not match the inputs one to one")
-    ordered = tuple(by_index[index] for index in range(count))
-    for index, values in enumerate(ordered):
+    ordered = []
+    for index in range(count):
+        values = array("f", by_index[index])
         if len(values) != dimensions:
             raise ValueError(
                 f"a vector of {len(values)} dimensions for input {index}, expected {dimensions}"
             )
-        if not all(map(isfinite, array("f", values))):
+        if not all(map(isfinite, values)):
             raise ValueError(f"a vector with values that are not finite for input {index}")
-    return ordered
+        ordered.append(values)
+    return tuple(ordered)

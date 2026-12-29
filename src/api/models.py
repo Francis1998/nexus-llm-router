@@ -12,7 +12,7 @@ from api.schemas import (
     NexusEmbeddingModelInfo,
     NexusModelInfo,
 )
-from router.embeddings import MAX_EMBEDDING_INPUTS, EmbeddingModel
+from router.embeddings import EmbeddingModel
 from router.schemas import ModelCandidate
 from router.strategies import known_model_capabilities
 
@@ -86,7 +86,7 @@ def embedding_model_object(model: EmbeddingModel, health: ModelHealth) -> Embedd
             provider=model.provider,
             max_input_tokens=model.max_input_tokens,
             max_request_tokens=model.max_request_tokens,
-            max_inputs=MAX_EMBEDDING_INPUTS,
+            max_inputs=model.max_inputs,
             default_dimensions=model.default_dimensions,
             min_dimensions=model.min_dimensions,
             pricing=EmbeddingModelPricing(input_per_1m_tokens=model.input_cost_per_1m),

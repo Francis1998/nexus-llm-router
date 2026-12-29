@@ -1,10 +1,11 @@
 """FastAPI application for Nexus LLM Router."""
 
+import asyncio
 import json
 import sqlite3
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from time import time
@@ -113,7 +114,7 @@ from observability.tracing import configure_tracing
 from router.analyzer import estimate_prompt_tokens
 from router.audit import AuditLog
 from router.config import RouterSettings, load_settings
-from router.embeddings import EmbeddingRequest, embedding_circuit
+from router.embeddings import EmbeddingRequest, EmbeddingResult, embedding_circuit
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
 from router.prompt_registry import PromptRegistry, RenderedPrompt
@@ -696,11 +697,17 @@ def _idempotency_scope(idempotency_key: str, path: str) -> str:
 
 
 def _claim_idempotency(
-    guards: GatewayGuardService, scoped_key: str, caller: _Caller
+    guards: GatewayGuardService,
+    scoped_key: str,
+    caller: _Caller,
+    *,
+    lease_seconds: float | None = None,
 ) -> IdempotencyRecord | IdempotencyReservation:
     """Return the stored response to replay, or reserve the key for this request."""
     try:
-        return guards.reserve_idempotency(scoped_key, caller.idempotency_tenant)
+        return guards.reserve_idempotency(
+            scoped_key, caller.idempotency_tenant, lease_seconds=lease_seconds
+        )
     except IdempotencyKeyInUseError as exception:
         raise GatewayError(409, str(exception), code="idempotency_key_in_use") from exception
 
@@ -1081,6 +1088,11 @@ async def request_validation_error_handler(
         except GatewayError as denied:
             return _openai_error(denied)
         return _openai_error(prompts_api.validation_error(exception.errors()))
+    if path == EMBEDDINGS_PATH:
+        try:
+            _key_access(request)
+        except GatewayError as denied:
+            return _openai_error(denied)
     if (invalid := unicode_error(exception.errors())) is not None:
         return _openai_error(invalid)
     if path == _CHAT_COMPLETIONS_PATH:
@@ -1261,7 +1273,7 @@ async def create_embeddings(
     request: Request,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
-) -> JSONResponse:
+) -> Response:
     """Embed texts with the named model (OpenAI Embeddings API).
 
     No routing strategy applies: vectors of different models are not comparable,
@@ -1287,18 +1299,27 @@ async def _create_embeddings(
     request: Request,
     idempotency_key: str | None,
     x_tenant_id: str | None,
-) -> JSONResponse:
+) -> Response:
     """Validate, admit, and answer one ``POST /v1/embeddings`` request."""
     router = get_router()
     try:
         model = embeddings_api.find_model(payload.model, router.embedding_catalog)
         embeddings_api.check_dimensions(model, payload.dimensions)
-        texts = embeddings_api.input_texts(payload)
+        texts = embeddings_api.input_texts(payload, model)
+        if idempotency_key:
+            embeddings_api.check_replayable(
+                len(texts), payload.dimensions or model.default_dimensions
+            )
     except GatewayError:
         _key_access(request)  # An unauthenticated caller only ever sees the 401.
         raise
     caller = _admit_caller(
-        request, x_tenant_id, payload.user, model=model.model, metered=True, embeddings=True
+        request,
+        x_tenant_id,
+        payload.user,
+        model=model.model,
+        metered=not idempotency_key,
+        embeddings=True,
     )
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
@@ -1307,13 +1328,16 @@ async def _create_embeddings(
             guards,
             _idempotency_scope(idempotency_key, embeddings_api.idempotency_path(payload)),
             caller,
+            lease_seconds=embeddings_api.lease_seconds(get_settings()),
         )
         if isinstance(claim, IdempotencyRecord):
-            return _billed_embeddings_response(claim.status_code, json.loads(claim.response_json))
+            return _billed_embeddings_response(claim.status_code, claim.response_json.encode())
         reservation = claim
-    status_code = status.HTTP_200_OK
+    outcome: EmbeddingResult | GatewayError
     try:
-        result = await router.embed(
+        if reservation is not None:
+            caller = _meter_embeddings(request, caller, model.model, x_tenant_id)
+        outcome = await router.embed(
             EmbeddingRequest(
                 request_id=uuid4().hex,
                 api_key_id=caller.api_key_id,
@@ -1327,32 +1351,67 @@ async def _create_embeddings(
                 dimensions=payload.dimensions,
             )
         )
-        body = embeddings_api.render(result, payload.encoding_format)
     except BILLED_ERRORS as exception:
-        error = routing_error(exception)
-        status_code, body = error.status_code, {**error.to_openai_body()}
+        outcome = routing_error(exception)
     except BaseException as exception:
         if reservation is not None:
             guards.release_idempotency(reservation)
         if isinstance(exception, ROUTING_ERRORS):
             raise routing_error(exception) from exception
         raise
+    # A large answer takes about a second to write: a worker thread keeps the event loop free.
+    return await asyncio.to_thread(
+        _answer_embeddings, outcome, payload.encoding_format, guards, reservation
+    )
+
+
+def _meter_embeddings(
+    request: Request, caller: _Caller, model: str, tenant_id: str | None
+) -> _Caller:
+    """Apply the key's budget and requests-per-minute limit, which a replay is exempt from.
+
+    A replay calls no provider. Were it refused, a client that lost the answer which
+    used up its budget could never fetch it again.
+    """
+    if not _virtual_keys_enforced():
+        return caller
+    access = get_key_gate(get_router().embedding_catalog).admit(
+        request.headers.get("authorization"),
+        request.headers.get("x-api-key"),
+        model=model,
+        tenant_id=tenant_id,
+        metered=True,
+    )
+    return replace(caller, key_limits=access.limits)
+
+
+def _answer_embeddings(
+    outcome: EmbeddingResult | GatewayError,
+    encoding_format: str | None,
+    guards: GatewayGuardService,
+    reservation: IdempotencyReservation | None,
+) -> Response:
+    """Write the answer of a billed call once, and store those bytes for replays."""
+    if isinstance(outcome, GatewayError):
+        status_code, body = outcome.status_code, json.dumps(outcome.to_openai_body()).encode()
+    else:
+        status_code, body = status.HTTP_200_OK, embeddings_api.render(outcome, encoding_format)
     if reservation is not None:
         try:
-            guards.complete_idempotency(reservation, json.dumps(body), status_code)
+            guards.complete_idempotency(reservation, body.decode(), status_code)
         except (sqlite3.Error, OSError) as write_error:
             # The provider charged for this answer: return it even if it cannot be replayed.
             _logger.warning("idempotency_write_failed", error=str(write_error))
     return _billed_embeddings_response(status_code, body)
 
 
-def _billed_embeddings_response(status_code: int, body: dict[str, object]) -> JSONResponse:
+def _billed_embeddings_response(status_code: int, body: bytes) -> Response:
     """Return an answer the provider charged for; a failed one asks SDKs not to repeat it.
 
     The OpenAI SDKs retry 5xx responses by themselves unless ``x-should-retry`` is ``false``.
     """
     headers = None if status_code < 400 else {"x-should-retry": "false"}
-    return JSONResponse(status_code=status_code, content=body, headers=headers)
+    return Response(body, status_code=status_code, headers=headers, media_type="application/json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2193,7 +2252,9 @@ def retrieve_prompt(prompt_id: str, request: Request) -> JSONResponse:
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(_require_master_key_when_enforced)],
 )
-def publish_prompt_version(prompt_id: str, payload: PromptVersionCreateRequest) -> JSONResponse:
+def publish_prompt_version(
+    prompt_id: str, payload: PromptVersionCreateRequest
+) -> JSONResponse:
     """Publish a new immutable version (``v(N+1)``) of an existing prompt."""
     try:
         published = get_prompt_admin().publish_version(prompt_id, payload)
@@ -2227,7 +2288,9 @@ def retrieve_prompt_version(prompt_id: str, version: int, request: Request) -> J
     response_model=None,
     dependencies=[Depends(_require_master_key_when_enforced)],
 )
-def set_prompt_label(prompt_id: str, label: str, payload: PromptLabelSetRequest) -> JSONResponse:
+def set_prompt_label(
+    prompt_id: str, label: str, payload: PromptLabelSetRequest
+) -> JSONResponse:
     """Promote or roll back an environment label (such as ``production``) to ``version``."""
     try:
         updated = get_prompt_admin().set_label(prompt_id, label, payload.version)
@@ -2253,7 +2316,9 @@ def delete_prompt_label(prompt_id: str, label: str) -> JSONResponse:
 
 
 @app.post(PROMPT_RENDER_PATH, response_model=None)
-def render_prompt(prompt_id: str, payload: PromptRenderRequest, request: Request) -> JSONResponse:
+def render_prompt(
+    prompt_id: str, payload: PromptRenderRequest, request: Request
+) -> JSONResponse:
     """Dry-run render a prompt version with variables without calling an LLM."""
     try:
         _key_access(request)

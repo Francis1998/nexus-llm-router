@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 import api.main as main
 from adapters.base import BaseProviderAdapter, IndexedVector, ProviderEmbeddings, ProviderError
@@ -24,6 +26,7 @@ from adapters.google import GoogleGeminiAdapter
 from adapters.mock import MockProviderAdapter
 from adapters.openai import OpenAIAdapter
 from adapters.registry import AdapterRegistry
+from api.schemas import EmbeddingCreateRequest
 from cache.response_cache import ResponseCache
 from router.config import ProviderSettings, RouterSettings
 from router.embeddings import EMBEDDING_MODELS, texts_digest
@@ -167,6 +170,10 @@ def _answer(*vectors: tuple[int, tuple[float, ...]], tokens: int | None = 7) -> 
     return ProviderEmbeddings(tuple(IndexedVector(*vector) for vector in vectors), tokens)
 
 
+def _packed(*values: float) -> str:
+    return base64.b64encode(array("f", values).tobytes()).decode()
+
+
 def _vector(*values: object, index: int = 0) -> dict[str, object]:
     return {"object": "embedding", "index": index, "embedding": list(values)}
 
@@ -223,7 +230,7 @@ def test_openai_call_and_out_of_order_answer(
     """The OpenAI endpoint gets the named model; vectors are matched to inputs by index."""
     requests = provider_http(
         data=[
-            {"object": "embedding", "index": 1, "embedding": [0.0, 1.0]},
+            {"object": "embedding", "index": 1, "embedding": _packed(0.0, 1.0)},
             {"object": "embedding", "index": 0, "embedding": [1, 0]},
         ],
         usage={"prompt_tokens": 1_000_000, "total_tokens": 1_000_000},
@@ -238,7 +245,7 @@ def test_openai_call_and_out_of_order_answer(
     assert json.loads(requests[0].content) == {
         "model": SMALL,
         "input": ["first", "second"],
-        "encoding_format": "float",
+        "encoding_format": "base64",
         "dimensions": 2,
     }
     assert response.json()["nexus"]["cost_usd"] == pytest.approx(0.02)
@@ -262,7 +269,7 @@ def test_google_call_normalizes_only_the_model_that_needs_it(
 
     body = response.json()
     assert body["data"][1]["embedding"][:2] == pytest.approx(expected)
-    assert body["usage"]["prompt_tokens"] == 20
+    assert body["usage"]["prompt_tokens"] == 80
     assert body["nexus"]["usage_estimated"] is True
     assert str(requests[0].url).endswith(f"/v1beta/models/{model}:batchEmbedContents")
     assert requests[0].headers["x-goog-api-key"] == "g-key"
@@ -335,12 +342,22 @@ def test_mismatched_provider_answer_is_refused_but_billed_once(
     ("answer", "tokens"),
     [
         ({"data": [_vector(10**310, 0.0)], "usage": {"prompt_tokens": 7}}, 7),
-        ({"data": [_vector(1.0, 0.0), _vector(1.0, 0.0)], "usage": {"prompt_tokens": -7}}, 3),
-        ({"data": [], "usage": {"prompt_tokens": 10**400}}, 3),
-        ({"content": b'{"data":[{"index":0,"embedding":[0.123456789,\xff'}, 3),
-        ({"content": b"<html>0.123456789</html>"}, 3),
+        ({"data": [_vector(1.0, 0.0), _vector(1.0, 0.0)], "usage": {"prompt_tokens": -7}}, 13),
+        ({"data": [], "usage": {"prompt_tokens": 10**400}}, 13),
+        ({"content": b'{"data":[{"index":0,"embedding":[0.123456789,\xff'}, 13),
+        ({"content": b"<html>0.123456789</html>"}, 13),
+        ({"data": [_vector() | {"embedding": "0.123456789"}], "usage": {"prompt_tokens": 7}}, 7),
+        ({"data": [_vector() | {"embedding": "AAAA"}], "usage": {"prompt_tokens": 7}}, 7),
     ],
-    ids=["integer over float range", "negative usage", "huge usage", "not UTF-8", "not JSON"],
+    ids=[
+        "integer over float range",
+        "negative usage",
+        "huge usage",
+        "not UTF-8",
+        "not JSON",
+        "not base64",
+        "base64 of part of a number",
+    ],
 )
 def test_unreadable_provider_answer_is_billed_and_never_logged(
     gateway: Callable[..., Gateway],
@@ -455,6 +472,148 @@ def test_answer_survives_a_failing_idempotency_store(
     monkeypatch.setattr(main.get_gateway_guards(), "complete_idempotency", full_disk)
 
     assert gw.embed(headers={"Idempotency-Key": "batch-1"}).status_code == 200
+
+
+def test_missing_usage_is_billed_at_an_upper_bound(gateway: Callable[..., Gateway]) -> None:
+    """Four characters per token undercounts most languages; one token per UTF-8 byte does not."""
+    gw = gateway()
+    texts = ["退款政策说明", "x" * 40_000]
+    gw.adapters["openai"].outcomes = [_answer((0, (1.0, 0.0)), (1, (0.0, 1.0)), tokens=None)]
+
+    body = gw.embed(input=texts, dimensions=2).json()
+
+    # 6 characters of 3 bytes, and a text the provider would refuse above 8,192 tokens.
+    assert body["usage"]["prompt_tokens"] == 18 + 8192
+    assert body["nexus"]["usage_estimated"] is True
+    assert gw.ledger.summary().total_cost_usd == pytest.approx((18 + 8192) * 0.02 / 1e6)
+
+
+def test_validation_errors_authenticate_first(gateway: Callable[..., Gateway]) -> None:
+    gw = gateway(auth_mode="virtual_keys", master_key=MASTER_KEY)
+
+    for body in ({"model": None}, {"dimensions": 0}, {"task_type": "x"}, {"input": []}):
+        assert gw.embed(**body).status_code == 401, body
+        assert gw.embed(headers=MASTER, **body).status_code == 400, body
+    for content in ("{", json.dumps({"model": SMALL, "input": "\ud800"})):
+        assert gw.client.post("/v1/embeddings", content=content).status_code == 401
+
+
+@pytest.mark.parametrize("encoding_format", [None, "base64"])
+def test_idempotency_key_needs_a_batch_small_enough_to_store(
+    gateway: Callable[..., Gateway], encoding_format: str | None
+) -> None:
+    """The stored answer is bounded before the call, so no paid answer is left unstored."""
+    gw = gateway()
+    headers = {"Idempotency-Key": "batch-1"}
+    largest = {"input": ["text"] * 65, "dimensions": 1536, "encoding_format": encoding_format}
+
+    stored = gw.embed(headers=headers, **largest)
+    replay = gw.embed(headers=headers, **largest)
+    refused = gw.embed(headers=headers, **largest | {"input": ["text"] * 66})
+
+    assert stored.status_code == 200
+    assert replay.content == stored.content
+    assert len(stored.content) < 2_500_000
+    assert _error(refused) == (400, "invalid_value", "Idempotency-Key")
+    assert len(gw.adapters["openai"].calls) == 1
+    assert gw.embed(**largest | {"input": ["text"] * 66}).status_code == 200
+
+
+def test_replay_works_after_the_budget_is_spent(gateway: Callable[..., Gateway]) -> None:
+    """A client that lost a paid answer can still fetch it; a new request is refused."""
+    gw = gateway(auth_mode="virtual_keys", master_key=MASTER_KEY)
+    headers = gw.create_key(max_budget_usd=0.00001, rpm_limit=2) | {"Idempotency-Key": "batch-1"}
+    gw.adapters["openai"].outcomes = [_answer((0, (1.0, 0.0)), tokens=1_000)]
+
+    first = gw.embed(headers=headers, dimensions=2)
+    replays = [gw.embed(headers=headers, dimensions=2) for _ in range(3)]
+    other = [gw.embed(headers=headers, dimensions=2, input="other") for _ in range(2)]
+
+    assert first.status_code == 200
+    assert [replay.content for replay in replays] == [first.content] * 3
+    # Refused before dispatch, so the key was released: the second try is not a 409.
+    assert [_error(response)[:2] for response in other] == [(402, "budget_exceeded")] * 2
+    assert len(gw.adapters["openai"].calls) == 1
+
+
+def test_idempotency_lease_covers_every_retry(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five attempts with a 30 s first wait take up to 600 s, longer than the 300 s default."""
+    gw = gateway(embedding_max_attempts=5, embedding_retry_backoff_seconds=30.0)
+    leases: list[float] = []
+    store = main.get_gateway_guards().idempotency_store
+    reserve = store.reserve
+
+    def record(key: str, tenant: str, *, lease_seconds: float) -> object:
+        leases.append(lease_seconds)
+        return reserve(key, tenant, lease_seconds=lease_seconds)
+
+    monkeypatch.setattr(store, "reserve", record)
+
+    assert gw.embed(headers={"Idempotency-Key": "batch-1"}).status_code == 200
+    assert leases[0] > 5 * 30 + (30 + 60 + 120 + 240)
+
+
+@pytest.mark.parametrize("status_code", [403, 404])
+def test_unavailable_model_does_not_block_the_providers_other_models(
+    gateway: Callable[..., Gateway], status_code: int
+) -> None:
+    gw = gateway()
+    denied = ProviderError("no access", status_code=status_code)
+    gw.adapters["openai"].outcomes = [denied] * 4
+
+    assert [gw.embed().status_code for _ in range(4)] == [503] * 4
+    assert gw.embed(model="text-embedding-3-large").status_code == 200
+
+
+def test_google_batches_are_limited_to_100_texts(gateway: Callable[..., Gateway]) -> None:
+    """Google refuses the 101st entry of a ``batchEmbedContents`` call."""
+    gw = gateway()
+
+    refused = gw.embed(model=GEMINI, dimensions=128, input=["x"] * 101)
+
+    assert _error(refused) == (400, "array_above_max_length", "input")
+    assert gw.adapters["google"].calls == []
+    assert gw.embed(model=GEMINI, dimensions=128, input=["x"] * 100).status_code == 200
+    listed = gw.client.get("/v1/models?output_modalities=embeddings").json()["data"]
+    limits = {model["id"]: model["nexus"]["max_inputs"] for model in listed}
+    assert (limits[SMALL], limits[GEMINI]) == (2048, 100)
+
+
+def test_large_answer_leaves_the_event_loop_free(gateway: Callable[..., Gateway]) -> None:
+    """Checking and writing 3 million numbers takes a second; other requests go on meanwhile."""
+    gw = gateway()
+    values = array("f", [0.123456] * 1536)
+    gw.adapters["openai"].outcomes = [
+        ProviderEmbeddings(tuple(IndexedVector(index, values) for index in range(2048)), 7)
+    ]
+    payload = EmbeddingCreateRequest(model=SMALL, input=["x"] * 2048)
+
+    async def measure() -> tuple[float, float]:
+        """Return the longest pause of the event loop and the time the request took."""
+        longest, answered = 0.0, asyncio.Event()
+
+        async def watch() -> None:
+            nonlocal longest
+            last = time.perf_counter()
+            while not answered.is_set():
+                await asyncio.sleep(0.001)
+                now = time.perf_counter()
+                longest, last = max(longest, now - last), now
+
+        watcher = asyncio.create_task(watch())
+        await asyncio.sleep(0.01)
+        started_at = time.perf_counter()
+        response = await main.create_embeddings(payload, Request({"type": "http", "headers": []}))
+        elapsed = time.perf_counter() - started_at
+        answered.set()
+        await watcher
+        assert response.status_code == 200
+        return longest, elapsed
+
+    longest, elapsed = asyncio.run(measure())
+    assert longest < elapsed / 2, (longest, elapsed)
 
 
 def test_half_a_surrogate_pair_is_refused_before_dispatch(

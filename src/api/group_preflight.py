@@ -10,6 +10,7 @@ from pydantic_settings import SettingsError
 
 from api.keys import KeyCreateRequest
 from router.config import MODEL_GROUP_PREFIX, RouterSettings, default_model_catalog
+from router.embeddings import EMBEDDING_MODELS
 from router.engine import NoEligibleModelError, resolve_model_group, validate_model_group_catalog
 
 
@@ -41,7 +42,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, RecursionError):
         print("Invalid --models. Supply a JSON array of catalog IDs.", file=sys.stderr)
         return 2
-    if models is None or not set(models).issubset(catalog):
+    # A key's list may also hold embedding models, although no group can contain one.
+    if models is None or not set(models).issubset({*catalog, *EMBEDDING_MODELS}):
         print("--models must be an array of catalog IDs. Use [] for all.", file=sys.stderr)
         return 2
     allowed = frozenset(models) or None

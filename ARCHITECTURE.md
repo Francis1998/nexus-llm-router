@@ -266,9 +266,11 @@ never see them. Embedding calls add to the shared spend windows but not to the
 latency and success statistics that rank chat providers, and they have their own
 circuit per provider (`openai/embeddings`). Failures the provider charged for
 (`BILLED_ERRORS`) keep their `Idempotency-Key`, so a repeat replays the error; other
-failures release it. `src/adapters/embeddings.py` translates
-the OpenAI and Google request and response formats; an adapter without embedding
-models inherits an `embed` that raises. See the
+failures release it. A replay is looked up before the key's budget is checked. Vectors
+are checked and written to JSON in a worker thread, so that a large answer does not hold
+up other requests. `src/adapters/embeddings.py` translates the OpenAI and Google request
+and response formats; an adapter without embedding models inherits an `embed` that
+raises. See the
 [embeddings guide](docs/guides/EMBEDDINGS_API_GUIDE.md).
 
 ## Tool Calling

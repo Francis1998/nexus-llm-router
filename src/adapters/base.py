@@ -31,7 +31,7 @@ class IndexedVector:
     """One embedding vector and the position of the input it belongs to."""
 
     index: int
-    values: tuple[float, ...]
+    values: Sequence[float]
 
 
 @dataclass(frozen=True, slots=True)

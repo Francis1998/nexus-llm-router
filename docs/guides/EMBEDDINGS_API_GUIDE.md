@@ -57,18 +57,19 @@ OpenAIEmbeddings(model="text-embedding-3-small", base_url="http://localhost:8000
 
 Limits and standard prices were read from the vendors' pages on 2026-12-24.
 
-| Model | Provider | Price per 1M input tokens | Tokens per text | `dimensions` | Default length |
-| --- | --- | --- | --- | --- | --- |
-| `text-embedding-3-small` | OpenAI | $0.02 | 8,192 | 1 to 1536 | 1536 |
-| `text-embedding-3-large` | OpenAI | $0.13 | 8,192 | 1 to 3072 | 3072 |
-| `text-embedding-ada-002` | OpenAI | $0.10 | 8,192 | not accepted | 1536 |
-| `gemini-embedding-2` | Google | $0.20 | 8,192 | 128 to 3072 | 3072 |
-| `gemini-embedding-001` | Google | $0.15 | 2,048 | 128 to 3072 | 3072 |
+| Model | Provider | Price per 1M input tokens | Tokens per text | Texts per request | `dimensions` | Default length |
+| --- | --- | --- | --- | --- | --- | --- |
+| `text-embedding-3-small` | OpenAI | $0.02 | 8,192 | 2,048 | 1 to 1536 | 1536 |
+| `text-embedding-3-large` | OpenAI | $0.13 | 8,192 | 2,048 | 1 to 3072 | 3072 |
+| `text-embedding-ada-002` | OpenAI | $0.10 | 8,192 | 2,048 | not accepted | 1536 |
+| `gemini-embedding-2` | Google | $0.20 | 8,192 | 100 | 128 to 3072 | 3072 |
+| `gemini-embedding-001` | Google | $0.15 | 2,048 | 100 | 128 to 3072 | 3072 |
 
 OpenAI calls `text-embedding-ada-002` its older model; it is here for indexes
 already built with it. Google will shut down `gemini-embedding-001` on 2028-05-14.
 OpenAI also limits one request to 300,000 tokens in total. Google's reference
-does not state a limit for the number of texts or tokens in one call.
+does not state the limit of 100 texts; its API reports it when a call has more
+([example](https://github.com/vercel/ai/issues/16101)).
 
 Sources: OpenAI [pricing](https://developers.openai.com/api/docs/pricing),
 [guide](https://developers.openai.com/api/docs/guides/embeddings), and
@@ -89,7 +90,7 @@ menus from that list. OpenRouter uses the
 | Field | Rules |
 | --- | --- |
 | `model` | Required. One of the models above. There is no default and no `auto`. |
-| `input` | Required. A non-empty string, or 1 to 2,048 non-empty strings. Text with half of an emoji's surrogate pair, such as `"\ud83d"`, is a 400 because it cannot be sent as UTF-8. |
+| `input` | Required. A non-empty string, or a list of non-empty strings up to the model's limit in the table above. Text with half of an emoji's surrogate pair, such as `"\ud83d"`, is a 400 because it cannot be sent as UTF-8. |
 | `dimensions` | Optional vector length within the model's range. |
 | `encoding_format` | `float` (default, JSON numbers) or `base64` (packed little-endian 32-bit floats, which the OpenAI Python SDK requests and decodes by itself). |
 | `user` | Optional end-user id. Spend is recorded under it, as on chat. It is not sent to the provider. |
@@ -106,8 +107,8 @@ The `curl` request above returns:
 {
   "object": "list",
   "data": [
-    {"object": "embedding", "index": 0, "embedding": [0.0, -0.7071067811865475, 0.0, -0.7071067811865475]},
-    {"object": "embedding", "index": 1, "embedding": [0.0, 0.0, -0.7071067811865475, -0.7071067811865475]}
+    {"object": "embedding", "index": 0, "embedding": [0.0, -0.7071067690849304, 0.0, -0.7071067690849304]},
+    {"object": "embedding", "index": 1, "embedding": [0.0, 0.0, -0.7071067690849304, -0.7071067690849304]}
   ],
   "model": "text-embedding-3-small",
   "usage": {"prompt_tokens": 6, "total_tokens": 6},
@@ -118,12 +119,34 @@ The `curl` request above returns:
 }
 ```
 
-`data` is always in input order. `usage_estimated` is `true` when the provider
-reported no token count; the gateway then bills about four characters per token.
+`data` is always in input order, and both encodings carry the same 32-bit floats.
+`usage_estimated` is `true` when the provider reported no token count. The gateway
+then records one token per UTF-8 byte, up to the model's token limits. That is about
+four times the real count for English text. Recorded spend is not corrected later, so
+a lower guess could let a key spend more than its budget.
 
-`X-Tenant-Id` and `Idempotency-Key` work as on chat. A repeated idempotency key
-replays the stored answer only when the body is the same; with another body it is
-a new request. The stored answer includes the vectors. `X-Router-Strategy` is ignored, because there is nothing to route.
+`X-Tenant-Id` works as on chat. `X-Router-Strategy` is ignored, because there is
+nothing to route.
+
+### Retrying safely with `Idempotency-Key`
+
+If you send this header and lose the answer, send the same request with the same key
+again. You get the stored answer, and the provider is not called or paid a second time.
+
+- The key applies to one request body. With another body it is a new request, so
+  vectors are never returned for the wrong texts.
+- The gateway stores the whole answer in SQLite, for 24 hours by default
+  (`NEXUS_IDEMPOTENCY_TTL_SECONDS`). To keep that small, a request with this header may
+  return at most **100,000 numbers** (texts × dimensions), for example 65 texts with
+  1,536 numbers each. That is 0.5 MB with `base64` and 2.1 MB as JSON numbers. A larger
+  request gets a 400 before the provider is called: split the batch or omit the header.
+- There is no limit on the number of stored answers. A client that sends 1,000 such
+  requests a day with new keys keeps 0.5 to 2 GB on disk.
+- A replay needs a valid key that may use the model, but it does not count against the
+  budget or the requests per minute. A client whose last request used up its budget
+  can still fetch the answer.
+- While the first request is running, a second one with the same key gets a 409. The
+  key is held long enough for every attempt, its timeout, and the waits between them.
 
 ## Why the gateway never switches the model
 
@@ -142,6 +165,9 @@ So the model you name answers, or the request fails:
   be billed by the provider, and the gateway cannot see that charge.
 - Missing or refused credentials are not retried. A request the provider refuses
   (400, 413, 422) is returned with the provider's status.
+- After three failures in a row the provider's embeddings are paused for 60 seconds.
+  HTTP 403 and 404 do not count, because they usually mean that your account cannot
+  use one model while the others work.
 - [Named model groups](MODEL_GROUPS_GUIDE.md) and routing strategies do not apply.
   Embedding models are kept in a separate catalog that chat routing never reads,
   and a chat request that names one gets a 400.
@@ -161,7 +187,8 @@ Google reference shows no such field, so a missing name is accepted.
 Anything else is a 502 `invalid_provider_response`, including a success answer that
 cannot be read. The provider charges for it, so:
 
-- Its cost is recorded, from the provider's token count or the gateway's estimate.
+- Its cost is recorded, from the provider's token count or, without one, the high
+  estimate described above.
   If the provider says another model of this list ran, that model's price is used.
 - The gateway does not repeat the call, and the header `x-should-retry: false` tells
   the OpenAI SDKs not to repeat it either.
@@ -175,8 +202,13 @@ Two Google details are handled for you:
   a dot product works as a similarity score for every model here. If you already
   store unscaled vectors from Google and compare them by dot product or Euclidean
   distance, scale them too. Cosine similarity is not affected.
-- Texts over the input limit are sent with `autoTruncate: false`, so that they
-  fail instead of being embedded without their end.
+- Texts are sent with `autoTruncate: false`, so that a text over the input limit
+  fails instead of being embedded without its end. This and the vector length are sent
+  in `embedContentConfig`, as Google's
+  [API schema](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta)
+  describes (read on 2026-12-29). Google's Python SDK still sends the vector length in
+  an older field that the schema marks as deprecated, and offers `autoTruncate` only for
+  Google Cloud.
 
 `gemini-embedding-2` expects the task inside the text, for example
 `task: search result | query: ...` for questions and `title: none | text: ...` for
@@ -192,7 +224,7 @@ documents. Add these prefixes yourself; the gateway does not change your text.
 | Audit log and logs | One audit line with `"record_type": "embedding"`: requested and billed model, number of texts, tokens, cost, attempts, and a SHA-256 of the texts. Failed calls are logged by error class and HTTP status only. No texts and no vectors. |
 | Personal data scrubbing | `NEXUS_ENABLE_PII_SCRUBBING=true` replaces emails and phone numbers before the call. This changes the vectors, so use one setting for documents and queries. |
 | Timeout | `REQUEST_TIMEOUT_SECONDS` for each attempt. |
-| Circuit breaker | Separate for each provider's embeddings, so an embeddings outage does not block chat. |
+| Circuit breaker (the pause after repeated failures) | Separate for each provider's embeddings, so an embeddings outage does not block chat. |
 | Metrics | `router_cost_usd_total` and `provider_error_rate` by model; `router_requests_total` and `router_latency_seconds` with `strategy="embeddings"`. |
 
 Someone who can read the audit log and guess a text exactly can confirm the guess
@@ -220,6 +252,7 @@ Errors use OpenAI's `{"error": {"message", "type", "param", "code"}}` format.
 | 402 | `budget_exceeded` | The key's or user's budget does not cover the request. |
 | 403 | `model_not_allowed` | The key may not use this model. |
 | 404 | `model_not_found` | Not an embedding model of this gateway. |
+| 409 | `idempotency_key_in_use` | A request with this `Idempotency-Key` is still running. |
 | 429 | `rate_limit_exceeded` | Gateway, tenant, or key rate limit. |
 | 500 | `response_recording_failed` | The provider answered, but the gateway could not record it. Not repeated, like the 502. |
 | 502 | `invalid_provider_response` | The provider's answer does not match the request. |
@@ -241,19 +274,20 @@ under the same keys, budgets, and audit log as its chat traffic.
 - Text only. `gemini-embedding-2` also accepts images, audio, video, and PDF files;
   this endpoint does not.
 - The provider calls are tested against the request and response shapes in the
-  vendors' references, not against the live services.
+  vendors' references. No call with a real provider key was made. Google's API accepts
+  the names of the fields the gateway sends (it answers an unknown field with an error
+  even without a valid key), but how each model applies them was not tested. If a model
+  ignored the vector length, you would get a 502. If it ignored `autoTruncate`, a text
+  that is too long would be cut without notice, so keep Google texts under the limit.
 - The gateway does not count tokens with the provider's tokenizer, so a text that
   is too long is refused by the provider, not before the call.
-- Google does not document a maximum batch size. If it refuses a large batch, you
-  get its 400; send fewer texts.
 - The Batch APIs, which cost half as much, are not used.
-- Responses can be large. The largest one (2,048 vectors of 3072 numbers) is about
-  34 MB with `base64` and 131 MB as JSON numbers; one such vector takes 16 KB in
-  `base64`. Building it took 0.1 s and 1.3 s on a laptop, and other requests to the
-  same process wait during that time. A proxy in front of the gateway may refuse or
-  cut off bodies of this size, so check its limits. To stay small, use `base64`,
-  fewer texts per request, or shorter vectors. An `Idempotency-Key` also stores the
-  whole response in SQLite for 24 hours by default.
+- Responses can be large. The largest one (2,048 vectors of 3072 numbers) is 34 MB
+  with `base64` and 135 MB as JSON numbers; one such vector takes 16 KB in `base64`.
+  Checking and writing it took 0.1 s and 1.5 s on a laptop. This runs beside other
+  requests, which waited at most 0.06 s. A proxy in front of the gateway may refuse or
+  cut off bodies of this size, so check its limits. To stay small, use `base64`, fewer
+  texts per request, or shorter vectors.
 
 ## How this demo was recorded
 

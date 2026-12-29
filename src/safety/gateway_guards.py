@@ -59,7 +59,7 @@ class GatewayGuardService:
         return self._idempotency_store.get(key, tenant)
 
     def reserve_idempotency(
-        self, key: str, tenant: str
+        self, key: str, tenant: str, *, lease_seconds: float | None = None
     ) -> IdempotencyRecord | IdempotencyReservation:
         """Return a stored response to replay, or claim the key for this request.
 
@@ -69,6 +69,8 @@ class GatewayGuardService:
         Args:
             key: Client ``Idempotency-Key`` value (must be non-empty).
             tenant: Tenant scope for the key.
+            lease_seconds: How long the reservation blocks duplicates; defaults to
+                the configured lease.
 
         Returns:
             The completed record to replay, or this request's reservation.
@@ -77,7 +79,7 @@ class GatewayGuardService:
             IdempotencyKeyInUseError: While another request holds the key.
         """
         return self._idempotency_store.reserve(
-            key, tenant, lease_seconds=self._idempotency_lease_seconds
+            key, tenant, lease_seconds=lease_seconds or self._idempotency_lease_seconds
         )
 
     def complete_idempotency(

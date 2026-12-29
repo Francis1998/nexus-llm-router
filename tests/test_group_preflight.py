@@ -97,3 +97,11 @@ def test_stray_argument_is_not_echoed(capsys: pytest.CaptureFixture[str]) -> Non
     output = capsys.readouterr()
     assert not output.out
     assert output.err and "private-" not in output.err
+
+
+def test_allowlist_may_name_embedding_models(capsys: pytest.CaptureFixture[str]) -> None:
+    """Such a virtual key is valid, but an embedding model never serves a chat group."""
+    assert main(["--models", json.dumps(["text-embedding-3-small", KIMI])]) == 1
+    assert capsys.readouterr().out.strip() == (
+        f"group:support DEGRADED primary={KIMI} fallbacks=- denied=2"
+    )

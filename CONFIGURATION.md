@@ -3102,6 +3102,8 @@ the key is released. A reservation left by a crashed process expires after the
 lease.
 Keep the lease longer than your slowest request (fallback attempts times
 `REQUEST_TIMEOUT_SECONDS`), or a long-running original can lose its key.
+`/v1/embeddings` extends the lease by itself when its retries can take longer, and
+refuses an `Idempotency-Key` on a request that returns more than 100,000 numbers.
 `NEXUS_TENANT_RATE_LIMIT_CAPACITY` is the per-tenant token-bucket size.
 `NEXUS_TENANT_RATE_LIMIT_REFILL_PER_SECOND` is the per-tenant refill rate.
 See [docs/guides/GATEWAY_GUARDS_GUIDE.md](docs/guides/GATEWAY_GUARDS_GUIDE.md).

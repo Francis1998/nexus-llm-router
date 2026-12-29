@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 import time
+from array import array
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
@@ -103,6 +104,8 @@ from safety.spend_ledger import SpendLedger, SpendRecord
 # prompt too large for the model). They are the caller's fault, unlike 401/403/404
 # (gateway credentials or model id), 408/409 (transient), 429 (quota), and 5xx.
 _CLIENT_ERROR_STATUS_CODES = frozenset({400, 413, 422})
+# The provider works, but this account may not use the model, or it does not exist.
+_MODEL_DENIED_STATUS_CODES = frozenset({403, 404})
 # Same tolerance as ``BudgetGuardrail``: float sums can land a hair above a budget.
 _KEY_BUDGET_EPSILON_USD = 1e-9
 
@@ -1070,7 +1073,12 @@ class NexusRouter:
                 if rejection is not None:
                     raise rejection from exception
                 attempt_errors.append(exception)
-                self._record_embedding_failure(request, self._error_kind(exception))
+                self._record_embedding_failure(
+                    request,
+                    self._error_kind(exception),
+                    model_denied=isinstance(exception, ProviderError)
+                    and exception.status_code in _MODEL_DENIED_STATUS_CODES,
+                )
                 if attempt == self._settings.embedding_max_attempts or not is_transient(exception):
                     break
                 state_machine.transition(RequestState.FALLBACK)
@@ -1079,7 +1087,7 @@ class NexusRouter:
                 )
                 continue
             try:
-                return self._respond_embeddings(
+                return await self._respond_embeddings(
                     request, texts, answer, state_machine, attempt, started_at
                 )
             except InvalidEmbeddingsError:
@@ -1101,10 +1109,17 @@ class NexusRouter:
         status_code = exception.status_code if isinstance(exception, ProviderError) else None
         return name if status_code is None else f"{name} (HTTP {status_code})"
 
-    def _record_embedding_failure(self, request: EmbeddingRequest, error: str) -> None:
-        """Count one failed embedding attempt against the provider's embeddings circuit."""
+    def _record_embedding_failure(
+        self, request: EmbeddingRequest, error: str, *, model_denied: bool = False
+    ) -> None:
+        """Log one failed embedding attempt and count it against the provider's embeddings circuit.
+
+        ``model_denied`` keeps it out of the circuit: an account without access to
+        one model must not lose the provider's other models.
+        """
         model = request.embedding_model
-        self._circuit_breakers.record_failure(embedding_circuit(model.provider))
+        if not model_denied:
+            self._circuit_breakers.record_failure(embedding_circuit(model.provider))
         provider_error_rate.labels(model.provider, model.model).inc()
         self._logger.warning(
             "provider_attempt_failed",
@@ -1114,7 +1129,7 @@ class NexusRouter:
             error=error,
         )
 
-    def _respond_embeddings(
+    async def _respond_embeddings(
         self,
         request: EmbeddingRequest,
         texts: Sequence[str],
@@ -1126,10 +1141,11 @@ class NexusRouter:
         """Record what the provider billed, then return its vectors in input order.
 
         Spend is settled before the vectors are checked because the provider
-        charges for an answer the gateway has to refuse.
+        charges for an answer the gateway has to refuse. The check reads every
+        number (up to 6.3 million), so it runs in a worker thread.
         """
         model = request.embedding_model
-        usage = billed_usage(answer, texts)
+        usage = billed_usage(answer, model, texts)
         billed = billed_model(answer.reported_model, model, self._embedding_catalog)
         cost_usd = billed.cost(usage.input_tokens)
         self._settle_spend(
@@ -1144,14 +1160,14 @@ class NexusRouter:
             ),
         )
         failure: InvalidEmbeddingsError | None = None
-        vectors: tuple[tuple[float, ...], ...] = ()
+        vectors: tuple[array[float], ...] = ()
         try:
             if not is_same_model(answer.reported_model, model.model):
                 # Only a catalog id is repeated: any other name is unchecked provider text.
                 ran = "another model" if billed is model else billed.model
                 raise ValueError(f"vectors of {ran}")
-            vectors = ordered_vectors(
-                answer, count=len(texts), dimensions=request.expected_dimensions
+            vectors = await asyncio.to_thread(
+                ordered_vectors, answer, count=len(texts), dimensions=request.expected_dimensions
             )
         except ValueError as mismatch:
             failure = InvalidEmbeddingsError(
