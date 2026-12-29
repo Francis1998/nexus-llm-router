@@ -362,7 +362,7 @@ provider docs on 2026-11-19; the Google line on 2026-12-24):
 | OpenAI frontier / balanced / everyday | `gpt-6.2-astra` / `gpt-6-luna` / `gpt-6.2-sol` | `gpt-6.1-terra`; superseded `gpt-6-astra`, `gpt-6.1-sol` ([models](https://developers.openai.com/api/docs/models)) |
 | Anthropic safety / fast | `claude-opus-5-5` / `claude-haiku-5-5` | `claude-fable-5-2`, `claude-sonnet-5-5` ([models](https://platform.claude.com/docs/en/models/overview)) |
 | Google pro / flash / frontier (pro and frontier paid tier only) | `gemini-4-carbon` / `gemini-3.8-flash` / `gemini-4-neon` | `gemini-helium`, `gemini-3.5-flash-lite`; superseded `gemini-4-hydrogen`; deprecated `gemini-4-argon`, served by `gemini-4-carbon` ([models](https://aistudio.google.com/docs/models), [deprecations](https://aistudio.google.com/docs/deprecations)) |
-| Kimi (Moonshot) | `kimi-k3.1-pro` | `kimi-k3.1-pro-highspeed`, `kimi-k3` ([pricing](https://platform.kimi.ai/docs/pricing/chat)) |
+| Kimi (Moonshot) | `kimi-k3.1-pro` | `kimi-k3.2-flash`, `kimi-k3.1-pro-highspeed`, `kimi-k3` ([pricing](https://platform.kimi.ai/docs/pricing/chat)) |
 
 Real behavior against the mock-provider server with the default `rule-based`
 strategy and a non-trivial prompt (`Compare three approaches to multi-region

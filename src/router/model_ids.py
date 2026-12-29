@@ -1,10 +1,10 @@
 """Canonical provider model IDs for the built-in catalog and routing policy.
 
 Refreshed for the December 2026 line-ups (verified 2026-12-13; Google re-checked
-2026-12-24): OpenAI GPT-6.3 /
-GPT-6.2 / GPT-6, Anthropic Claude 5.5 / Fable 5.2, Google Gemini 4 / 3.8, and
-Kimi K3.1. Strategies and the default catalog import from here so README,
-routing rules, and adapter cost tables stay aligned.
+2026-12-24, Kimi 2026-12-29): OpenAI GPT-6.3 / GPT-6.2 / GPT-6, Anthropic Claude
+5.5 / Fable 5.2, Google Gemini 4 / 3.8, and Kimi K3.1 / K3.2. Strategies and the
+default catalog import from here so README, routing rules, and adapter cost tables
+stay aligned.
 """
 
 from collections.abc import Container, Mapping
@@ -38,6 +38,11 @@ GEMINI_DEPRECATED_PRO_ID = "gemini-4-argon"
 # push the last non-Google model out of the three-entry fallback chains.
 GEMINI_EVERYDAY_ID = "gemini-helium"
 GEMINI_SUPERSEDED_EVERYDAY_ID = "gemini-4-hydrogen"
+
+# Kimi's first Flash model, for high-volume and latency-sensitive work. It
+# complements Kimi K3.1 Pro, which keeps the default Moonshot role, so operators
+# opt in through a custom catalog.
+MOONSHOT_EVERYDAY_ID = "kimi-k3.2-flash"
 
 # Former default-catalog models that nexus still accepts, mapped to the catalog
 # model that took over their role at the same list price.

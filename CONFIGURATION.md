@@ -1025,8 +1025,8 @@ default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
 `claude-opus-5-6` ($4 / $20), `claude-sonnet-5-6` and `claude-sonnet-5-5` ($2 / $10),
 `gemini-helium` and `gemini-4-hydrogen` ($1.50 / $7.50),
-`gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
-`kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
+`gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.2-flash` ($0.30 / $1.20),
+`kimi-k3.1-pro-highspeed` ($4 / $20), and `kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
 `claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
 `ModelDeprecationGuard` does not flag them. The deprecated `gemini-4-argon`
 ($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini
@@ -1084,6 +1084,46 @@ name it. With this row in the default catalog:
 - `token-budget` keeps three fallbacks. For a prompt of about a million tokens all
   three are then Google models, so a Google outage fails the request instead of
   reaching Kimi K3.1 Pro.
+
+### Opt in to Kimi K3.2 Flash
+
+Moonshot's first Flash model (`kimi-k3.2-flash`, December 2026) is meant for
+high-volume and latency-sensitive work; Moonshot still recommends Kimi K3.1 Pro for
+complex planning and code review. Its price, tool support, and context window are
+built in, so one catalog row is enough:
+
+```python
+"kimi-k3.2-flash": ModelCandidate(
+    model="kimi-k3.2-flash",
+    provider="moonshot",
+    quality_score=0.70,
+    input_cost_per_1k=0.0003,
+    output_cost_per_1k=0.0012,
+    supports_domains={DomainTag.CODE, DomainTag.GENERAL},
+    context_window=1_048_576,
+    supported_regions={"cn", "global"},
+),
+```
+
+`quality_score` is your routing preference, not a benchmark result; 0.70 keeps Flash
+below Kimi K3.1 Pro (0.76). The regions copy the Kimi K3.1 Pro row. The model name contains
+`flash`, so strategies that compare tiers treat it as an economy model.
+
+Two things to plan for:
+
+- It always reasons, at its `max` level unless a request says otherwise, and nexus
+  does not send `reasoning_effort`. Moonshot itself says it tends to overthink at
+  `max`. Reasoning tokens are billed as output and count toward the request's
+  `max_tokens`, so a small limit can end in an empty answer with
+  `finish_reason: "length"`. Leave room, and compare the recorded cost per request
+  with your other economy models rather than the price per token alone.
+- Repeated prompt prefixes are billed at $0.006 per 1M cached tokens. Nexus records
+  the full input price, so it overstates the cost of those requests.
+
+Sources, checked on 2026-12-29:
+[quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-2-flash-quickstart),
+[pricing](https://platform.kimi.ai/docs/pricing/chat),
+[parameters](https://platform.kimi.ai/docs/api/models-overview).
 
 ### Former catalog models
 
@@ -1152,7 +1192,7 @@ those fields through all three APIs to GPT-6.2.
 | OpenAI GPT-6 | remove `temperature`, `top_p`, `logprobs`, `top_logprobs` unless reasoning effort is `none`; Astra and 6.1 Sol never support `none` | `model`, `messages`, `max_completion_tokens` (`max_tokens` only for legacy GPT-4.x / 3.5) |
 | Anthropic Claude 5.5 / Fable 5.2 / Fable 5.1 | non-default `temperature`, `top_p`, or `top_k` returns HTTP 400 on every request (any value from API version `2026-10-21`); use `output_config.effort` instead | `model`, `max_tokens`, `messages`, optional `system` |
 | Google Gemini Helium, Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); each model thinks at its default level (see below; nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
-| Moonshot Kimi K3.x | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed | `model`, `messages`, `max_completion_tokens` |
+| Moonshot Kimi K3, K3.1 Pro, K3.2 Flash | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed; always reasons, at `max` by default (nexus sets no level) | `model`, `messages`, `max_completion_tokens` |
 
 Google's thinking levels differ by model. Nexus has no setting for them and does not
 translate a client's `reasoning_effort`, so every request runs at the default:
@@ -1995,8 +2035,8 @@ default catalog, so they are billed correctly once you add them to the catalog:
 `gpt-6.1-terra` ($1 / $5 per 1M), `claude-fable-5-2` ($8 / $40),
 `claude-opus-5-6` ($4 / $20), `claude-sonnet-5-6` and `claude-sonnet-5-5` ($2 / $10),
 `gemini-helium` and `gemini-4-hydrogen` ($1.50 / $7.50),
-`gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.1-pro-highspeed` ($4 / $20), and
-`kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
+`gemini-3.5-flash-lite` ($0.30 / $2.50), `kimi-k3.2-flash` ($0.30 / $1.20),
+`kimi-k3.1-pro-highspeed` ($4 / $20), and `kimi-k3` ($3 / $15). `gpt-6-astra` ($10 / $50), `gpt-6.1-sol` ($2 / $10), and
 `claude-fable-5-1` ($10 / $50) are superseded but still served and priced;
 `ModelDeprecationGuard` does not flag them. The deprecated `gemini-4-argon`
 ($4 / $20 since 2026-12-01) stays priced for catalogs that still list it. Gemini
@@ -2054,6 +2094,46 @@ name it. With this row in the default catalog:
 - `token-budget` keeps three fallbacks. For a prompt of about a million tokens all
   three are then Google models, so a Google outage fails the request instead of
   reaching Kimi K3.1 Pro.
+
+### Opt in to Kimi K3.2 Flash
+
+Moonshot's first Flash model (`kimi-k3.2-flash`, December 2026) is meant for
+high-volume and latency-sensitive work; Moonshot still recommends Kimi K3.1 Pro for
+complex planning and code review. Its price, tool support, and context window are
+built in, so one catalog row is enough:
+
+```python
+"kimi-k3.2-flash": ModelCandidate(
+    model="kimi-k3.2-flash",
+    provider="moonshot",
+    quality_score=0.70,
+    input_cost_per_1k=0.0003,
+    output_cost_per_1k=0.0012,
+    supports_domains={DomainTag.CODE, DomainTag.GENERAL},
+    context_window=1_048_576,
+    supported_regions={"cn", "global"},
+),
+```
+
+`quality_score` is your routing preference, not a benchmark result; 0.70 keeps Flash
+below Kimi K3.1 Pro (0.76). The regions copy the Kimi K3.1 Pro row. The model name contains
+`flash`, so strategies that compare tiers treat it as an economy model.
+
+Two things to plan for:
+
+- It always reasons, at its `max` level unless a request says otherwise, and nexus
+  does not send `reasoning_effort`. Moonshot itself says it tends to overthink at
+  `max`. Reasoning tokens are billed as output and count toward the request's
+  `max_tokens`, so a small limit can end in an empty answer with
+  `finish_reason: "length"`. Leave room, and compare the recorded cost per request
+  with your other economy models rather than the price per token alone.
+- Repeated prompt prefixes are billed at $0.006 per 1M cached tokens. Nexus records
+  the full input price, so it overstates the cost of those requests.
+
+Sources, checked on 2026-12-29:
+[quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-2-flash-quickstart),
+[pricing](https://platform.kimi.ai/docs/pricing/chat),
+[parameters](https://platform.kimi.ai/docs/api/models-overview).
 
 ### Former catalog models
 
@@ -2122,7 +2202,7 @@ those fields through all three APIs to GPT-6.2.
 | OpenAI GPT-6 | remove `temperature`, `top_p`, `logprobs`, `top_logprobs` unless reasoning effort is `none`; Astra and 6.1 Sol never support `none` | `model`, `messages`, `max_completion_tokens` (`max_tokens` only for legacy GPT-4.x / 3.5) |
 | Anthropic Claude 5.5 / Fable 5.2 / Fable 5.1 | non-default `temperature`, `top_p`, or `top_k` returns HTTP 400 on every request (any value from API version `2026-10-21`); use `output_config.effort` instead | `model`, `max_tokens`, `messages`, optional `system` |
 | Google Gemini Helium, Gemini 4 Carbon / Neon / Hydrogen, 3.8 Flash (and the deprecated Gemini 4 Argon) | remove `temperature`, `topP`, `topK` (ignored if sent); each model thinks at its default level (see below; nexus sets none); thinking tokens (`thoughtsTokenCount`) are billed as output and count toward `maxOutputTokens` | `contents`, `generationConfig.maxOutputTokens`, optional `systemInstruction` |
-| Moonshot Kimi K3.x | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed | `model`, `messages`, `max_completion_tokens` |
+| Moonshot Kimi K3, K3.1 Pro, K3.2 Flash | `temperature` is fixed at 1.0 (other values error); `top_p`, `n`, and penalties are fixed; always reasons, at `max` by default (nexus sets no level) | `model`, `messages`, `max_completion_tokens` |
 
 Google's thinking levels differ by model. Nexus has no setting for them and does not
 translate a client's `reasoning_effort`, so every request runs at the default:
