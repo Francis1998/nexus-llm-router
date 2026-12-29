@@ -1,6 +1,7 @@
 """Deterministic provider adapter for tests and demos."""
 
 import json
+import math
 from collections.abc import AsyncIterator
 from datetime import datetime
 
@@ -36,8 +37,8 @@ class MockProviderAdapter(BaseProviderAdapter):
 
     A text answer to a request with a ``response_format`` is JSON: an example
     built from the schema (see :func:`schema_example`), or a small object for
-    ``json_object``. As at a real provider, a ``max_tokens`` below the mock's
-    answer length cuts the JSON short. The mock named ``anthropic`` offers no
+    ``json_object``. Its length sets the reported output tokens, and a smaller
+    ``max_tokens`` cuts it short, as at a real provider. The mock named ``anthropic`` offers no
     ``json_object``, like the real one.
     """
 
@@ -83,8 +84,10 @@ class MockProviderAdapter(BaseProviderAdapter):
         content = _mock_answer(model, messages)
         if response_format is not None:
             content = _mock_json(content, response_format)
-            if truncated:
-                content = content[: max_tokens * 4]
+            needed_tokens = math.ceil(len(content) / 4)
+            truncated = max_tokens < needed_tokens
+            output_tokens = min(max_tokens, needed_tokens)
+            content = content[: output_tokens * 4]
         return ProviderResponse(
             content=content,
             model=model,
@@ -276,7 +279,7 @@ class _SchemaExample:
                 self.value(name, items, open_refs) for _ in range(min(count, self._nodes_left + 1))
             ]
         if kind in {"integer", "number"}:
-            return _example_number(node)
+            return _example_number(node, integer=kind == "integer")
         if kind == "string" and node.get("format") in _FORMAT_EXAMPLES:
             return _FORMAT_EXAMPLES[str(node["format"])]
         return _example_value(name, {"type": kind})
@@ -326,24 +329,30 @@ def _first_branch(node: JsonObject, open_refs: tuple[str, ...]) -> object:
     return None
 
 
-def _example_number(node: JsonObject) -> int | float:
-    """Return a number inside the node's bounds: the lower one, else at most 1."""
+def _example_number(node: JsonObject, *, integer: bool) -> int | float:
+    """Return a number inside the node's inclusive and exclusive bounds."""
 
     def bound(keyword: str) -> int | float | None:
         value = node.get(keyword)
         return value if isinstance(value, int | float) else None
 
-    lower, above = bound("minimum"), bound("exclusiveMinimum")
-    upper, below = bound("maximum"), bound("exclusiveMaximum")
-    if lower is not None:
-        return lower
-    if above is not None:
-        return above + 1
-    if upper is not None:
-        return min(1, upper)
-    if below is not None:
-        return min(1, below - 1)
-    return 1
+    minimum, above = bound("minimum"), bound("exclusiveMinimum")
+    maximum, below = bound("maximum"), bound("exclusiveMaximum")
+    if integer:
+        minimum = None if minimum is None else math.ceil(minimum)
+        above = None if above is None else math.floor(above)
+        maximum = None if maximum is None else math.floor(maximum)
+        below = None if below is None else math.ceil(below)
+    lows = [value for value in (minimum, above) if value is not None]
+    highs = [value for value in (maximum, below) if value is not None]
+    if not lows:
+        return min(1, min(highs) - 1) if highs else 1
+    low = max(lows)
+    if low != above:
+        return low
+    if integer or not highs:
+        return low + 1
+    return (low + min(highs)) / 2
 
 
 def _mock_answer(model: str, messages: list[ChatMessage]) -> str:

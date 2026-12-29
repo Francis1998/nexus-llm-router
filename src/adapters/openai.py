@@ -28,6 +28,7 @@ from router.schemas import (
 )
 
 _LEGACY_MAX_TOKENS_PREFIXES = ("gpt-4", "gpt-3.5")
+_NO_JSON_SCHEMA_PREFIXES = ("gpt-3.5", "gpt-4-", "gpt-4o-2024-05-13")
 _CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 
@@ -180,9 +181,10 @@ class OpenAIAdapter(BaseProviderAdapter):
         yield response
 
     def supports_response_format(self, model: str, format_type: str) -> bool:
-        """Return whether OpenAI offers the format: both JSON modes, on every model."""
-        del model
-        return format_type in {"json_object", "json_schema"}
+        """Return whether OpenAI offers the format: schemas need ``gpt-4o-2024-08-06`` or later."""
+        if format_type == "json_schema":
+            return model != "gpt-4" and not model.startswith(_NO_JSON_SCHEMA_PREFIXES)
+        return format_type == "json_object"
 
     def has_price(self, model: str) -> bool:
         """Return whether the OpenAI price table lists ``model``."""

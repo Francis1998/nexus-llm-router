@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -89,7 +89,7 @@ class LegacyAdapter(RecordingAdapter):
 
 
 def _router(
-    tmp_path: Path, adapters: dict[str, RecordingAdapter], **settings_fields: object
+    tmp_path: Path, adapters: Mapping[str, MockProviderAdapter], **settings_fields: object
 ) -> NexusRouter:
     settings = RouterSettings(
         _env_file=None,
@@ -120,6 +120,61 @@ async def test_every_fallback_attempt_keeps_the_format(tmp_path: Path, streaming
     assert json.loads(text) == {"note": None}
     attempts = [adapter.formats for adapter in adapters.values()]
     assert attempts == [[JSON_SCHEMA]] * len(PROVIDERS)
+
+
+class OldOverride(MockProviderAdapter):
+    """Subclass that inherits support but overrides ``complete`` without the option."""
+
+    async def complete(  # type: ignore[override]
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int,
+        tool_config: ToolConfig | None = None,
+    ) -> ProviderResponse:
+        return await super().complete(model, messages, max_tokens, tool_config)
+
+
+async def test_overrides_that_cannot_take_a_format_are_skipped_not_called(tmp_path: Path) -> None:
+    """Calling them would raise ``TypeError`` and count as a provider failure."""
+    fallback = RecordingAdapter("moonshot")
+    adapters: dict[str, MockProviderAdapter] = {name: OldOverride(name) for name in PROVIDERS}
+    adapters["moonshot"] = fallback
+    router = _router(tmp_path, adapters)
+    for _ in range(4):
+        response = await router.complete(_request(response_format=JSON_SCHEMA))
+        assert "fallback attempt" not in response.rationale
+    assert fallback.formats == [JSON_SCHEMA] * 4
+    assert all(router.provider_routable(name) for name in PROVIDERS)
+
+
+async def test_structured_output_prefer_reads_the_response_format(tmp_path: Path) -> None:
+    router = _router(tmp_path, {name: RecordingAdapter(name) for name in PROVIDERS})
+    strategy = RoutingStrategyName.STRUCTURED_OUTPUT_PREFER
+    asked = await router.complete(_request(response_format=JSON_SCHEMA, strategy=strategy))
+    assert asked.rationale.startswith("structured-output-prefer requested")
+    plain = await router.complete(_request(strategy=strategy))
+    assert not plain.rationale.startswith("structured-output-prefer requested")
+
+
+@pytest.mark.parametrize(
+    ("model", "supported"),
+    [
+        ("gpt-4", False),
+        ("gpt-4-turbo", False),
+        ("gpt-3.5-turbo", False),
+        ("gpt-4o-2024-05-13", False),
+        ("gpt-4o", True),
+        ("gpt-4.1-mini", True),
+        ("gpt-6-luna", True),
+    ],
+)
+def test_openai_models_older_than_structured_outputs_are_not_sent_schemas(
+    model: str, supported: bool
+) -> None:
+    adapter = OpenAIAdapter("key", 5.0)
+    assert adapter.supports_response_format(model, "json_schema") is supported
+    assert adapter.supports_response_format(model, "json_object")
 
 
 async def test_adapters_that_do_not_declare_support_never_get_a_format(tmp_path: Path) -> None:
@@ -362,3 +417,38 @@ def test_the_mock_answers_pydantic_schemas_with_values_that_validate() -> None:
     example = schema_example(_Order.model_json_schema())
     order = _Order.model_validate(example)
     assert (len(order.lines), order.first.quantity) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("node", "low", "high"),
+    [
+        ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}, 0, 1),
+        ({"type": "number", "exclusiveMinimum": 0, "maximum": 0.5}, 0, 0.5),
+        ({"type": "integer", "minimum": 1.5}, 1.5, 3),
+        ({"type": "integer", "exclusiveMinimum": 1.5, "maximum": 2}, 1.5, 2),
+        ({"type": "integer", "exclusiveMaximum": -2}, -9, -2.5),
+        ({"type": "number", "maximum": -3}, -9, -3),
+    ],
+)
+def test_the_mock_picks_numbers_inside_both_bounds(
+    node: dict[str, Any], low: float, high: float
+) -> None:
+    value = schema_example(node)
+    assert isinstance(value, int if node["type"] == "integer" else int | float)
+    assert low <= value <= high
+    assert value not in (node.get("exclusiveMinimum"), node.get("exclusiveMaximum"))
+
+
+@pytest.mark.parametrize(("max_tokens", "finish_reason"), [(16, "length"), (512, "stop")])
+async def test_the_mock_cuts_long_json_at_max_tokens(max_tokens: int, finish_reason: str) -> None:
+    fields = [f"field_{index}" for index in range(20)]
+    schema = {"type": "object", "properties": {name: {"type": "string"} for name in fields}}
+    long_format = ResponseFormat.model_validate(
+        {"type": "json_schema", "json_schema": {"name": "long", "schema": schema}}
+    )
+    response = await MockProviderAdapter("openai").complete(
+        "any-model", MESSAGES, max_tokens, response_format=long_format
+    )
+    assert response.finish_reason == finish_reason
+    assert len(response.content) <= max_tokens * 4
+    assert response.output_tokens == pytest.approx(len(response.content) / 4, abs=1)

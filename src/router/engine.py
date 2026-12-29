@@ -1,6 +1,7 @@
 """Observe-Decide-Act routing engine."""
 
 import asyncio
+import inspect
 import sqlite3
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
@@ -221,6 +222,14 @@ class ResponseRecordingError(RoutingFailedError):
     a fallback or counted against the provider; as a ``RoutingFailedError`` it
     still ends a started stream with the surface's error event.
     """
+
+
+def _accepts_response_format(method: Callable[..., object]) -> bool:
+    """Return whether an adapter method can be called with ``response_format=...``."""
+    parameters = inspect.signature(method).parameters
+    return "response_format" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 class NexusRouter:
@@ -1542,13 +1551,17 @@ class NexusRouter:
             format_type: ``json_object`` or ``json_schema``.
 
         Returns:
-            ``False`` too when no adapter is registered for the model's provider.
+            ``False`` too when no adapter is registered for the model's provider,
+            or when a subclass inherited the declaration but overrides ``complete``
+            or ``stream`` without a ``response_format`` argument.
         """
         try:
             adapter = self._adapter_registry.get(self._model_catalog[model].provider)
         except KeyError:
             return False
-        return adapter.supports_response_format(model, format_type)
+        return adapter.supports_response_format(model, format_type) and all(
+            _accepts_response_format(method) for method in (adapter.complete, adapter.stream)
+        )
 
     def _format_capable_attempts(
         self,

@@ -159,6 +159,9 @@ Checked against the vendors' documentation on 2026-12-29.
 - For `json_object`, Gemini promises JSON but not that it is an object. Use a schema
   if that matters.
 
+- OpenAI models older than `gpt-4o-2024-08-06`, such as `gpt-4-turbo` in a custom
+  catalog, do not take a schema. Nexus skips them for `json_schema`.
+
 A custom adapter takes part once its `supports_response_format(model, format_type)`
 returns `True` and its `complete` and `stream` accept a `response_format` argument.
 Until then the router skips it for these requests.
@@ -191,7 +194,9 @@ fit:
 
 - **The answer was cut.** `finish_reason` is `length` and the JSON stops in the
   middle. Raise `max_tokens`; reasoning tokens count toward it at most providers.
-- **The model refused.** A refusal is plain text, and `finish_reason` is `stop`.
+- **The model refused.** The refusal is plain text in `message.content`, and
+  `finish_reason` is `stop`. Nexus does not set OpenAI's separate `message.refusal`
+  field.
 - **The provider missed the schema.** Anthropic can report this for models later than
   Claude 5.5 (`schema_enforcement_failed`); nexus reports `stop` for it. On Claude
   5.5 and earlier, the capitalization of `enum` values can differ from your schema.
@@ -209,6 +214,10 @@ except ValidationError:
     ...  # a refusal or a mismatch: log it, ask again, or hand it to a person
 ```
 
+The SDK's `parse()` helper does this check itself and raises: `pydantic.ValidationError`
+for a refusal or a mismatch, and `openai.LengthFinishReasonError` for a cut answer
+(checked with `openai` 3.76.1). To read the text of a refusal, call `create()` instead.
+
 With tools in the request, look at `message.tool_calls` first; `content` is `null`
 when the model only called tools.
 
@@ -218,6 +227,8 @@ The routing strategy chooses a model and its fallbacks as usual. Nexus then drop
 models whose provider lacks the requested mode, in the same way it drops models that
 cannot call tools:
 
+- To rank models with JSON support first, send
+  `X-Router-Strategy: structured-output-prefer`. It reads `response_format`.
 - The order stays the same and no model is added. `router.rationale` names the
   skipped models: `response_format json_object skipped claude-opus-5-5`.
 - Every remaining attempt gets the same format.

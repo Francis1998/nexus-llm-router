@@ -1,7 +1,8 @@
 # Structured-Output-Prefer Routing Guide
 
 Use `structured-output-prefer` to bias selection toward models that advertise
-JSON / structured-output support when a request declares
+JSON / structured-output support when a request sends a JSON
+[`response_format`](STRUCTURED_OUTPUTS_GUIDE.md) or declares
 `metadata.requires_json` or `metadata.structured_output`, for GPT-6 /
 Claude Opus 5.5 / Gemini 4 / Kimi K3.1.
 
@@ -20,7 +21,8 @@ Claude Opus 5.5 / Gemini 4 / Kimi K3.1.
 
 ## How it works
 
-1. Read `metadata.requires_json` or `metadata.structured_output`. Truthy
+1. Look for a JSON `response_format`, then read `metadata.requires_json` or
+   `metadata.structured_output`. Truthy
    values are `true` / `1` / `yes` / `on`, or any other non-empty non-falsy
    token.
 2. Filter domain-eligible candidates through provider circuit health
@@ -59,10 +61,11 @@ X-Router-Strategy: structured-output-prefer
 ```
 
 No additional `NEXUS_*` environment variables are required — selection is
-driven entirely by request metadata.
+driven by `response_format` and request metadata.
 
 > **HTTP note:** strategies read `RouterRequest.metadata`. `POST /v1/chat/completions`,
 > `/v1/responses`, and `/v1/messages` do not forward request-body `metadata` to routing
-> yet, so over HTTP this strategy takes its no-signal path. Set `metadata` on
+> yet, so over HTTP the signal is a JSON `response_format` on `/v1/chat/completions`;
+> without one, this strategy takes its no-signal path. Set `metadata` on
 > `RouterRequest` when embedding `NexusRouter`, as the demo does
 > (`scripts/render_strategy_demos.py`).
