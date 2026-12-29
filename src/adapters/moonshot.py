@@ -14,6 +14,7 @@ from adapters.tool_calls import (
     tool_finish_reason,
 )
 from router.config import list_rates
+from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolCall, ToolConfig
 
 
@@ -48,6 +49,7 @@ class MoonshotAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a normalized Moonshot completion.
 
@@ -65,6 +67,8 @@ class MoonshotAdapter(BaseProviderAdapter):
             "max_completion_tokens": max_tokens,
             **openai_chat_tool_fields(tool_config),
         }
+        if response_format is not None:
+            payload["response_format"] = _kimi_response_format(response_format)
         headers = {"Authorization": f"Bearer {self._api_key}"}
         async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
             response = await client.post(
@@ -104,11 +108,19 @@ class MoonshotAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream normalized Moonshot text chunks, then the final response."""
-        response = await self._complete_once(model, messages, max_tokens, tool_config)
+        response = await self._complete_once(
+            model, messages, max_tokens, tool_config, response_format
+        )
         yield response.content
         yield response
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether Kimi offers the format: both JSON modes, on every model."""
+        del model
+        return format_type in {"json_object", "json_schema"}
 
     def has_price(self, model: str) -> bool:
         """Return whether the Moonshot price table lists ``model``."""
@@ -124,3 +136,14 @@ class MoonshotAdapter(BaseProviderAdapter):
     async def health_check(self) -> bool:
         """Return whether Moonshot credentials are configured."""
         return bool(self._api_key)
+
+
+def _kimi_response_format(response_format: ResponseFormat) -> dict[str, object]:
+    """Return Kimi's ``response_format``: OpenAI's, without the ``description`` it lacks."""
+    json_schema = response_format.json_schema
+    if json_schema is None:
+        return {"type": response_format.type}
+    body: dict[str, object] = {"name": json_schema.name, "schema": json_schema.described_schema()}
+    if json_schema.strict is not None:
+        body["strict"] = json_schema.strict
+    return {"type": response_format.type, "json_schema": body}

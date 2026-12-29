@@ -116,8 +116,11 @@ class SemanticFuzzyCache:
         return self._ttl_seconds
 
     @staticmethod
-    def _namespace(tenant: str | None, model: str | None) -> str:
-        return f"{tenant or ''}|{model or ''}"
+    def _namespace(
+        tenant: str | None, model: str | None, response_format: str | None = None
+    ) -> str:
+        namespace = f"{tenant or ''}|{model or ''}"
+        return namespace if response_format is None else f"{namespace}\n{response_format}"
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [key for key, entry in self._entries.items() if entry.expires_at <= now]
@@ -135,6 +138,7 @@ class SemanticFuzzyCache:
         *,
         model: str | None = None,
         tenant: str | None = None,
+        response_format: str | None = None,
     ) -> FuzzyCacheHit | None:
         """Return the best near-match hit at or above the similarity threshold.
 
@@ -142,6 +146,8 @@ class SemanticFuzzyCache:
             messages: Chat messages as dicts or objects with role/content.
             model: Optional model namespace.
             tenant: Optional tenant namespace.
+            response_format: Optional ``ResponseFormat.canonical_json()``; similar
+                prompts share an answer only when they ask for the same format.
 
         Returns:
             ``FuzzyCacheHit`` on success, or None on miss / disabled / expiry.
@@ -151,7 +157,7 @@ class SemanticFuzzyCache:
             return None
         text = _normalize_messages(messages)
         trigrams = _char_trigrams(text)
-        namespace = self._namespace(tenant, model)
+        namespace = self._namespace(tenant, model, response_format)
         now = time.monotonic()
         best: FuzzyCacheHit | None = None
         with self._lock:
@@ -177,6 +183,7 @@ class SemanticFuzzyCache:
         *,
         model: str | None = None,
         tenant: str | None = None,
+        response_format: str | None = None,
     ) -> str:
         """Store a value under a fuzzy fingerprint and return the entry key.
 
@@ -185,6 +192,8 @@ class SemanticFuzzyCache:
             value: Value to store (typically a RouterResponse).
             model: Optional model namespace.
             tenant: Optional tenant namespace.
+            response_format: Optional ``ResponseFormat.canonical_json()``; similar
+                prompts share an answer only when they ask for the same format.
 
         Returns:
             Stable entry key string (empty when disabled).
@@ -193,7 +202,7 @@ class SemanticFuzzyCache:
             return ""
         text = _normalize_messages(messages)
         trigrams = _char_trigrams(text)
-        namespace = self._namespace(tenant, model)
+        namespace = self._namespace(tenant, model, response_format)
         key = hashlib.sha256(f"{namespace}\n{text}\n{uuid.uuid4().hex}".encode()).hexdigest()
         expires_at = time.monotonic() + self._ttl_seconds
         entry = _FuzzyEntry(

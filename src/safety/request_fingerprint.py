@@ -81,6 +81,7 @@ class RequestFingerprintDeduper:
         temperature: float | None = None,
         tenant: str | None = None,
         tools: Mapping[str, Any] | None = None,
+        response_format: str | None = None,
     ) -> str:
         """Return a stable SHA-256 hex digest for the request payload.
 
@@ -93,6 +94,8 @@ class RequestFingerprintDeduper:
             tools: Optional tool settings (``tools``, ``tool_choice``,
                 ``parallel_tool_calls``; for example ``ToolConfig.canonical()``).
                 Requests without tools keep the digests earlier builds produced.
+            response_format: Optional ``ResponseFormat.canonical_json()``; requests
+                without one keep their digests too.
 
         Returns:
             64-character lowercase hex digest.
@@ -112,6 +115,8 @@ class RequestFingerprintDeduper:
         }
         if tools is not None:
             payload["tools"] = dict(tools)
+        if response_format is not None:
+            payload["response_format"] = response_format
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

@@ -20,6 +20,7 @@ from pydantic import (
 
 from api.unicode_text import UnicodeRequest
 from router.feedback import METRIC_PATTERN
+from router.response_format import StructuredFormat
 from router.schemas import (
     MAX_TOOLS,
     ChatMessage,
@@ -45,6 +46,7 @@ class ChatCompletionRequest(UnicodeRequest):
     enable tool calling; an empty ``tools`` list counts as no tools. The
     deprecated ``functions`` / ``function_call`` parameters are accepted only
     so they can be rejected with a 400 instead of being silently ignored.
+    ``response_format`` asks for JSON output; ``{"type": "text"}`` is read as absent.
     """
 
     model: str | None = None
@@ -78,6 +80,7 @@ class ChatCompletionRequest(UnicodeRequest):
     tools: list[ToolDefinition] | None = Field(default=None, max_length=MAX_TOOLS)
     tool_choice: ToolChoice | None = None
     parallel_tool_calls: StrictBool | None = None
+    response_format: StructuredFormat = None
     functions: Any = Field(
         default=None,
         exclude=True,

@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Protocol
 
 from adapters.base import BaseProviderAdapter, ProviderError
 from adapters.registry import AdapterRegistry
@@ -42,7 +42,6 @@ from router.schemas import (
     RouterResponse,
     RoutingDecision,
     RoutingStrategyName,
-    ToolConfig,
 )
 from router.state import RequestState, RoutingStateMachine
 from router.strategies import (
@@ -131,6 +130,15 @@ class ToolCallingUnsupportedError(RoutingFailedError):
     to candidates whose capability data lists ``tools``. When the routing
     decision has none, no provider is called: the request itself needs a
     capability the routed models lack, so the API answers HTTP 400.
+    """
+
+
+class ResponseFormatUnsupportedError(RoutingFailedError):
+    """Raised when no model the strategy chose offers the requested ``response_format``.
+
+    A provider without the mode (Anthropic has no ``json_object``) would answer
+    with free text, so those candidates are skipped. When none is left, no
+    provider is called and the API answers HTTP 400.
     """
 
 
@@ -630,6 +638,9 @@ class NexusRouter:
         attempts, base_rationale = self._tool_capable_attempts(
             request, attempts, decision, state_machine
         )
+        attempts, base_rationale = self._format_capable_attempts(
+            request, attempts, base_rationale, decision, state_machine
+        )
         attempt_errors: list[Exception] = []
 
         for attempt_index, model_name in enumerate(attempts):
@@ -681,7 +692,7 @@ class NexusRouter:
                             model_name,
                             sanitized_messages,
                             request.max_tokens,
-                            **self._tool_kwargs(request),
+                            **self._adapter_options(request),
                         ),
                         timeout=self._settings.provider_settings.request_timeout_seconds,
                     )
@@ -810,6 +821,9 @@ class NexusRouter:
         attempts, base_rationale = self._tool_capable_attempts(
             request, attempts, decision, state_machine
         )
+        attempts, base_rationale = self._format_capable_attempts(
+            request, attempts, base_rationale, decision, state_machine
+        )
         attempt_errors: list[Exception] = []
 
         for attempt_index, model_name in enumerate(attempts):
@@ -858,7 +872,7 @@ class NexusRouter:
                         model_name,
                         sanitized_messages,
                         request.max_tokens,
-                        **self._tool_kwargs(request),
+                        **self._adapter_options(request),
                     )
                     async for chunk in stream:
                         if isinstance(chunk, ProviderResponse):
@@ -1520,16 +1534,83 @@ class NexusRouter:
             rationale += f"; tool calling skipped {', '.join(skipped)} (no tools capability)"
         return capable, rationale
 
-    @staticmethod
-    def _tool_kwargs(request: RouterRequest) -> dict[str, ToolConfig]:
-        """Return the adapter keyword arguments that carry the request's tools.
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether ``model``'s adapter can request ``format_type`` output.
 
-        Tool-free requests pass none, so adapters written before tool calling
-        keep working for them.
+        Args:
+            model: Catalog model name.
+            format_type: ``json_object`` or ``json_schema``.
+
+        Returns:
+            ``False`` too when no adapter is registered for the model's provider.
         """
-        if request.tool_config is None:
-            return {}
-        return {"tool_config": request.tool_config}
+        try:
+            adapter = self._adapter_registry.get(self._model_catalog[model].provider)
+        except KeyError:
+            return False
+        return adapter.supports_response_format(model, format_type)
+
+    def _format_capable_attempts(
+        self,
+        request: RouterRequest,
+        attempts: list[str],
+        rationale: str,
+        decision: RoutingDecision,
+        state_machine: RoutingStateMachine,
+    ) -> tuple[list[str], str]:
+        """Keep only attempts whose provider offers the requested ``response_format``.
+
+        Works like :meth:`_tool_capable_attempts`: the strategy's order is kept,
+        skipped models are named in the rationale, and no model is added.
+
+        Args:
+            request: Router request.
+            attempts: Ordered attempt list, already filtered for tool calling.
+            rationale: Rationale so far.
+            decision: Strategy decision the attempts came from.
+            state_machine: Request lifecycle state machine.
+
+        Returns:
+            The attempts to make and the rationale to report.
+
+        Raises:
+            ResponseFormatUnsupportedError: If no attempt offers the format.
+        """
+        if request.response_format is None:
+            return attempts, rationale
+        format_type = request.response_format.type
+        capable = [model for model in attempts if self.supports_response_format(model, format_type)]
+        skipped = [model for model in attempts if model not in capable]
+        if not capable:
+            state_machine.transition(RequestState.FAILED)
+            self._logger.warning(
+                "response_format_unsupported",
+                request_id=request.request_id,
+                strategy=decision.routing_strategy.value,
+                response_format=format_type,
+                models=attempts,
+            )
+            raise ResponseFormatUnsupportedError(
+                f"no model in the routing decision supports response_format type '{format_type}' "
+                f"({decision.routing_strategy.value} chose {', '.join(attempts)})"
+            )
+        if skipped:
+            rationale += f"; response_format {format_type} skipped {', '.join(skipped)}"
+        return capable, rationale
+
+    @staticmethod
+    def _adapter_options(request: RouterRequest) -> dict[str, Any]:
+        """Return the adapter keyword arguments that carry tools and the response format.
+
+        Requests without them pass none, so adapters written before either
+        feature keep working for them.
+        """
+        options: dict[str, Any] = {}
+        if request.tool_config is not None:
+            options["tool_config"] = request.tool_config
+        if request.response_format is not None:
+            options["response_format"] = request.response_format
+        return options
 
     def _order_attempts(self, chosen_model: str, fallback_chain: Sequence[str]) -> list[str]:
         """Keep the strategy primary model, reorder fallbacks by provider health.

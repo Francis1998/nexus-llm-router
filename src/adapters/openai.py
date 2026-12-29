@@ -15,6 +15,7 @@ from adapters.http_utils import JsonObject, finish_reason, json_object, message_
 from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
 from router.config import list_rates
 from router.model_ids import GPT6_LONG_PROMPT_THRESHOLD_TOKENS
+from router.response_format import ResponseFormat
 from router.schemas import (
     MIN_TOOL_OUTPUT_TOKENS,
     ChatMessage,
@@ -76,6 +77,7 @@ class OpenAIAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a normalized OpenAI completion."""
         if not self._api_key:
@@ -88,7 +90,7 @@ class OpenAIAdapter(BaseProviderAdapter):
                     f"max_output_tokens >= {MIN_TOOL_OUTPUT_TOKENS}; got max_tokens={max_tokens}",
                     status_code=400,
                 )
-            payload = _responses_payload(model, messages, max_tokens, tool_config)
+            payload = _responses_payload(model, messages, max_tokens, tool_config, response_format)
             body = await self._post(_RESPONSES_URL, payload)
             return self._normalize_responses_body(model, body)
         chat_payload: dict[str, object] = {
@@ -102,6 +104,8 @@ class OpenAIAdapter(BaseProviderAdapter):
             chat_payload["max_tokens"] = max_tokens
         else:
             chat_payload["max_completion_tokens"] = max_tokens
+        if response_format is not None:
+            chat_payload["response_format"] = response_format.to_openai()
         body = await self._post(_CHAT_COMPLETIONS_URL, chat_payload)
         choices = body.get("choices", [])
         content = ""
@@ -166,11 +170,19 @@ class OpenAIAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream normalized OpenAI text chunks, then the final response."""
-        response = await self._complete_once(model, messages, max_tokens, tool_config)
+        response = await self._complete_once(
+            model, messages, max_tokens, tool_config, response_format
+        )
         yield response.content
         yield response
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether OpenAI offers the format: both JSON modes, on every model."""
+        del model
+        return format_type in {"json_object", "json_schema"}
 
     def has_price(self, model: str) -> bool:
         """Return whether the OpenAI price table lists ``model``."""
@@ -199,14 +211,19 @@ def _replays_tools(messages: list[ChatMessage]) -> bool:
 
 
 def _responses_payload(
-    model: str, messages: list[ChatMessage], max_tokens: int, tool_config: ToolConfig | None
+    model: str,
+    messages: list[ChatMessage],
+    max_tokens: int,
+    tool_config: ToolConfig | None,
+    response_format: ResponseFormat | None = None,
 ) -> dict[str, object]:
     """Translate a chat conversation with tools into a Responses API request.
 
     System messages become ``developer`` input messages in place, assistant
     ``tool_calls`` become ``function_call`` items, and ``tool`` results become
     ``function_call_output`` items paired by ``call_id``. ``store`` is false:
-    nexus is stateless and resends the conversation every turn.
+    nexus is stateless and resends the conversation every turn. The Responses API
+    takes the response format as ``text.format``, with the schema fields inline.
     """
     payload: dict[str, object] = {
         "model": model,
@@ -214,6 +231,10 @@ def _responses_payload(
         "max_output_tokens": max_tokens,
         "store": False,
     }
+    if response_format is not None:
+        chat_format = response_format.to_openai()
+        schema_fields = chat_format.pop("json_schema", {})
+        payload["text"] = {"format": {**chat_format, **schema_fields}}
     if tool_config is None:
         return payload
     payload["tools"] = [

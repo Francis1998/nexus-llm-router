@@ -16,6 +16,7 @@ from adapters.tool_calls import (
 )
 from router.config import list_rates
 from router.model_ids import HAIKU_5_5_LONG_PROMPT_THRESHOLD_TOKENS
+from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
     LongPromptPricing,
@@ -79,6 +80,7 @@ def _build_anthropic_payload(
     messages: list[ChatMessage],
     max_tokens: int,
     tool_config: ToolConfig | None = None,
+    response_format: ResponseFormat | None = None,
 ) -> dict[str, object]:
     """Build Anthropic Messages API payload with system text extracted.
 
@@ -141,7 +143,19 @@ def _build_anthropic_payload(
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
     payload.update(_anthropic_tool_fields(tool_config, messages))
+    if response_format is not None:
+        payload["output_config"] = {"format": _anthropic_format(response_format)}
     return payload
+
+
+def _anthropic_format(response_format: ResponseFormat) -> JsonObject:
+    """Return Anthropic's ``output_config.format``, which takes only a schema."""
+    if response_format.json_schema is None:
+        raise ProviderError(
+            f"anthropic has no equivalent of response_format type '{response_format.type}'",
+            status_code=400,
+        )
+    return {"type": "json_schema", "schema": response_format.json_schema.described_schema()}
 
 
 def _anthropic_tool_fields(
@@ -232,11 +246,14 @@ class AnthropicAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a normalized Anthropic completion."""
         if not self._api_key:
             raise ProviderError("ANTHROPIC_API_KEY is not configured")
-        payload = _build_anthropic_payload(model, messages, max_tokens, tool_config)
+        payload = _build_anthropic_payload(
+            model, messages, max_tokens, tool_config, response_format
+        )
         headers = {
             "x-api-key": self._api_key,
             "anthropic-version": "2023-06-01",
@@ -273,11 +290,19 @@ class AnthropicAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream normalized Anthropic text chunks, then the final response."""
-        response = await self._complete_once(model, messages, max_tokens, tool_config)
+        response = await self._complete_once(
+            model, messages, max_tokens, tool_config, response_format
+        )
         yield response.content
         yield response
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether Claude offers the format: JSON schemas, but no free-form JSON mode."""
+        del model
+        return format_type == "json_schema"
 
     def has_price(self, model: str) -> bool:
         """Return whether the Anthropic price table lists ``model``."""

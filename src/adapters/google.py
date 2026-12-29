@@ -20,6 +20,7 @@ from adapters.tool_calls import (
     tool_finish_reason,
 )
 from router.config import list_rates
+from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
     NamedToolChoice,
@@ -146,11 +147,12 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         """Return a normalized Gemini completion."""
         if not self._api_key:
             raise ProviderError("GOOGLE_API_KEY is not configured")
-        payload = _build_gemini_payload(messages, max_tokens, tool_config)
+        payload = _build_gemini_payload(messages, max_tokens, tool_config, response_format)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         # Send the key as a header, never as ``?key=``: httpx logs every request
         # URL at INFO, which would write the key to the gateway logs.
@@ -190,11 +192,19 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         messages: list[ChatMessage],
         max_tokens: int,
         tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
         """Stream normalized Gemini text chunks, then the final response."""
-        response = await self._complete_once(model, messages, max_tokens, tool_config)
+        response = await self._complete_once(
+            model, messages, max_tokens, tool_config, response_format
+        )
         yield response.content
         yield response
+
+    def supports_response_format(self, model: str, format_type: str) -> bool:
+        """Return whether Gemini offers the format: both JSON modes, on every model."""
+        del model
+        return format_type in {"json_object", "json_schema"}
 
     def has_price(self, model: str) -> bool:
         """Return whether the Gemini price table lists ``model``."""
@@ -213,13 +223,25 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
 
 
 def _build_gemini_payload(
-    messages: list[ChatMessage], max_tokens: int, tool_config: ToolConfig | None = None
+    messages: list[ChatMessage],
+    max_tokens: int,
+    tool_config: ToolConfig | None = None,
+    response_format: ResponseFormat | None = None,
 ) -> dict[str, object]:
-    """Build a Gemini generateContent payload from normalized chat messages."""
+    """Build a Gemini generateContent payload from normalized chat messages.
+
+    Gemini takes a response format as a JSON MIME type plus, for a schema,
+    ``responseJsonSchema``; it has no schema name and always enforces the schema.
+    """
+    generation_config: JsonObject = {"maxOutputTokens": max_tokens}
+    if response_format is not None:
+        generation_config["responseMimeType"] = "application/json"
+        if response_format.json_schema is not None:
+            generation_config["responseJsonSchema"] = response_format.json_schema.described_schema()
     system_text = "\n\n".join(message.content for message in messages if message.role == "system")
     payload: dict[str, object] = {
         "contents": _gemini_contents(messages),
-        "generationConfig": {"maxOutputTokens": max_tokens},
+        "generationConfig": generation_config,
     }
     if system_text:
         payload["systemInstruction"] = {"parts": [{"text": system_text}]}

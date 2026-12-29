@@ -1,0 +1,362 @@
+"""Tests for how routing, adapters, estimates, and caches treat ``response_format``."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Literal
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
+
+import pytest
+from pydantic import BaseModel, Field
+
+from adapters.anthropic import AnthropicAdapter
+from adapters.base import BaseProviderAdapter, ProviderError
+from adapters.google import GoogleGeminiAdapter
+from adapters.mock import MockProviderAdapter, schema_example
+from adapters.moonshot import MoonshotAdapter
+from adapters.openai import OpenAIAdapter
+from adapters.registry import AdapterRegistry
+from cache.semantic_fuzzy_cache import SemanticFuzzyCache
+from router.analyzer import estimate_prompt_tokens
+from router.config import RouterSettings
+from router.engine import BudgetRefusedError, NexusRouter, ResponseFormatUnsupportedError
+from router.model_ids import ANTHROPIC_SAFETY_MODEL
+from router.response_format import ResponseFormat
+from router.schemas import (
+    ChatMessage,
+    KeyLimits,
+    ProviderResponse,
+    RouterRequest,
+    RoutingStrategyName,
+    ToolConfig,
+)
+from safety.request_fingerprint import RequestFingerprintDeduper
+
+PROVIDERS = ("openai", "anthropic", "google", "moonshot")
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"note": {"type": ["string", "null"], "default": None}},
+    "required": ["note"],
+    "additionalProperties": False,
+}
+JSON_SCHEMA = ResponseFormat.model_validate(
+    {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "note",
+            "description": "One note",
+            "schema": SCHEMA,
+            "strict": True,
+        },
+    }
+)
+JSON_OBJECT = ResponseFormat(type="json_object")
+TOOLS = ToolConfig.model_validate({"tools": [{"type": "function", "function": {"name": "lookup"}}]})
+MESSAGES = [ChatMessage(content="Reply in JSON.")]
+
+
+class RecordingAdapter(MockProviderAdapter):
+    """Mock provider that records formats and can fail after recording."""
+
+    def __init__(self, provider_name: str, *, failing: bool = False) -> None:
+        super().__init__(provider_name)
+        self.formats: list[ResponseFormat | None] = []
+        self._failing = failing
+
+    async def complete(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int,
+        tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
+    ) -> ProviderResponse:
+        self.formats.append(response_format)
+        if self._failing:
+            raise ProviderError("unavailable", status_code=503)
+        return await super().complete(model, messages, max_tokens, tool_config, response_format)
+
+
+class LegacyAdapter(RecordingAdapter):
+    """Adapter written before ``response_format``: it never declared support."""
+
+    supports_response_format = BaseProviderAdapter.supports_response_format
+
+
+def _router(
+    tmp_path: Path, adapters: dict[str, RecordingAdapter], **settings_fields: object
+) -> NexusRouter:
+    settings = RouterSettings(
+        _env_file=None,
+        response_cache_enabled=False,
+        audit_log_path=str(tmp_path / "audit-log.jsonl"),
+        spend_ledger_path=str(tmp_path / "spend-ledger.sqlite3"),
+        idempotency_path=str(tmp_path / "idempotency.sqlite3"),
+        feedback_path=str(tmp_path / "feedback.sqlite3"),
+        **settings_fields,
+    )
+    return NexusRouter(settings, AdapterRegistry(dict(adapters)))
+
+
+def _request(**fields: object) -> RouterRequest:
+    fields.setdefault("strategy", RoutingStrategyName.FAILOVER_PRIORITY)
+    return RouterRequest(request_id=uuid4().hex, messages=MESSAGES, **fields)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_every_fallback_attempt_keeps_the_format(tmp_path: Path, streaming: bool) -> None:
+    adapters = {name: RecordingAdapter(name, failing=name != "moonshot") for name in PROVIDERS}
+    router = _router(tmp_path, adapters)
+    request = _request(response_format=JSON_SCHEMA)
+    if streaming:
+        text = "".join([chunk async for _, chunk in router.complete_stream(request)])
+    else:
+        text = (await router.complete(request)).content
+    assert json.loads(text) == {"note": None}
+    attempts = [adapter.formats for adapter in adapters.values()]
+    assert attempts == [[JSON_SCHEMA]] * len(PROVIDERS)
+
+
+async def test_adapters_that_do_not_declare_support_never_get_a_format(tmp_path: Path) -> None:
+    adapters: dict[str, RecordingAdapter] = {name: LegacyAdapter(name) for name in PROVIDERS}
+    adapters["google"] = RecordingAdapter("google")
+    router = _router(tmp_path, adapters)
+    await router.complete(_request(response_format=JSON_SCHEMA))
+    assert {name for name, adapter in adapters.items() if adapter.formats} == {"google"}
+    await router.complete(_request())
+    assert [seen for name in PROVIDERS for seen in adapters[name].formats].count(None) == 1
+
+
+@pytest.mark.parametrize("tool_config", [None, TOOLS])
+async def test_a_key_limited_to_models_without_the_mode_is_refused_before_dispatch(
+    tmp_path: Path, tool_config: ToolConfig | None
+) -> None:
+    adapters = {name: RecordingAdapter(name) for name in PROVIDERS}
+    router = _router(tmp_path, adapters)
+    limits = KeyLimits(allowed_models=frozenset({ANTHROPIC_SAFETY_MODEL}))
+    with pytest.raises(ResponseFormatUnsupportedError, match="json_object"):
+        await router.complete(
+            _request(response_format=JSON_OBJECT, key_limits=limits, tool_config=tool_config)
+        )
+    assert not any(adapter.formats for adapter in adapters.values())
+
+
+async def test_schema_tokens_count_against_the_budget_before_dispatch(tmp_path: Path) -> None:
+    padded = JSON_SCHEMA.model_dump(by_alias=True)
+    padded["json_schema"]["description"] = "d" * 40_000
+    large = ResponseFormat.model_validate(padded)
+    plain, with_schema = _request(), _request(response_format=large)
+    added = estimate_prompt_tokens(with_schema.token_estimate_text) - estimate_prompt_tokens(
+        plain.token_estimate_text
+    )
+    assert added == pytest.approx(len(large.canonical_json()) / 4, abs=1)
+    assert _request(response_format=JSON_OBJECT).token_estimate_text == plain.token_estimate_text
+
+    adapters = {name: RecordingAdapter(name) for name in PROVIDERS}
+    router = _router(tmp_path, adapters)
+    # One output token leaves the prompt as the only real cost.
+    limits = KeyLimits(remaining_budget_usd=0.0005)
+    await router.complete(_request(key_limits=limits, max_tokens=1))
+    with pytest.raises(BudgetRefusedError):
+        await router.complete(_request(key_limits=limits, max_tokens=1, response_format=large))
+
+
+@contextmanager
+def _provider(module: str, body: dict[str, Any]) -> Iterator[list[dict[str, Any]]]:
+    """Patch ``<module>.httpx.AsyncClient``; yield the JSON payloads it was sent."""
+    payloads: list[dict[str, Any]] = []
+
+    async def fake_post(url: str, **kwargs: object) -> MagicMock:
+        payloads.append(kwargs["json"])
+        response = MagicMock(status_code=200)
+        response.json.return_value = body
+        return response
+
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.post = fake_post
+    with patch(f"adapters.{module}.httpx.AsyncClient", return_value=client):
+        yield payloads
+
+
+DESCRIBED = {**SCHEMA, "description": "One note"}
+
+
+@pytest.mark.parametrize(
+    ("module", "adapter", "response_format", "tool_config", "path", "expected"),
+    [
+        (
+            "openai",
+            OpenAIAdapter("key", 5.0),
+            JSON_SCHEMA,
+            None,
+            "response_format",
+            JSON_SCHEMA.to_openai(),
+        ),
+        (
+            "openai",
+            OpenAIAdapter("key", 5.0),
+            JSON_OBJECT,
+            None,
+            "response_format",
+            {"type": "json_object"},
+        ),
+        # Tool requests go through the Responses API, which has its own field.
+        (
+            "openai",
+            OpenAIAdapter("key", 5.0),
+            JSON_SCHEMA,
+            TOOLS,
+            "text.format",
+            {
+                "type": "json_schema",
+                "name": "note",
+                "description": "One note",
+                "schema": SCHEMA,
+                "strict": True,
+            },
+        ),
+        (
+            "openai",
+            OpenAIAdapter("key", 5.0),
+            JSON_OBJECT,
+            TOOLS,
+            "text.format",
+            {"type": "json_object"},
+        ),
+        (
+            "anthropic",
+            AnthropicAdapter("key", 5.0),
+            JSON_SCHEMA,
+            TOOLS,
+            "output_config.format",
+            {"type": "json_schema", "schema": DESCRIBED},
+        ),
+        (
+            "google",
+            GoogleGeminiAdapter("key", 5.0),
+            JSON_SCHEMA,
+            TOOLS,
+            "generationConfig",
+            {
+                "maxOutputTokens": 64,
+                "responseMimeType": "application/json",
+                "responseJsonSchema": DESCRIBED,
+            },
+        ),
+        (
+            "google",
+            GoogleGeminiAdapter("key", 5.0),
+            JSON_OBJECT,
+            None,
+            "generationConfig",
+            {"maxOutputTokens": 64, "responseMimeType": "application/json"},
+        ),
+        (
+            "moonshot",
+            MoonshotAdapter("key", "https://kimi.test/v1", 5.0),
+            JSON_SCHEMA,
+            TOOLS,
+            "response_format",
+            {
+                "type": "json_schema",
+                "json_schema": {"name": "note", "schema": DESCRIBED, "strict": True},
+            },
+        ),
+        (
+            "moonshot",
+            MoonshotAdapter("key", "https://kimi.test/v1", 5.0),
+            JSON_OBJECT,
+            None,
+            "response_format",
+            {"type": "json_object"},
+        ),
+    ],
+)
+async def test_adapters_translate_the_format_to_the_provider_field(
+    module: str,
+    adapter: BaseProviderAdapter,
+    response_format: ResponseFormat,
+    tool_config: ToolConfig | None,
+    path: str,
+    expected: dict[str, Any],
+) -> None:
+    assert adapter.supports_response_format("any-model", response_format.type)
+    with _provider(module, {}) as payloads:
+        chunks = adapter.stream("any-model", MESSAGES, 64, tool_config, response_format)
+        async for _ in chunks:
+            pass
+    [payload] = payloads
+    value: Any = payload
+    for key in path.split("."):
+        value = value[key]
+    assert value == expected
+    assert ("tools" in payload) == (tool_config is not None)
+
+
+async def test_anthropic_refuses_json_object_instead_of_answering_with_text() -> None:
+    adapter = AnthropicAdapter("key", 5.0)
+    assert not adapter.supports_response_format(ANTHROPIC_SAFETY_MODEL, "json_object")
+    with _provider("anthropic", {}) as payloads, pytest.raises(ProviderError) as refused:
+        await adapter.complete("any-model", MESSAGES, 64, response_format=JSON_OBJECT)
+    assert refused.value.status_code == 400
+    assert payloads == []
+
+
+async def test_a_refusal_is_passed_through_as_text() -> None:
+    message = {"content": None, "refusal": "I can't help with that."}
+    body = {"choices": [{"message": message, "finish_reason": "stop"}]}
+    with _provider("openai", body) as payloads:
+        response = await OpenAIAdapter("key", 5.0).complete(
+            "any-model", MESSAGES, 64, response_format=JSON_SCHEMA
+        )
+    assert (response.content, response.finish_reason) == ("I can't help with that.", "stop")
+    assert len(payloads) == 1
+
+
+def test_request_fingerprints_and_the_fuzzy_cache_separate_formats() -> None:
+    messages = [{"role": "user", "content": "Reply in JSON."}]
+    formats = [None, JSON_OBJECT.canonical_json(), JSON_SCHEMA.canonical_json()]
+    fingerprints = {
+        RequestFingerprintDeduper.fingerprint(model="m", messages=messages, response_format=value)
+        for value in formats
+    }
+    assert len(fingerprints) == len(formats)
+    assert RequestFingerprintDeduper.fingerprint(model="m", messages=messages) in fingerprints
+
+    cache = SemanticFuzzyCache()
+    for value in formats:
+        assert cache.get(messages, response_format=value) is None
+        cache.set(messages, value, response_format=value)
+    for value in formats:
+        hit = cache.get(messages, response_format=value)
+        assert hit is not None and hit.value == value
+
+
+class _Line(BaseModel):
+    sku: str
+    quantity: int = Field(ge=2)
+    discount: float = Field(gt=0, le=1)
+
+
+class _Order(BaseModel):
+    id: int = Field(le=0)
+    placed: dt.date
+    status: Literal["open", "paid"]
+    first: _Line
+    lines: list[_Line] = Field(min_length=2)
+    parent: _Order | None
+    children: list[_Order]
+
+
+def test_the_mock_answers_pydantic_schemas_with_values_that_validate() -> None:
+    """Nested models, unions, bounds, and recursion, as an OpenAI SDK client sends them."""
+    example = schema_example(_Order.model_json_schema())
+    order = _Order.model_validate(example)
+    assert (len(order.lines), order.first.quantity) == (2, 2)

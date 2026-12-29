@@ -14,6 +14,8 @@ from pydantic import (
     model_validator,
 )
 
+from router.response_format import StructuredFormat
+
 
 class DomainTag(StrEnum):
     """Supported task domains extracted during observation."""
@@ -377,6 +379,7 @@ class RouterRequest(BaseModel):
     stream: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     tool_config: ToolConfig | None = None
+    response_format: StructuredFormat = None
     prompt_id: str | None = None
     prompt_version: int | None = None
     prompt_digest: str | None = None
@@ -400,9 +403,9 @@ class RouterRequest(BaseModel):
     def token_estimate_text(self) -> str:
         """Return the text the prompt-token estimate counts.
 
-        Providers bill tool definitions and the assistant's earlier tool calls
-        as prompt tokens, so they are appended to ``prompt_text``. Requests
-        without tools estimate exactly ``prompt_text``.
+        Providers bill tool definitions, the assistant's earlier tool calls, and
+        a response schema as prompt tokens, so they are appended to
+        ``prompt_text``. Requests without any estimate exactly ``prompt_text``.
         """
         parts = [self.prompt_text]
         if self.tool_config is not None:
@@ -412,6 +415,8 @@ class RouterRequest(BaseModel):
             for message in self.messages
             for call in message.tool_calls or ()
         )
+        if self.response_format is not None and self.response_format.type == "json_schema":
+            parts.append(self.response_format.canonical_json())
         return "\n".join(parts)
 
 
