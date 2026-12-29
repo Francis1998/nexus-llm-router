@@ -60,6 +60,22 @@ def test_nexus_env_example_keys_are_documented() -> None:
     assert missing_keys == []
 
 
+def test_configuration_reference_has_no_repeated_sections() -> None:
+    """A setting is described once, so an edit cannot leave an older copy behind.
+
+    A merge once pasted 42 sections of CONFIGURATION.md a second time; the later copy of
+    "Core Settings" lacked three variables and the output-limit rule.
+    """
+    import re
+    from collections import Counter
+
+    text = (REPO_ROOT / "CONFIGURATION.md").read_text(encoding="utf-8")
+    prose = re.sub(r"^```.*?^```", "", text, flags=re.MULTILINE | re.DOTALL)
+    counts = Counter(re.findall(r"^## .+$", prose, flags=re.MULTILINE))
+
+    assert [heading for heading, count in counts.items() if count > 1] == []
+
+
 def test_dockerfile_uses_production_dependencies() -> None:
     """Production image should not install dev extras."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
