@@ -4,12 +4,14 @@ import asyncio
 import inspect
 import sqlite3
 import time
+from array import array
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from adapters.base import BaseProviderAdapter, ProviderError
+from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
+from adapters.embeddings import is_transient
 from adapters.registry import AdapterRegistry
 from observability.logging import get_logger
 from observability.metrics import (
@@ -29,6 +31,20 @@ from router.config import (
     default_model_catalog,
     has_scheduled_price,
     utc_now,
+)
+from router.embeddings import (
+    EMBEDDING_MODELS,
+    EMBEDDINGS_LABEL,
+    EmbeddingModel,
+    EmbeddingRequest,
+    EmbeddingResult,
+    billed_model,
+    billed_usage,
+    embedding_circuit,
+    highest_embedding_tokens,
+    is_same_model,
+    ordered_vectors,
+    texts_digest,
 )
 from router.fallback_scoreboard import ProviderFallbackScoreboard
 from router.feedback import FeedbackStore
@@ -88,6 +104,8 @@ from safety.spend_ledger import SpendLedger, SpendRecord
 # prompt too large for the model). They are the caller's fault, unlike 401/403/404
 # (gateway credentials or model id), 408/409 (transient), 429 (quota), and 5xx.
 _CLIENT_ERROR_STATUS_CODES = frozenset({400, 413, 422})
+# The provider works, but this account may not use the model, or it does not exist.
+_MODEL_DENIED_STATUS_CODES = frozenset({403, 404})
 # Same tolerance as ``BudgetGuardrail``: float sums can land a hair above a budget.
 _KEY_BUDGET_EPSILON_USD = 1e-9
 
@@ -224,6 +242,14 @@ class ResponseRecordingError(RoutingFailedError):
     """
 
 
+class InvalidEmbeddingsError(RoutingFailedError):
+    """Raised when a provider's vectors do not match the request one to one.
+
+    The provider answered and billed, so its usage is recorded. The call is not
+    repeated: that would pay again for what is most likely the same answer.
+    """
+
+
 def _accepts_response_format(method: Callable[..., object]) -> bool:
     """Return whether an adapter method can be called with ``response_format=...``."""
     parameters = inspect.signature(method).parameters
@@ -245,6 +271,7 @@ class NexusRouter:
         clock: Clock | None = None,
         capability_catalog: ModelCapabilityCatalog | None = None,
         key_spend_listener: KeySpendListener | None = None,
+        embedding_catalog: Mapping[str, EmbeddingModel] | None = None,
     ) -> None:
         """Initialize router dependencies.
 
@@ -264,6 +291,9 @@ class NexusRouter:
                 of every catalog model.
             key_spend_listener: Optional observer told when a virtual key's
                 spend settles or its budget refuses a request (budget alerts).
+            embedding_catalog: Optional embedding models of ``embed``; defaults to
+                ``router.embeddings.EMBEDDING_MODELS``. Never merged with
+                ``model_catalog``, so routing strategies cannot see them.
         """
         self._settings = settings
         self._adapter_registry = adapter_registry
@@ -271,6 +301,9 @@ class NexusRouter:
         self._analyzer = analyzer or RequestAnalyzer()
         self._clock = clock or utc_now
         self._list_catalog = dict(model_catalog or default_model_catalog())
+        self._embedding_catalog = dict(
+            EMBEDDING_MODELS if embedding_catalog is None else embedding_catalog
+        )
         validate_model_group_catalog(settings, self._list_catalog)
         # Shared with the routing strategies and re-priced in place per request.
         self._model_catalog = catalog_at(self._list_catalog, self._clock())
@@ -531,6 +564,11 @@ class NexusRouter:
     def model_catalog(self) -> Mapping[str, ModelCandidate]:
         """Return the routable model catalog at the list prices in effect now (read-only)."""
         return MappingProxyType(catalog_at(self._list_catalog, self._clock()))
+
+    @property
+    def embedding_catalog(self) -> Mapping[str, EmbeddingModel]:
+        """Return the embedding models ``embed`` serves (read-only)."""
+        return MappingProxyType(self._embedding_catalog)
 
     @property
     def feedback_store(self) -> FeedbackStore:
@@ -990,6 +1028,230 @@ class NexusRouter:
 
         raise self._request_failure(request, attempt_errors)
 
+    async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
+        """Embed texts with the model the caller named, under the same controls as chat.
+
+        Rate limit, PII scrubbing, budgets, timeout, spend ledger, audit log, and
+        cost metrics are those of :meth:`complete`. There is no routing strategy
+        and no fallback model: vectors of different models are not comparable, so
+        a transient failure is retried on the same model only. Embedding calls
+        use their own circuit breaker and do not feed the latency and success
+        statistics that chat strategies rank providers by.
+
+        Args:
+            request: Embeddings request.
+
+        Returns:
+            One vector per text, in input order, with usage and cost.
+
+        Raises:
+            ProviderRejectedRequestError: If the provider rejects the request itself.
+            InvalidEmbeddingsError: If the provider's vectors do not match the request.
+            NoEligibleModelError: If the API key may not use the model.
+            ResponseRecordingError: If recording an answered request failed.
+            RoutingFailedError: If no attempt succeeded or a budget refused the request.
+        """
+        model = request.embedding_model
+        allowed = request.key_limits.allowed_models if request.key_limits else None
+        if allowed is not None and model.model not in allowed:
+            raise NoEligibleModelError(f"this API key may not use {model.model}")
+        circuit = embedding_circuit(model.provider)
+        state_machine = RoutingStateMachine()
+        started_at = time.perf_counter()
+        self._rate_limiter.assert_allowed(request.api_key_id)
+        router_requests_total.labels(EMBEDDINGS_LABEL, state_machine.current_state.value).inc()
+        state_machine.transition(RequestState.CLASSIFIED)
+        texts = self._pii_scrubber.scrub_texts(request.texts)
+        estimated_cost = model.cost(highest_embedding_tokens(model, texts))
+        state_machine.transition(RequestState.ROUTED)
+        attempt_errors: list[Exception] = []
+
+        for attempt in range(1, self._settings.embedding_max_attempts + 1):
+            try:
+                self._budget_guardrail.assert_can_spend(request.user_id, estimated_cost)
+                self._assert_key_budget(request, model.model, estimated_cost)
+                self._circuit_breakers.assert_available(circuit)
+            except (BudgetExceededError, CircuitOpenError) as guardrail_error:
+                attempt_errors.append(guardrail_error)
+                self._logger.warning(
+                    "provider_attempt_skipped",
+                    request_id=request.request_id,
+                    provider=model.provider,
+                    model=model.model,
+                    error=str(guardrail_error),
+                )
+                break
+            state_machine.transition(RequestState.DISPATCHED)
+            try:
+                answer = await asyncio.wait_for(
+                    self._adapter_registry.get(model.provider).embed(
+                        model.model, texts, request.dimensions
+                    ),
+                    timeout=self._settings.provider_settings.request_timeout_seconds,
+                )
+            except Exception as exception:
+                rejection = self._client_rejection(
+                    exception, request, model.provider, model.model, state_machine
+                )
+                if rejection is not None:
+                    raise rejection from exception
+                attempt_errors.append(exception)
+                self._record_embedding_failure(
+                    request,
+                    self._error_kind(exception),
+                    model_denied=isinstance(exception, ProviderError)
+                    and exception.status_code in _MODEL_DENIED_STATUS_CODES,
+                )
+                if attempt == self._settings.embedding_max_attempts or not is_transient(exception):
+                    break
+                state_machine.transition(RequestState.FALLBACK)
+                await asyncio.sleep(
+                    self._settings.embedding_retry_backoff_seconds * 2 ** (attempt - 1)
+                )
+                continue
+            try:
+                return await self._respond_embeddings(
+                    request, texts, answer, state_machine, attempt, started_at
+                )
+            except InvalidEmbeddingsError:
+                raise
+            except Exception as error:
+                raise self._recording_failure(request, model.provider, error) from error
+
+        state_machine.transition(RequestState.FAILED)
+        raise self._request_failure(request, attempt_errors)
+
+    @staticmethod
+    def _error_kind(exception: Exception) -> str:
+        """Name an error for the log without its message.
+
+        Encoding and decoding errors carry the whole text or provider answer they
+        failed on, so neither ``str`` nor ``repr`` of an exception is safe to log.
+        """
+        name = type(exception).__name__
+        status_code = exception.status_code if isinstance(exception, ProviderError) else None
+        return name if status_code is None else f"{name} (HTTP {status_code})"
+
+    def _record_embedding_failure(
+        self, request: EmbeddingRequest, error: str, *, model_denied: bool = False
+    ) -> None:
+        """Log one failed embedding attempt and count it against the provider's embeddings circuit.
+
+        ``model_denied`` keeps it out of the circuit: an account without access to
+        one model must not lose the provider's other models.
+        """
+        model = request.embedding_model
+        if not model_denied:
+            self._circuit_breakers.record_failure(embedding_circuit(model.provider))
+        provider_error_rate.labels(model.provider, model.model).inc()
+        self._logger.warning(
+            "provider_attempt_failed",
+            request_id=request.request_id,
+            provider=model.provider,
+            model=model.model,
+            error=error,
+        )
+
+    async def _respond_embeddings(
+        self,
+        request: EmbeddingRequest,
+        texts: Sequence[str],
+        answer: ProviderEmbeddings,
+        state_machine: RoutingStateMachine,
+        attempts: int,
+        started_at: float,
+    ) -> EmbeddingResult:
+        """Record what the provider billed, then return its vectors in input order.
+
+        Spend is settled before the vectors are checked because the provider
+        charges for an answer the gateway has to refuse. The check reads every
+        number (up to 6.3 million), so it runs in a worker thread.
+        """
+        model = request.embedding_model
+        billed = billed_model(answer.reported_model, model, self._embedding_catalog)
+        usage = billed_usage(answer, billed, texts)
+        cost_usd = billed.cost(usage.input_tokens)
+        self._settle_spend(
+            request,
+            model.provider,
+            ProviderResponse(
+                content="",
+                model=billed.model,
+                input_tokens=usage.input_tokens,
+                output_tokens=0,
+                cost_usd=cost_usd,
+            ),
+        )
+        failure: InvalidEmbeddingsError | None = None
+        vectors: tuple[array[float], ...] = ()
+        try:
+            if not is_same_model(answer.reported_model, model.model):
+                # Only a catalog id is repeated: any other name is unchecked provider text.
+                ran = "another model" if billed is model else billed.model
+                raise ValueError(f"vectors of {ran}")
+            vectors = await asyncio.to_thread(
+                ordered_vectors, answer, count=len(texts), dimensions=request.expected_dimensions
+            )
+        except ValueError as mismatch:
+            failure = InvalidEmbeddingsError(
+                f"{model.provider} returned {mismatch} for a {model.model} request"
+            )
+            state_machine.transition(RequestState.FAILED)
+            self._record_embedding_failure(request, str(failure))
+        else:
+            state_machine.transition(RequestState.RESPONDED)
+            self._circuit_breakers.record_success(embedding_circuit(model.provider))
+        state = state_machine.current_state.value
+        latency_ms = (time.perf_counter() - started_at) * 1000.0
+        router_requests_total.labels(EMBEDDINGS_LABEL, state).inc()
+        router_latency_seconds.labels(EMBEDDINGS_LABEL, model.provider).observe(latency_ms / 1000.0)
+        # Counts and a digest only: neither the texts nor their vectors are logged.
+        self._write_audit(
+            request.request_id,
+            lambda: self._audit_log.append_event(
+                {
+                    "record_type": "embedding",
+                    "request_id": request.request_id,
+                    "chosen_model": model.model,
+                    "billed_model": billed.model,
+                    "provider": model.provider,
+                    "input_count": len(texts),
+                    "input_sha256": texts_digest(texts),
+                    "dimensions": request.expected_dimensions,
+                    "input_tokens": usage.input_tokens,
+                    "usage_estimated": usage.estimated,
+                    "token_cost": cost_usd,
+                    "attempts": attempts,
+                    "latency_ms": latency_ms,
+                    "state": state,
+                    "api_key_id": request.api_key_id,
+                    "tenant_id": request.tenant_id,
+                }
+            ),
+        )
+        if failure is not None:
+            raise failure
+        self._logger.info(
+            "embeddings_response",
+            request_id=request.request_id,
+            model=model.model,
+            input_count=len(texts),
+            latency_ms=latency_ms,
+            cost_usd=cost_usd,
+            attempts=attempts,
+        )
+        return EmbeddingResult(
+            request_id=request.request_id,
+            model=model.model,
+            provider=model.provider,
+            vectors=vectors,
+            input_tokens=usage.input_tokens,
+            usage_estimated=usage.estimated,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+            attempts=attempts,
+        )
+
     def _classify_model_prices(self) -> tuple[frozenset[str], frozenset[str]]:
         """Find catalog models that their provider adapter cannot price.
 
@@ -1183,24 +1445,13 @@ class NexusRouter:
         self._fallback_scoreboard.record_outcome(provider, True, scoreboard_latency_ms)
         self._latency_stats.observe(provider, latency_ms)
         self._latency_slope_stats.observe(provider, latency_ms)
-        self._budget_guardrail.record_spend(request.user_id, provider_response.cost_usd)
-        ledger_record = self._record_ledger_spend(request, provider, provider_response)
-        self._notify_key_spend(request, ledger_record)
-        self._tenant_budget_cascade_stats.record_spend(
-            TenantBudgetCascadeStrategy._tenant_key(request),
-            provider_response.cost_usd,
-        )
-        self._family_spend_window.record(provider, provider_response.cost_usd)
-        self._provider_hourly_spend_window.record(provider, provider_response.cost_usd)
+        self._settle_spend(request, provider, provider_response)
         self._token_rpm_window.record(provider, prompt_tokens_estimate)
         region_label = (request.region or "global").strip().lower()
         self._region_failover_hysteresis_stats.record_success(region_label)
         total_tokens = provider_response.input_tokens + provider_response.output_tokens
         if total_tokens > 0:
             self._cost_anomaly_stats.observe((provider_response.cost_usd / total_tokens) * 1000.0)
-        router_cost_usd_total.labels(provider, provider_response.model).inc(
-            provider_response.cost_usd
-        )
         router_latency_seconds.labels(strategy.strategy_name.value, provider).observe(
             latency_seconds
         )
@@ -1263,6 +1514,21 @@ class NexusRouter:
             **tool_fields,
         )
         return response
+
+    def _settle_spend(
+        self, request: RouterRequest, provider: str, provider_response: ProviderResponse
+    ) -> None:
+        """Count an answered request's cost in every budget, spend window, ledger, and metric."""
+        cost_usd = provider_response.cost_usd
+        self._budget_guardrail.record_spend(request.user_id, cost_usd)
+        ledger_record = self._record_ledger_spend(request, provider, provider_response)
+        self._notify_key_spend(request, ledger_record)
+        self._tenant_budget_cascade_stats.record_spend(
+            TenantBudgetCascadeStrategy._tenant_key(request), cost_usd
+        )
+        self._family_spend_window.record(provider, cost_usd)
+        self._provider_hourly_spend_window.record(provider, cost_usd)
+        router_cost_usd_total.labels(provider, provider_response.model).inc(cost_usd)
 
     def _record_ledger_spend(
         self, request: RouterRequest, provider: str, provider_response: ProviderResponse
@@ -1327,18 +1593,20 @@ class NexusRouter:
             )
 
     def _append_audit(self, record: AuditRecord) -> None:
-        """Append a completed request's audit record.
+        """Append a completed request's audit record."""
+        self._write_audit(record.request_id, lambda: self._audit_log.append(record))
+
+    def _write_audit(self, request_id: str, write: Callable[[], None]) -> None:
+        """Run one audit log write.
 
         A failing audit log (a full or read-only disk) never fails the request,
         for the same reason as :meth:`_record_ledger_spend`; the warning names
         the request whose audit line is missing.
         """
         try:
-            self._audit_log.append(record)
+            write()
         except OSError as error:
-            self._logger.warning(
-                "audit_log_write_failed", request_id=record.request_id, error=str(error)
-            )
+            self._logger.warning("audit_log_write_failed", request_id=request_id, error=str(error))
 
     def _register_for_feedback(self, record: AuditRecord) -> None:
         """Make a completed request addressable by ``POST /v1/feedback``.

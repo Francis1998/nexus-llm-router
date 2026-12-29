@@ -2,12 +2,19 @@
 
 import json
 from bisect import bisect_right
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 
 import httpx
 
-from adapters.base import BaseProviderAdapter, ProviderError
+from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
+from adapters.embeddings import (
+    UNREADABLE_ANSWER,
+    google_payload,
+    google_url,
+    parse_google,
+    post_embeddings,
+)
 from adapters.http_utils import JsonObject, json_object, nested_int
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
@@ -185,6 +192,22 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             finish_reason=tool_finish_reason(stop_reason, {"MAX_TOKENS"}, tool_calls),
             tool_calls=tool_calls,
         )
+
+    async def embed(
+        self, model: str, texts: Sequence[str], dimensions: int | None = None
+    ) -> ProviderEmbeddings:
+        """Return one Gemini embedding vector per text."""
+        if not self._api_key:
+            raise ProviderError("GOOGLE_API_KEY is not configured")
+        # A header, never ``?key=``: httpx logs every request URL at INFO.
+        body = await post_embeddings(
+            self.provider_name,
+            google_url(model),
+            google_payload(model, texts, dimensions),
+            {"x-goog-api-key": self._api_key},
+            self._timeout_seconds,
+        )
+        return UNREADABLE_ANSWER if body is None else parse_google(model, body)
 
     async def stream(
         self,

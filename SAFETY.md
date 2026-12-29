@@ -106,6 +106,9 @@ reach a model endpoint (see
   a request, never grants access. An empty intersection with the key's model
   list returns 403 before metering or replay. To enforce a model policy even
   when the caller omits the group, set the key's allowlist to concrete IDs.
+- **Embeddings.** [`POST /v1/embeddings`](docs/guides/EMBEDDINGS_API_GUIDE.md) passes
+  the same checks. Its audit line holds counts and a SHA-256 of the texts, never the
+  texts or vectors; a reader who guesses a text exactly can confirm it by hashing.
 - **Accounting failures fail closed.** When a virtual key's spend cannot be
   written to the ledger, the answer is returned, the row is retained, and the
   key's next metered request retries it, getting 503 `spend_unsettled` until

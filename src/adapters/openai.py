@@ -6,12 +6,19 @@ GPT-6.2 / GPT-6.3 require for tool calling.
 """
 
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
 
 import httpx
 
-from adapters.base import BaseProviderAdapter, ProviderError
+from adapters.base import BaseProviderAdapter, ProviderEmbeddings, ProviderError
+from adapters.embeddings import (
+    OPENAI_EMBEDDINGS_URL,
+    UNREADABLE_ANSWER,
+    openai_payload,
+    parse_openai,
+    post_embeddings,
+)
 from adapters.http_utils import (
     JsonObject,
     finish_reason,
@@ -144,6 +151,21 @@ class OpenAIAdapter(BaseProviderAdapter):
             cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
             finish_reason=finish_reason(stop_reason, {"length"}),
         )
+
+    async def embed(
+        self, model: str, texts: Sequence[str], dimensions: int | None = None
+    ) -> ProviderEmbeddings:
+        """Return one OpenAI embedding vector per text."""
+        if not self._api_key:
+            raise ProviderError("OPENAI_API_KEY is not configured")
+        body = await post_embeddings(
+            self.provider_name,
+            OPENAI_EMBEDDINGS_URL,
+            openai_payload(model, texts, dimensions),
+            {"Authorization": f"Bearer {self._api_key}"},
+            self._timeout_seconds,
+        )
+        return UNREADABLE_ANSWER if body is None else parse_openai(body)
 
     async def _post(self, url: str, payload: dict[str, object]) -> JsonObject:
         """POST ``payload`` to an OpenAI endpoint and return the JSON body."""

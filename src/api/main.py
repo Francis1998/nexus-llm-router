@@ -1,10 +1,12 @@
 """FastAPI application for Nexus LLM Router."""
 
+import asyncio
 import hashlib
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+import sqlite3
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from time import time
@@ -22,12 +24,15 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from adapters.registry import AdapterRegistry, build_adapter_registry
 from api import anthropic_messages, anthropic_tools
+from api import embeddings as embeddings_api
 from api import feedback as feedback_api
 from api import keys as keys_api
 from api import prompts as prompts_api
 from api.alerts import ALERTS_TEST_PATH, KEY_ALERTS_PATH, AlertAdmin, AlertEventType
 from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
+from api.embeddings import EMBEDDINGS_PATH
 from api.errors import (
+    BILLED_ERRORS,
     RESPONSE_FORMAT_UNSUPPORTED,
     ROUTING_ERRORS,
     GatewayError,
@@ -47,7 +52,7 @@ from api.keys import (
     KeyGate,
     KeyUpdateRequest,
 )
-from api.models import model_object
+from api.models import embedding_model_object, model_object
 from api.prompts import (
     MAX_PROMPTS_PAGE_SIZE,
     PROMPT_LABEL_PATH,
@@ -78,6 +83,8 @@ from api.schemas import (
     AnthropicTokenCount,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    EmbeddingCreateRequest,
+    EmbeddingModelObject,
     FeedbackCreateRequest,
     MessageCountTokensRequest,
     MessageCreateRequest,
@@ -110,6 +117,12 @@ from observability.tracing import configure_tracing
 from router.analyzer import estimate_prompt_tokens
 from router.audit import AuditLog
 from router.config import RouterSettings, load_settings
+from router.embeddings import (
+    EmbeddingModel,
+    EmbeddingRequest,
+    EmbeddingResult,
+    embedding_circuit,
+)
 from router.engine import NexusRouter, RoutingFailedError
 from router.feedback import METRIC_PATTERN, FeedbackKindConflictError, FeedbackScope, FeedbackStore
 from router.prompt_registry import PromptRegistry, RenderedPrompt
@@ -394,11 +407,15 @@ def get_key_rate_limiter() -> KeyRateLimiter:
     return KeyRateLimiter()
 
 
-def get_key_gate() -> KeyGate:
+def get_key_gate(catalog: Collection[str] | None = None) -> KeyGate:
     """Return the gate that authenticates credentials against the virtual-key store.
 
     The gate reads the router's own spend ledger, which also holds the virtual-key
     spend whose write failed until it is settled.
+
+    Args:
+        catalog: Model ids to check a key's allowlist against; defaults to the
+            chat catalog. ``/v1/embeddings`` passes its own models.
 
     Returns:
         Key gate over the current settings, store, ledger, and catalog.
@@ -408,10 +425,15 @@ def get_key_gate() -> KeyGate:
         settings=get_settings(),
         store=get_virtual_key_store(),
         ledger=router.spend_ledger,
-        catalog=router.model_catalog,
+        catalog=router.model_catalog if catalog is None else catalog,
         rate_limiter=get_key_rate_limiter(),
         alerts=get_budget_alerts(),
     )
+
+
+def _served_models(router: NexusRouter) -> list[str]:
+    """Return the id of every chat and embedding model a virtual key can be limited to."""
+    return [*router.model_catalog, *router.embedding_catalog]
 
 
 def get_key_admin() -> KeyAdmin:
@@ -423,7 +445,7 @@ def get_key_admin() -> KeyAdmin:
     return KeyAdmin(
         store=get_virtual_key_store(),
         ledger=get_spend_ledger(),
-        catalog=get_router().model_catalog,
+        catalog=_served_models(get_router()),
         default_alert_thresholds=get_settings().budget_alert_default_thresholds,
     )
 
@@ -549,6 +571,7 @@ def _admit_caller(
     model: str | None = None,
     strategy: RoutingStrategyName | None = None,
     metered: bool = False,
+    embeddings: bool = False,
 ) -> _Caller:
     """Identify the API key and enforce the optional hard tenant rate limit.
 
@@ -566,13 +589,18 @@ def _admit_caller(
         model: Model the request names (checked against the key's allowlist).
         strategy: Explicit strategy, if any, to check against a named group.
         metered: Whether the request may spend (budget and RPM limits apply).
+        embeddings: Whether ``model`` is an embedding model; every other caller
+            is a chat endpoint, which refuses to be sent one.
 
     Returns:
         The admitted caller.
     """
+    embedding_catalog = get_router().embedding_catalog
+    if not embeddings:
+        _refuse_embedding_model(request, model)
     key_limits: KeyLimits | None = None
     if _virtual_keys_enforced():
-        access = get_key_gate().admit(
+        access = get_key_gate(embedding_catalog if embeddings else None).admit(
             request.headers.get("authorization"),
             request.headers.get("x-api-key"),
             model=model,
@@ -614,6 +642,20 @@ def _admit_caller(
     return caller
 
 
+def _refuse_embedding_model(request: Request, model: str | None) -> None:
+    """Raise a 400 when a chat endpoint is asked for an embedding model."""
+    if model not in get_router().embedding_catalog:
+        return
+    _key_access(request)  # An unauthenticated caller only ever sees the 401.
+    raise GatewayError(
+        status.HTTP_400_BAD_REQUEST,
+        f"{model} is an embedding model and cannot answer chat requests; "
+        f"use POST {EMBEDDINGS_PATH}.",
+        code="model_not_supported",
+        param="model",
+    )
+
+
 def _key_access(request: Request, *, model: str | None = None) -> keys_api.KeyAccess | None:
     """Authenticate a request that never spends, in ``virtual_keys`` mode only.
 
@@ -622,7 +664,7 @@ def _key_access(request: Request, *, model: str | None = None) -> keys_api.KeyAc
     """
     if not _virtual_keys_enforced():
         return None
-    return get_key_gate().admit(
+    return get_key_gate(_served_models(get_router())).admit(
         request.headers.get("authorization"),
         request.headers.get("x-api-key"),
         model=model,
@@ -672,11 +714,17 @@ def _idempotency_scope(
 
 
 def _claim_idempotency(
-    guards: GatewayGuardService, scoped_key: str, caller: _Caller
+    guards: GatewayGuardService,
+    scoped_key: str,
+    caller: _Caller,
+    *,
+    lease_seconds: float | None = None,
 ) -> IdempotencyRecord | IdempotencyReservation:
     """Return the stored response to replay, or reserve the key for this request."""
     try:
-        return guards.reserve_idempotency(scoped_key, caller.idempotency_tenant)
+        return guards.reserve_idempotency(
+            scoped_key, caller.idempotency_tenant, lease_seconds=lease_seconds
+        )
     except IdempotencyKeyInUseError as exception:
         raise GatewayError(409, str(exception), code="idempotency_key_in_use") from exception
 
@@ -744,15 +792,34 @@ async def _provider_model_health(router: NexusRouter) -> dict[str, ModelHealth]:
     return health
 
 
+async def _embedding_models(router: NexusRouter) -> list[EmbeddingModelObject]:
+    """Return every embedding model with its provider's live health."""
+    adapters = dict(get_adapter_registry().items())
+    models = []
+    for model in router.embedding_catalog.values():
+        adapter = adapters.get(model.provider)
+        health = ModelHealth(
+            api_key_configured=adapter is not None and await adapter.health_check(),
+            routable=router.provider_routable(embedding_circuit(model.provider)),
+        )
+        models.append(embedding_model_object(model, health))
+    return models
+
+
 @app.get("/v1/models", response_model=ModelList)
-async def list_models(request: Request) -> ModelList | JSONResponse:
+async def list_models(
+    request: Request,
+    output_modalities: Annotated[Literal["text", "embeddings", "all"], Query()] = "text",
+) -> ModelList | JSONResponse:
     """List routable catalog models in the OpenAI format, with nexus metadata.
 
-    In ``virtual_keys`` mode the caller needs a valid key, and a key with a
-    model allowlist sees only the models it may use.
+    Clients fill chat model pickers from this list, so embedding models appear
+    only when asked for. In ``virtual_keys`` mode the caller needs a valid key,
+    and a key with a model allowlist sees only the models it may use.
 
     Args:
         request: FastAPI request object.
+        output_modalities: ``text`` (chat models), ``embeddings``, or ``all``.
 
     Returns:
         OpenAI ``list`` of ``model`` objects in catalog order, or an OpenAI-style error.
@@ -763,19 +830,23 @@ async def list_models(request: Request) -> ModelList | JSONResponse:
         return _openai_error(error)
     allowed = None if access is None else access.allowed_models
     router = get_router()
-    health = await _provider_model_health(router)
-    return ModelList(
-        data=[
+    models: list[ModelObject | EmbeddingModelObject] = []
+    if output_modalities != "embeddings":
+        health = await _provider_model_health(router)
+        models += [
             model_object(candidate, health[candidate.provider])
             for candidate in router.model_catalog.values()
-            if allowed is None or candidate.model in allowed
         ]
-    )
+    if output_modalities != "text":
+        models += await _embedding_models(router)
+    return ModelList(data=[model for model in models if allowed is None or model.id in allowed])
 
 
 @app.get("/v1/models/{model_id}", response_model=None)
-async def retrieve_model(model_id: str, request: Request) -> ModelObject | JSONResponse:
-    """Return one catalog model, or an OpenAI-style 404 for unknown ids.
+async def retrieve_model(
+    model_id: str, request: Request
+) -> ModelObject | EmbeddingModelObject | JSONResponse:
+    """Return one chat or embedding model, or an OpenAI-style 404 for unknown ids.
 
     In ``virtual_keys`` mode a model outside the calling key's allowlist is a
     404 as well.
@@ -794,11 +865,14 @@ async def retrieve_model(model_id: str, request: Request) -> ModelObject | JSONR
     allowed = None if access is None else access.allowed_models
     router = get_router()
     candidate = router.model_catalog.get(model_id)
-    if candidate is None or (allowed is not None and model_id not in allowed):
+    known = candidate is not None or model_id in router.embedding_catalog
+    if not known or (allowed is not None and model_id not in allowed):
         message = f"The model '{model_id}' does not exist"
-        if candidate is not None:
+        if known:
             message += " or you do not have access to it"
         return _openai_error(GatewayError(404, message, param="model", code="model_not_found"))
+    if candidate is None:
+        return next(model for model in await _embedding_models(router) if model.id == model_id)
     health = await _provider_model_health(router)
     return model_object(candidate, health[candidate.provider])
 
@@ -1001,7 +1075,7 @@ async def request_validation_error_handler(
 ) -> JSONResponse:
     """Return API-style errors for the Responses, Messages, feedback, and key APIs.
 
-    ``/v1/responses`` and ``/v1/keys*`` get an OpenAI-envelope 400,
+    ``/v1/responses``, ``/v1/embeddings``, and ``/v1/keys*`` get an OpenAI-envelope 400,
     ``/v1/messages*`` the Anthropic one, and ``/v1/feedback*`` an
     OpenAI-envelope 422. On ``/v1/chat/completions`` an invalid tool-calling
     field (``tools``, ``tool_choice``, ``parallel_tool_calls``, or a message's
@@ -1042,6 +1116,11 @@ async def request_validation_error_handler(
         except GatewayError as denied:
             return _openai_error(denied)
         return _openai_error(prompts_api.validation_error(exception.errors()))
+    if path == EMBEDDINGS_PATH:
+        try:
+            _key_access(request)
+        except GatewayError as denied:
+            return _openai_error(denied)
     if (invalid := unicode_error(exception.errors())) is not None:
         return _openai_error(invalid)
     if path == _CHAT_COMPLETIONS_PATH:
@@ -1050,7 +1129,7 @@ async def request_validation_error_handler(
         ) or response_format_validation_error(exception.errors())
         if field_error is not None:
             return _openai_error(field_error)
-    if path != RESPONSES_PATH:
+    if path not in {RESPONSES_PATH, EMBEDDINGS_PATH}:
         return await request_validation_exception_handler(request, exception)
     error = validation_error(exception.errors())
     return JSONResponse(status_code=error.status_code, content=error.to_openai_body())
@@ -1214,6 +1293,184 @@ async def _route_response(
     if reservation is not None:
         guards.complete_idempotency(reservation, json.dumps(body))
     return JSONResponse(content=body)
+
+
+@app.post(EMBEDDINGS_PATH, response_model=None)
+async def create_embeddings(
+    payload: EmbeddingCreateRequest,
+    request: Request,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
+) -> Response:
+    """Embed texts with the named model (OpenAI Embeddings API).
+
+    No routing strategy applies: vectors of different models are not comparable,
+    so the named model answers or the request fails.
+
+    Args:
+        payload: Embeddings API request body.
+        request: FastAPI request object.
+        idempotency_key: Optional idempotency key.
+        x_tenant_id: Optional tenant id for hard per-tenant rate limiting.
+
+    Returns:
+        A ``list`` of ``embedding`` objects in input order, or an OpenAI-style error.
+    """
+    try:
+        return await _create_embeddings(payload, request, idempotency_key, x_tenant_id)
+    except GatewayError as exception:
+        return _openai_error(exception)
+
+
+async def _create_embeddings(
+    payload: EmbeddingCreateRequest,
+    request: Request,
+    idempotency_key: str | None,
+    x_tenant_id: str | None,
+) -> Response:
+    """Validate, admit, and answer one ``POST /v1/embeddings`` request."""
+    router = get_router()
+    try:
+        model = embeddings_api.find_model(payload.model, router.embedding_catalog)
+        embeddings_api.check_dimensions(model, payload.dimensions)
+        texts = embeddings_api.input_texts(payload, model)
+        if idempotency_key:
+            embeddings_api.check_replayable(
+                len(texts), payload.dimensions or model.default_dimensions
+            )
+    except GatewayError:
+        _key_access(request)  # An unauthenticated caller only ever sees the 401.
+        raise
+    caller = _admit_caller(
+        request,
+        x_tenant_id,
+        payload.user,
+        model=model.model,
+        metered=not idempotency_key,
+        embeddings=True,
+    )
+    # The provider charges for a call that has started, so a cancelled request must not
+    # stop it: its spend is recorded and its answer stored for a repeat of the key.
+    call = asyncio.create_task(
+        _call_embeddings(payload, request, caller, model, texts, x_tenant_id, idempotency_key)
+    )
+    _embedding_calls.add(call)
+    call.add_done_callback(_embedding_calls.discard)
+    return await asyncio.shield(call)
+
+
+_embedding_calls: set[asyncio.Task[Response]] = set()
+"""Running embedding calls: the event loop itself keeps only weak references to tasks."""
+
+
+async def _call_embeddings(
+    payload: EmbeddingCreateRequest,
+    request: Request,
+    caller: _Caller,
+    model: EmbeddingModel,
+    texts: tuple[str, ...],
+    x_tenant_id: str | None,
+    idempotency_key: str | None,
+) -> Response:
+    """Replay a stored answer, or call the provider and store its answer or billed error.
+
+    The idempotency store is used from worker threads: it also deletes expired
+    answers, and 300 of the largest took 0.13 s.
+    """
+    guards = get_gateway_guards()
+    reservation: IdempotencyReservation | None = None
+    if idempotency_key:
+        claim = await asyncio.to_thread(
+            _claim_idempotency,
+            guards,
+            _idempotency_scope(idempotency_key, embeddings_api.idempotency_path(payload)),
+            caller,
+            lease_seconds=embeddings_api.lease_seconds(get_settings()),
+        )
+        if isinstance(claim, IdempotencyRecord):
+            return _billed_embeddings_response(claim.status_code, claim.response_json.encode())
+        reservation = claim
+    outcome: EmbeddingResult | GatewayError
+    try:
+        if reservation is not None:
+            caller = _meter_embeddings(request, caller, model.model, x_tenant_id)
+        outcome = await get_router().embed(
+            EmbeddingRequest(
+                request_id=uuid4().hex,
+                api_key_id=caller.api_key_id,
+                key_limits=caller.key_limits,
+                tenant_id=caller.tenant_id,
+                user_id=caller.principal,
+                session_id=payload.user or "default",
+                requested_model=model.model,
+                embedding_model=model,
+                texts=texts,
+                dimensions=payload.dimensions,
+            )
+        )
+    except BILLED_ERRORS as exception:
+        outcome = routing_error(exception)
+    except Exception as exception:
+        # Not on cancellation (a shutdown): the provider may have charged by then, so the
+        # key stays held until its lease ends.
+        if reservation is not None:
+            await asyncio.to_thread(guards.release_idempotency, reservation)
+        if isinstance(exception, ROUTING_ERRORS):
+            raise routing_error(exception) from exception
+        raise
+    # A large answer takes about a second to write: a worker thread keeps the event loop free.
+    return await asyncio.to_thread(
+        _answer_embeddings, outcome, payload.encoding_format, guards, reservation
+    )
+
+
+def _meter_embeddings(
+    request: Request, caller: _Caller, model: str, tenant_id: str | None
+) -> _Caller:
+    """Apply the key's budget and requests-per-minute limit, which a replay is exempt from.
+
+    A replay calls no provider. Were it refused, a client that lost the answer which
+    used up its budget could never fetch it again.
+    """
+    if not _virtual_keys_enforced():
+        return caller
+    access = get_key_gate(get_router().embedding_catalog).admit(
+        request.headers.get("authorization"),
+        request.headers.get("x-api-key"),
+        model=model,
+        tenant_id=tenant_id,
+        metered=True,
+    )
+    return replace(caller, key_limits=access.limits)
+
+
+def _answer_embeddings(
+    outcome: EmbeddingResult | GatewayError,
+    encoding_format: str | None,
+    guards: GatewayGuardService,
+    reservation: IdempotencyReservation | None,
+) -> Response:
+    """Write the answer of a billed call once, and store those bytes for replays."""
+    if isinstance(outcome, GatewayError):
+        status_code, body = outcome.status_code, json.dumps(outcome.to_openai_body()).encode()
+    else:
+        status_code, body = status.HTTP_200_OK, embeddings_api.render(outcome, encoding_format)
+    if reservation is not None:
+        try:
+            guards.complete_idempotency(reservation, body.decode(), status_code)
+        except (sqlite3.Error, OSError) as write_error:
+            # The provider charged for this answer: return it even if it cannot be replayed.
+            _logger.warning("idempotency_write_failed", error=str(write_error))
+    return _billed_embeddings_response(status_code, body)
+
+
+def _billed_embeddings_response(status_code: int, body: bytes) -> Response:
+    """Return an answer the provider charged for; a failed one asks SDKs not to repeat it.
+
+    The OpenAI SDKs retry 5xx responses by themselves unless ``x-should-retry`` is ``false``.
+    """
+    headers = None if status_code < 400 else {"x-should-retry": "false"}
+    return Response(body, status_code=status_code, headers=headers, media_type="application/json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1466,6 +1723,7 @@ async def count_message_tokens(
         tools = anthropic_tools.tool_config(payload)
         messages = anthropic_messages.to_router_messages(payload, tools)
         model = _messages_model(payload.model)
+        _refuse_embedding_model(request, model)
         if _key_access(request, model=model) is None:
             _anthropic_api_key_id(request)
             keys_api.admit_model_group(get_settings(), model)

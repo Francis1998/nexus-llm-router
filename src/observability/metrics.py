@@ -12,7 +12,7 @@ router_requests_total = Counter(
 )
 router_cost_usd_total = Counter(
     "router_cost_usd_total",
-    "Total routed completion cost in USD.",
+    "Total routed completion and embedding cost in USD.",
     ["provider", "model"],
 )
 router_latency_seconds = Histogram(

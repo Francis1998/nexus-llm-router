@@ -58,6 +58,16 @@ curl -s http://localhost:8000/v1/responses \
   -d '{"instructions":"Be terse.","input":"Summarize our refund policy.","max_output_tokens":128}'
 ```
 
+Embeddings (works with `client.embeddings.create(...)` in the OpenAI SDKs; see the
+[embeddings guide](docs/guides/EMBEDDINGS_API_GUIDE.md)):
+
+```bash
+curl -s http://localhost:8000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer local-key" \
+  -d '{"model":"text-embedding-3-small","input":["refund policy","opening hours"],"dimensions":256}'
+```
+
 Anthropic Messages API (works with `anthropic.Anthropic(base_url="http://localhost:8000")`; text and client tool use):
 
 ```bash

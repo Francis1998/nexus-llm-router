@@ -48,6 +48,7 @@ Environment variables take precedence. All normal settings must validate,
 including the master key in `virtual_keys` mode. Pass **only** the [virtual
 key's](VIRTUAL_KEYS_GUIDE.md) `models` array, never a key or an API response.
 Omit the flag or use `[]` for unrestricted access. Run once per policy.
+The array may name [embedding models](EMBEDDINGS_API_GUIDE.md), which no group uses.
 
 1. Set `NEXUS_MODEL_GROUPS` to a JSON object mapping names to one to four
    distinct IDs in the [built-in catalog](../../README.md#current-model-stack).
