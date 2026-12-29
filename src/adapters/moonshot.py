@@ -33,8 +33,9 @@ class MoonshotAdapter(BaseProviderAdapter):
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
-        # USD per 1K tokens (input, output); Kimi list prices as of 2026-11-06.
+        # USD per 1K tokens (input, output); Kimi list prices, re-checked 2026-12-29.
         self._costs: dict[str, tuple[float, float]] = {
+            "kimi-k3.2-flash": (0.0003, 0.0012),
             "kimi-k3.1-pro": (0.002, 0.010),
             "kimi-k3.1-pro-highspeed": (0.004, 0.020),
             "kimi-k3": (0.003, 0.015),

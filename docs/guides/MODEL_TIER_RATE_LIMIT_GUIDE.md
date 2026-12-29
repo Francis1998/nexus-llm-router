@@ -20,7 +20,8 @@ saturated providers before hard rate limits or circuit breakers trip.
 1. Filter to domain-eligible catalog candidates.
 2. Infer each candidate's tier from its model name, checking economy markers
    first, then mid, then frontier (names with no marker are mid):
-   - **Economy**: `-mini`, `nano`, `flash`, `-luna`, `haiku-light`, `-lite`, etc.
+   - **Economy**: `-mini`, `nano`, `flash` (Gemini 3.8 Flash, Kimi K3.2 Flash), `-luna`,
+     `haiku-light`, `-lite`, etc.
    - **Mid**: `gemini-helium` and its predecessor `gemini-4-hydrogen` (Google's
      fast workhorses), `gpt-6.1-terra`, `gpt-4.1`, `claude-haiku`, `gemini-2`, etc.
    - **Frontier**: GPT-6 Astra and Sol in every point release (`gpt-6-astra`,
