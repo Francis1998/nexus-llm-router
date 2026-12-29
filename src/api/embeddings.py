@@ -181,10 +181,10 @@ def render(result: EmbeddingResult, encoding_format: str | None) -> bytes:
         The response body.
     """
     encode = _base64_json if encoding_format == "base64" else _numbers_json
-    data = ",".join(
-        f'{{"object":"embedding","index":{index},"embedding":{encode(vector)}}}'
-        for index, vector in enumerate(result.vectors)
-    )
+    chunks = [b'{"object":"list","data":[']
+    for index, vector in enumerate(result.vectors):
+        start = f'{"," if index else ""}{{"object":"embedding","index":{index},"embedding":'
+        chunks += [start.encode(), encode(vector), b"}"]
     rest = json.dumps(
         {
             "model": result.model,
@@ -200,15 +200,16 @@ def render(result: EmbeddingResult, encoding_format: str | None) -> bytes:
         },
         separators=(",", ":"),
     )
-    return f'{{"object":"list","data":[{data}],{rest[1:]}'.encode()
+    chunks += [b"],", rest[1:].encode()]
+    return b"".join(chunks)
 
 
-def _numbers_json(vector: "array[float]") -> str:
-    return json.dumps(vector.tolist(), separators=(",", ":"))
+def _numbers_json(vector: "array[float]") -> bytes:
+    return json.dumps(vector.tolist(), separators=(",", ":")).encode()
 
 
-def _base64_json(vector: "array[float]") -> str:
+def _base64_json(vector: "array[float]") -> bytes:
     if sys.byteorder == "big":
         vector = array("f", vector)
         vector.byteswap()
-    return f'"{base64.b64encode(vector.tobytes()).decode("ascii")}"'
+    return b'"' + base64.b64encode(vector.tobytes()) + b'"'

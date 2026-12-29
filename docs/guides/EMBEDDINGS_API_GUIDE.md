@@ -141,7 +141,9 @@ again. You get the stored answer, and the provider is not called or paid a secon
   1,536 numbers each. That is 0.5 MB with `base64` and 2.1 MB as JSON numbers. A larger
   request gets a 400 before the provider is called: split the batch or omit the header.
 - There is no limit on the number of stored answers. A client that sends 1,000 such
-  requests a day with new keys keeps 0.5 to 2 GB on disk.
+  requests a day with new keys keeps 0.5 to 2 GB on disk. Expired answers are deleted
+  by the next request that uses the header, on any endpoint; 300 of the largest took
+  0.13 s.
 - A replay needs a valid key that may use the model, but it does not count against the
   budget or the requests per minute. A client whose last request used up its budget
   can still fetch the answer.
@@ -288,7 +290,9 @@ under the same keys, budgets, and audit log as its chat traffic.
   with `base64` and 135 MB as JSON numbers; one such vector takes 16 KB in `base64`.
   Checking and writing it took 0.1 s and 1.5 s on a laptop. This runs beside other
   requests. Reading the provider's answer does not: it held them up for 0.06 s, both
-  for the largest OpenAI answer and for 100 Google vectors. A proxy in front of the gateway may refuse or
+  for the largest OpenAI answer and for 100 Google vectors. While an answer is written,
+  it needs about twice its size in memory (70 MB and 270 MB for the largest), so several
+  such requests at once can use up a small server's memory. A proxy in front of the gateway may refuse or
   cut off bodies of this size, so check its limits. To stay small, use `base64`, fewer
   texts per request, or shorter vectors.
 

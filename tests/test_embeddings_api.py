@@ -630,17 +630,12 @@ def test_google_batches_are_limited_to_100_texts(gateway: Callable[..., Gateway]
     assert (limits[SMALL], limits[GEMINI]) == (2048, 100)
 
 
-def test_large_answer_leaves_the_event_loop_free(gateway: Callable[..., Gateway]) -> None:
-    """Checking and writing 3 million numbers takes a second; other requests go on meanwhile."""
-    gw = gateway()
-    values = array("f", [0.123456] * 1536)
-    gw.adapters["openai"].outcomes = [
-        ProviderEmbeddings(tuple(IndexedVector(index, values) for index in range(2048)), 7)
-    ]
-    payload = EmbeddingCreateRequest(model=SMALL, input=["x"] * 2048)
+def _measure_pause(
+    payload: EmbeddingCreateRequest, idempotency_key: str | None = None
+) -> tuple[float, float]:
+    """Return the longest pause of the event loop and the time a request took."""
 
     async def measure() -> tuple[float, float]:
-        """Return the longest pause of the event loop and the time the request took."""
         longest, answered = 0.0, asyncio.Event()
 
         async def watch() -> None:
@@ -654,14 +649,46 @@ def test_large_answer_leaves_the_event_loop_free(gateway: Callable[..., Gateway]
         watcher = asyncio.create_task(watch())
         await asyncio.sleep(0.01)
         started_at = time.perf_counter()
-        response = await main.create_embeddings(payload, Request({"type": "http", "headers": []}))
+        request = Request({"type": "http", "headers": []})
+        response = await main.create_embeddings(payload, request, idempotency_key)
         elapsed = time.perf_counter() - started_at
         answered.set()
         await watcher
         assert response.status_code == 200
         return longest, elapsed
 
-    longest, elapsed = asyncio.run(measure())
+    return asyncio.run(measure())
+
+
+def test_large_answer_leaves_the_event_loop_free(gateway: Callable[..., Gateway]) -> None:
+    """Checking and writing 3 million numbers takes a second; other requests go on meanwhile."""
+    gw = gateway()
+    values = array("f", [0.123456] * 1536)
+    gw.adapters["openai"].outcomes = [
+        ProviderEmbeddings(tuple(IndexedVector(index, values) for index in range(2048)), 7)
+    ]
+
+    longest, elapsed = _measure_pause(EmbeddingCreateRequest(model=SMALL, input=["x"] * 2048))
+
+    assert longest < elapsed / 2, (longest, elapsed)
+
+
+def test_busy_idempotency_store_leaves_the_event_loop_free(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reserving a key also deletes expired answers, which can take a while."""
+    gateway()
+    store = main.get_gateway_guards().idempotency_store
+    reserve = store.reserve
+
+    def slow(key: str, tenant: str, *, lease_seconds: float) -> object:
+        time.sleep(0.4)
+        return reserve(key, tenant, lease_seconds=lease_seconds)
+
+    monkeypatch.setattr(store, "reserve", slow)
+
+    longest, elapsed = _measure_pause(EmbeddingCreateRequest(model=SMALL, input="x"), "batch-1")
+
     assert longest < elapsed / 2, (longest, elapsed)
 
 
