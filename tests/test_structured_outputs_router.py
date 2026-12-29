@@ -246,8 +246,7 @@ DESCRIBED = {**SCHEMA, "description": "One note"}
             "generationConfig",
             {
                 "maxOutputTokens": 64,
-                "responseMimeType": "application/json",
-                "responseJsonSchema": DESCRIBED,
+                "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": DESCRIBED}},
             },
         ),
         (
@@ -256,7 +255,10 @@ DESCRIBED = {**SCHEMA, "description": "One note"}
             JSON_OBJECT,
             None,
             "generationConfig",
-            {"maxOutputTokens": 64, "responseMimeType": "application/json"},
+            {
+                "maxOutputTokens": 64,
+                "responseFormat": {"text": {"mimeType": "APPLICATION_JSON"}},
+            },
         ),
         (
             "moonshot",

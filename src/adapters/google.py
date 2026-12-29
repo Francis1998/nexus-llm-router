@@ -230,14 +230,16 @@ def _build_gemini_payload(
 ) -> dict[str, object]:
     """Build a Gemini generateContent payload from normalized chat messages.
 
-    Gemini takes a response format as a JSON MIME type plus, for a schema,
-    ``responseJsonSchema``; it has no schema name and always enforces the schema.
+    A response format becomes ``generationConfig.responseFormat.text``, which
+    replaces the ``responseSchema`` fields Google deprecated. Gemini has no schema
+    name or ``strict`` switch.
     """
     generation_config: JsonObject = {"maxOutputTokens": max_tokens}
     if response_format is not None:
-        generation_config["responseMimeType"] = "application/json"
+        text_format: JsonObject = {"mimeType": "APPLICATION_JSON"}
         if response_format.json_schema is not None:
-            generation_config["responseJsonSchema"] = response_format.json_schema.described_schema()
+            text_format["schema"] = response_format.json_schema.described_schema()
+        generation_config["responseFormat"] = {"text": text_format}
     system_text = "\n\n".join(message.content for message in messages if message.role == "system")
     payload: dict[str, object] = {
         "contents": _gemini_contents(messages),

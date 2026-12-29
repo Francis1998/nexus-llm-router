@@ -147,7 +147,7 @@ Checked against the vendors' documentation on 2026-12-29.
 | --- | --- | --- | --- |
 | [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs) | yes | yes | `response_format`; `text.format` when the request uses tools (Responses API) |
 | [Anthropic](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) | yes | **no** | `output_config.format` |
-| [Google Gemini](https://ai.google.dev/gemini-api/docs/structured-output) | yes | yes | `generationConfig.responseMimeType` and `responseJsonSchema` |
+| [Google Gemini](https://ai.google.dev/gemini-api/docs/structured-output) | yes | yes | `generationConfig.responseFormat.text` |
 | [Moonshot Kimi](https://platform.kimi.ai/docs/guide/response_format.md) | yes | yes | `response_format` |
 | Mock (demos, tests) | yes | as the provider it stands in for | example values built from the schema |
 
