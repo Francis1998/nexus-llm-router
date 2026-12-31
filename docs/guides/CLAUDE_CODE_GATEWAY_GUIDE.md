@@ -295,7 +295,7 @@ tool-capable models by quality, then cost).
 | Extended thinking (`thinking: {"type": "adaptive"}`) | Not routed: 400 | Set `CLAUDE_CODE_DISABLE_THINKING=1`. |
 | Pre-release fields (`context_management`, `output_config.format`, `defer_loading`, `strict` tools, ...) | Not routed: 400 | Set `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`. `output_config.effort` is accepted and ignored. |
 | Anthropic server tools: web search, code execution, computer use, the advisor tool | Not routed: 400 | The 400 carries Anthropic's `Input tag '<type>'` wording, which Claude Code recognizes to drop the advisor tool and retry. Claude Code's WebSearch tool, which asks the API to run Anthropic's server-side web search, reports an error instead of results. |
-| Pasted images and screenshots, PDFs | Not routed: 400 | Nexus routes text only (`image` / `document` blocks). |
+| Pasted images and screenshots, PDFs | Not routed: 400 | `/v1/messages` takes no `image` or `document` blocks; [chat completions](IMAGE_INPUT_GUIDE.md) accept images. |
 | Prompt caching (`cache_control`) | Accepted, not forwarded | Claude models bill every turn as uncached input. OpenAI, Google, and Kimi cache long prompts on their own: those turns bill at the cached rate and fill Claude Code's cache counters ([guide](PROMPT_CACHE_BILLING_GUIDE.md)). |
 | Gateway model discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`) | Not verified | `GET /v1/models` returns nexus's OpenAI-format list; nexus does not test it with Claude Code. |
 | Rate-limit headers (`anthropic-ratelimit-unified-*`, `retry-after`) | Not sent | 429s carry the Anthropic error envelope only. |

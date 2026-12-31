@@ -476,7 +476,7 @@ def test_invalid_tools_and_tool_choice_are_anthropic_400s(
         (
             _loop(_tool_result("toolu_1", content=[{"type": "image", "source": {}}])),
             "messages.2.content.0.content.0.type: 'image' content blocks are not supported by "
-            "nexus /v1/messages (nexus routes text only)",
+            "nexus /v1/messages (this endpoint routes text only)",
         ),
         (
             _loop(_tool_result("toolu_1", cache="x")),

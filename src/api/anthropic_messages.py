@@ -521,7 +521,7 @@ def _unsupported_block(block_type: object, location: str) -> GatewayError:
     elif block_type in _THINKING_BLOCK_TYPES:
         reason = "nexus does not return or replay extended thinking"
     else:
-        reason = "nexus routes text only"
+        reason = "this endpoint routes text only"
     return _invalid(
         f"{location}.type: '{block_type}' content blocks are not supported by nexus "
         f"/v1/messages ({reason}); send 'text' blocks."

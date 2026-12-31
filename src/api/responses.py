@@ -196,8 +196,8 @@ def _content_text(content: object, index: int) -> str:
         if field is None:
             raise GatewayError(
                 400,
-                f"Unsupported content part type '{part_type}' at '{location}': nexus routes "
-                "text only, so use 'input_text' parts (replayed 'output_text' and "
+                f"Unsupported content part type '{part_type}' at '{location}': this endpoint "
+                "routes text only, so use 'input_text' parts (replayed 'output_text' and "
                 "'refusal' parts are also accepted).",
                 code="unsupported_value",
                 param=f"{location}.type",
