@@ -1819,8 +1819,8 @@ class NexusRouter:
         disallowed models leave the chosen model and fallback chain; the key's
         other catalog models, best quality prior first, take their places, so
         the request keeps as many attempts as before and never reaches a
-        disallowed model. For a request with images, models that cannot serve it
-        do not use up those attempts.
+        disallowed model. Models that lack the tool calling, response format, or
+        image input the request needs do not use up those attempts.
 
         Args:
             request: Router request carrying the key's limits.
@@ -2028,27 +2028,25 @@ class NexusRouter:
         return all(adapter.supports_image_input(model, mime_type) for mime_type in mime_types)
 
     def _serving_first(self, request: RouterRequest, models: Sequence[str]) -> list[str]:
-        """Put the models that can serve a request with images first, keeping their order.
+        """Put the models that support what the request needs first, keeping their order.
 
         A key's allowlist can hold more models than a request gets attempts. Ordering
-        before the list is cut keeps a model that reads the images from being cut in
-        favour of one that does not.
+        before the list is cut keeps a model that offers the request's tools, response
+        format, and image types from being cut in favour of one that does not.
 
         Args:
             request: Router request.
             models: Ordered candidates.
 
         Returns:
-            The candidates, unchanged for a request without images.
+            The candidates, unchanged for a plain text request.
         """
         mime_types = {image.mime_type for image in request.images}
-        if not mime_types:
-            return list(models)
         output = request.response_format
 
         def cannot_serve(model: str) -> bool:
             return not (
-                self.supports_image_input(model, mime_types)
+                (not mime_types or self.supports_image_input(model, mime_types))
                 and (not request.uses_tools or self.supports_tools(model))
                 and (output is None or self.supports_response_format(model, output.type))
             )

@@ -23,7 +23,8 @@ from adapters.registry import AdapterRegistry
 from cache.response_cache import ResponseCache
 from router.config import RouterSettings
 from router.engine import NexusRouter
-from router.schemas import ChatMessage, ProviderResponse
+from router.response_format import ResponseFormat
+from router.schemas import ChatMessage, ProviderResponse, ToolConfig
 from safety.gateway_guards import GatewayGuardService
 from safety.idempotency import IdempotencyStore
 from safety.spend_ledger import SpendLedger, SpendRecord
@@ -46,10 +47,15 @@ class CountingAdapter(MockProviderAdapter):
         self._calls = calls
 
     async def complete(
-        self, model: str, messages: list[ChatMessage], max_tokens: int
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int,
+        tool_config: ToolConfig | None = None,
+        response_format: ResponseFormat | None = None,
     ) -> ProviderResponse:
         self._calls.append(model)
-        return await super().complete(model, messages, max_tokens)
+        return await super().complete(model, messages, max_tokens, tool_config, response_format)
 
 
 @dataclass
@@ -977,3 +983,44 @@ def test_tenant_bound_keys_reject_another_tenant_on_every_endpoint(
     mismatch = _call(gw, endpoint, headers | {"X-Tenant-Id": "globex"})
     assert mismatch.status_code == 403, mismatch.text
     assert "X-Tenant-Id does not match" in mismatch.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("needs", "unsupported"),
+    [
+        ({"response_format": {"type": "json_object"}}, "response_format_unsupported"),
+        (
+            {"tools": [{"type": "function", "function": {"name": "lookup"}}]},
+            "tool_calling_unsupported",
+        ),
+    ],
+)
+def test_a_key_reaches_its_model_that_supports_what_the_request_needs(
+    gateway: Callable[..., Gateway], needs: dict[str, Any], unsupported: str
+) -> None:
+    """The key's other models must not push the capable one out of the attempts."""
+    gw = gateway()
+    claude, kimi = ["claude-opus-5-5", "claude-haiku-5-5"], "kimi-k3.1-pro"
+    if "tools" in needs:  # Every built-in model has tools; Claude offers no json_object.
+        for model in claude:
+            main.get_router().capability_catalog.upsert(model, {"json"})
+    # For a medical question least-busy ranks two models: Opus and Gemini 4 Carbon.
+    question = {"role": "user", "content": "Patient diagnosis and dosage, as JSON please."}
+    strategy = {"X-Router-Strategy": "least-busy"}
+
+    def ask(models: list[str], **fields: object) -> httpx.Response:
+        headers = _bearer(gw.create_key(models=models)["key"]) | strategy
+        body = {"messages": [question], "max_tokens": 64, **fields}
+        return gw.client.post("/v1/chat/completions", json=body, headers=headers)
+
+    response = ask([*claude, kimi], **needs)
+    assert response.status_code == 200, response.text
+    assert response.json()["model"] == kimi
+    rationale = response.json()["router"]["rationale"]
+    assert "claude-opus-5-5 cannot serve this request, so routed to kimi-k3.1-pro" in rationale
+    # Without the requirement the strategy's order stands, and a key without a
+    # capable model is still refused.
+    assert ask([*claude, kimi]).json()["model"] == claude[0]
+    refused = ask(claude, **needs)
+    assert (refused.status_code, _error(refused)[1]) == (400, unsupported)
+    assert gw.calls == [kimi, claude[0]]

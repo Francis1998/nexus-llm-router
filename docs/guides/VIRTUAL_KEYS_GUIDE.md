@@ -425,9 +425,10 @@ current window. Use `1mo` rather than `30d` for calendar months.
   sending a medical prompt to Claude Opus 5.5), the key's allowed models take
   its place in strategy order, then by quality prior, and the routing rationale
   says so: `"...; claude-opus-5-5 is not allowed for this API key, so routed to
-  gpt-6.2-sol"`. The fallback chain keeps its length but never contains a
-  disallowed model, so a failing allowed provider gives a 503 rather than a
-  call to a model the key may not use.
+  gpt-6.2-sol"`. When the request needs tool calling, a `response_format`, or image
+  input, the key's models that support it come first. The fallback chain keeps its
+  length but never contains a disallowed model, so a failing allowed provider gives a
+  503 rather than a call to a model the key may not use.
 - `GET /v1/models` lists only the allowed models, and `GET /v1/models/{id}`
   answers 404 for the others, so model pickers in client apps show the right
   list.
