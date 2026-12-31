@@ -123,7 +123,7 @@ three input rules of the example file took about 9 ms on 100,000 characters of p
 
 | Request | Input rules see | Output rules see |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | Messages after a registered prompt is rendered, earlier tool calls, tool results, tool definitions, response schema | Text, refusal, tool-call ids, names, and arguments |
+| `POST /v1/chat/completions` | Messages after a registered prompt is rendered (text parts only, not images), earlier tool calls, tool results, tool definitions, response schema | Text, refusal, tool-call ids, names, and arguments |
 | `POST /v1/responses` | `instructions` and `input` | Text |
 | `POST /v1/messages` | `system`, messages, `tool_use` and `tool_result` blocks, tool definitions | Text after stop sequences are applied, `tool_use` ids, names, and input |
 | `POST /v1/embeddings` | Every input text | Nothing: the answer is numbers |
@@ -263,7 +263,8 @@ add no dependency.
   narrow a rule.
 - Each message, tool call, and JSON string is checked separately. A phrase split across
   two of them is not found.
-- Images are not checked.
+- Images are not inspected. Text sent next to an [image](IMAGE_INPUT_GUIDE.md) is checked,
+  but text inside the picture is not, and `max_chars` does not count image data.
 - Rules apply to every caller. There is no scope by key, tenant, model, or endpoint, and
   no way for a client to choose or skip rules.
 - Rules can only block or observe. To redact text before it reaches a provider, use

@@ -479,6 +479,36 @@ def test_refusal_text_is_checked(gateway: Gateway) -> None:
     assert "codenames" in error_message(CHAT, gateway.ask(CHAT))
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_text_next_to_an_image_is_checked_and_the_image_is_not(
+    gateway: Gateway, stream: bool
+) -> None:
+    pixel = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5E"
+        "rkJggg=="
+    )
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{pixel}"}}
+
+    def ask(*texts: str) -> httpx.Response:
+        parts = [{"type": "text", "text": text} for text in texts]
+        messages = [{"role": "user", "content": [parts[0], image, *parts[1:]]}]
+        return gateway.ask(CHAT, stream=stream, messages=messages)
+
+    limit = {"name": "limit", "stage": "input", "check": "max_chars", "action": "block"}
+    gateway.use(
+        INPUT_BLOCK,
+        limit | {"max_chars": 100},
+        OUTPUT_BLOCK | {"name": "pixels", "stage": "input", "literals": ["iVBORw0KGgo", "base64"]},
+        OUTPUT_BLOCK,
+    )
+    assert ask("What is this?", "Be brief.").status_code == 200
+    assert gateway.provider.calls == 1
+    assert "no-keys" in error_message(CHAT, ask("What is this?", f"Use {SECRET}"))
+    assert gateway.provider.calls == 1
+    gateway.provider.answer = LEAK
+    assert "codenames" in error_message(CHAT, ask("What project is this?"))
+
+
 def test_text_cut_by_a_stop_sequence_does_not_block(gateway: Gateway) -> None:
     gateway.use(OUTPUT_BLOCK)
     gateway.provider.answer = "Done. END Project Falcon"
