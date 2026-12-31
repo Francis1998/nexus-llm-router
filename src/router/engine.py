@@ -1423,7 +1423,10 @@ class NexusRouter:
             answer = [provider_response.content, provider_response.refusal or ""]
             for call in provider_response.tool_calls:
                 answer += (call.function.name, call.function.arguments)
-            updates["output_tokens"] = estimate_prompt_tokens("".join(answer))
+            # Gemini may still have reported its thinking, which the answer does not show.
+            updates["output_tokens"] = provider_response.output_tokens + estimate_prompt_tokens(
+                "".join(answer)
+            )
         return provider_response.model_copy(update=updates)
 
     @staticmethod

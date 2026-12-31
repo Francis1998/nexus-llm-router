@@ -90,7 +90,7 @@ def _claude(uncached: int, output: int, **cache: object) -> dict[str, Any]:
     }
 
 
-def _gemini(prompt: object, output: int, **usage: object) -> dict[str, Any]:
+def _gemini(prompt: object, output: object, **usage: object) -> dict[str, Any]:
     """Return a Gemini ``generateContent`` answer."""
     return {
         "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
@@ -652,6 +652,10 @@ def test_message_start_carries_the_reported_prompt_usage(
     }
 
 
+def _with_total(body: dict[str, Any], total: int) -> dict[str, Any]:
+    return {**body, "usage": {**body["usage"], "total_tokens": total}}
+
+
 # About 10,000 prompt tokens by the router's estimate of four characters each.
 LONG_PROMPT = "word " * 8_000
 
@@ -677,6 +681,10 @@ LONG_PROMPT = "word " * 8_000
             "gpt-6.2-sol", _chat(None, 500, cached_tokens=8_192), 10_000, 0.025, id="null"
         ),
         pytest.param("kimi-k3.1-pro", _chat("many", 500), 10_000, 0.025, id="text"),
+        # Every request has a prompt, so a total equal to the output left it out.
+        pytest.param(
+            "gpt-6.2-sol", _with_total(_chat(None, 500), 500), 10_000, 0.025, id="total-is-output"
+        ),
         # The estimate at $3, plus 100*$15.
         pytest.param("gemini-4-neon", _gemini(None, 100), 10_000, 0.0315, id="gemini"),
     ],
@@ -710,6 +718,18 @@ def test_a_missing_output_count_is_estimated_from_the_answer(
 
     assert (usage["prompt_tokens"], usage["completion_tokens"]) == (1_000, 100)
     assert gw.spend()["total_cost_usd"] == pytest.approx(0.006)  # 1,000*$4 + 100*$20
+
+
+def test_reported_thinking_is_billed_when_the_answer_count_is_missing(
+    gateway: Callable[..., _Gateway],
+) -> None:
+    gw = gateway("gemini-4-neon", _gemini(1_000, None, thoughtsTokenCount=3_000))
+
+    usage = gw.post("/v1/chat/completions").json()["usage"]
+
+    assert usage["completion_tokens"] == 3_001  # "ok" is estimated at one token.
+    assert gw.spend()["total_cost_usd"] == pytest.approx(0.048015)  # 1,000*$3 + 3,001*$15
+    assert gw.audit()[0]["usage_estimated"] is True
 
 
 @pytest.mark.parametrize(

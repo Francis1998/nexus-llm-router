@@ -572,8 +572,8 @@ class ProviderResponse(BaseModel):
     tokens in ``prompt_cache`` (Anthropic reports those separately).
     ``prompt_cache_savings_usd`` is how much less ``cost_usd`` is than the same
     request without the provider's prompt cache; negative after a cache write.
-    ``unreported_usage`` names the token counts the provider did not report; the
-    router replaces them with its own estimates.
+    ``unreported_usage`` names the token counts the provider did not fully report;
+    the router completes them with its own estimates.
     """
 
     content: str

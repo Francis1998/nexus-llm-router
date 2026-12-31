@@ -36,6 +36,7 @@ from router.schemas import (
     ToolCall,
     ToolCallFunction,
     ToolConfig,
+    UsageSide,
 )
 
 # From this date Google stores Gemini 4 prompts at 1.25x the input price. The answer's
@@ -129,12 +130,13 @@ def _input_tokens(body: JsonObject, output_tokens: int) -> int:
     return prompt + tool_prompt
 
 
-def _usage(body: JsonObject, *, answered: bool) -> tuple[int | None, int | None]:
-    """Return billed ``(input, output)`` tokens; ``None`` for a side Gemini did not report.
+def _usage(body: JsonObject, *, answered: bool) -> tuple[int, int, frozenset[UsageSide]]:
+    """Return billed input and output tokens, and which of them Gemini did not fully report.
 
     A missing side is worked out from ``totalTokenCount`` when the other is known.
     Gemini leaves out counts that are zero, so an empty answer without
-    ``candidatesTokenCount`` has no output.
+    ``candidatesTokenCount`` has no answer tokens. Thinking tokens stay in the
+    output when only the answer count is missing; the router adds its estimate.
 
     Args:
         body: Provider response body.
@@ -145,16 +147,16 @@ def _usage(body: JsonObject, *, answered: bool) -> tuple[int | None, int | None]
     has_prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) is not None
     has_answer = token_count(body, ["usageMetadata", "candidatesTokenCount"]) is not None
     total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
-    if has_prompt and not has_answer:
-        if total >= input_tokens + output_tokens:
-            return input_tokens, total - input_tokens
-        return input_tokens, None if answered else output_tokens
-    if not has_prompt:
-        known_output = output_tokens if has_answer or not answered else None
-        if known_output is not None and total > known_output:
-            return total - known_output, known_output
-        return None, known_output
-    return input_tokens, output_tokens
+    if has_prompt and not has_answer and total >= input_tokens + output_tokens:
+        return input_tokens, total - input_tokens, frozenset()
+    output_known = has_answer or not answered
+    if not has_prompt and output_known and total > output_tokens:
+        return total - output_tokens, output_tokens, frozenset()
+    return (
+        input_tokens,
+        output_tokens,
+        unreported(input_tokens if has_prompt else None, output_tokens if output_known else None),
+    )
 
 
 class GoogleGeminiAdapter(BaseProviderAdapter):
@@ -235,19 +237,21 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         stop_reason: object = None
         if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
             stop_reason = candidates[0].get("finishReason")
-        input_tokens, output_tokens = _usage(body, answered=bool(content or tool_calls))
+        input_tokens, output_tokens, missing = _usage(
+            body, answered=bool(content or tool_calls)
+        )
         completion = ProviderResponse(
             content=content,
             model=model,
-            input_tokens=input_tokens or 0,
-            output_tokens=output_tokens or 0,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             cost_usd=0.0,
             finish_reason=tool_finish_reason(stop_reason, {"MAX_TOKENS"}, tool_calls),
             tool_calls=tool_calls,
             prompt_cache=PromptCacheUsage(
                 cached_tokens=token_count(body, ["usageMetadata", "cachedContentTokenCount"]) or 0
             ),
-            unreported_usage=unreported(input_tokens, output_tokens),
+            unreported_usage=missing,
         )
         return self.bill(model, completion)
 
