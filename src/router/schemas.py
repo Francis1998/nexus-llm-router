@@ -595,7 +595,10 @@ class ProviderResponse(BaseModel):
             full_cost_usd: Cost with every input token at the full input rate.
             rates: The model's prompt-cache rates; ``None`` bills the full rate.
         """
-        usage = self.prompt_cache.within(self.input_tokens)
+        # Without a prompt count there is nothing to check the cache counts against yet;
+        # the router uses them as the least the prompt can be, then bills again.
+        input_known = "input" not in self.unreported_usage
+        usage = self.prompt_cache.within(self.input_tokens) if input_known else self.prompt_cache
         savings = 0.0 if rates is None else rates.savings(usage)
         return self.model_copy(
             update={

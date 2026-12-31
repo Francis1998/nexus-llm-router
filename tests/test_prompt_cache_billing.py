@@ -780,6 +780,35 @@ def test_a_missing_output_count_is_estimated_from_the_answer(
     assert gw.spend()["total_cost_usd"] == pytest.approx(0.006)  # 1,000*$4 + 100*$20
 
 
+@pytest.mark.parametrize(
+    ("model", "body", "input_tokens", "cost_usd"),
+    [
+        # 8,192*$2 + 500*$10
+        ("gpt-6.2-sol", _chat(None, 500, cached_tokens=8_192), 8_192, 0.021384),
+        ("kimi-k3.1-pro", _chat(None, 500, cached_tokens=8_192), 8_192, 0.021384),
+        # 8,192*$3 + 500*$15
+        ("gemini-4-neon", _gemini(None, 500, cachedContentTokenCount=8_192), 8_192, 0.032076),
+        # More than the model accepts, so only the estimate of "Draft a reply." counts.
+        ("gpt-6.2-sol", _chat(None, 500, cached_tokens=1_900_000), 3, 0.005006),
+    ],
+    ids=["openai", "kimi", "google", "above-the-window"],
+)
+def test_an_estimated_prompt_is_at_least_the_reported_cache_use(
+    gateway: Callable[..., _Gateway],
+    model: str,
+    body: dict[str, Any],
+    input_tokens: int,
+    cost_usd: float,
+) -> None:
+    gw = gateway(model, body)
+
+    usage = gw.post("/v1/chat/completions").json()["usage"]
+
+    assert usage["prompt_tokens"] == input_tokens
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+    assert gw.spend()["total_cost_usd"] == pytest.approx(cost_usd)
+
+
 def test_reported_thinking_is_billed_when_the_answer_count_is_missing(
     gateway: Callable[..., _Gateway],
 ) -> None:
