@@ -573,6 +573,8 @@ LONG_PROMPT_TIERS = [
     ("openai", "gpt-6.1-terra", 272_000, (1.0, 5.0), (2.0, 7.5)),
     ("openai", "gpt-6-luna", 272_000, (0.10, 0.50), (0.20, 0.75)),
     ("anthropic", "claude-haiku-5-5", 100_000, (0.10, 0.50), (0.50, 2.50)),
+    ("openai", "gpt-5.5", 272_000, (5.0, 30.0), (10.0, 45.0)),
+    ("google", "gemini-3.1-pro-preview", 200_000, (2.0, 12.0), (4.0, 18.0)),
 ]
 
 
@@ -584,7 +586,7 @@ def test_long_prompt_pricing_applies_to_the_whole_request(
     base: tuple[float, float],
     long: tuple[float, float],
 ) -> None:
-    """GPT-6.x (>272K input) and Haiku 5.5 (>100K prompt) bill the whole request higher."""
+    """Above a model's prompt-length threshold the whole request bills at the higher rates."""
 
     def usd(rates: tuple[float, float], input_tokens: int) -> float:
         return (input_tokens * rates[0] + 1_000 * rates[1]) / 1_000_000

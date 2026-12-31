@@ -817,7 +817,9 @@ class NexusRouter:
                         request=request,
                         provider_response=self._apply_list_price(
                             model_name,
-                            self._with_estimated_usage(request, provider_response, signals),
+                            self._with_estimated_usage(
+                                request, provider_response, signals, candidate
+                            ),
                             candidate,
                             adapter,
                             priced_at,
@@ -1038,7 +1040,9 @@ class NexusRouter:
                         request=request,
                         provider_response=self._apply_list_price(
                             model_name,
-                            self._with_estimated_usage(request, provider_response, signals),
+                            self._with_estimated_usage(
+                                request, provider_response, signals, candidate
+                            ),
                             candidate,
                             adapter,
                             priced_at,
@@ -1414,12 +1418,17 @@ class NexusRouter:
         return cost_usd if rates is None else cost_usd + rates.write_premium(prompt_tokens)
 
     def _with_estimated_usage(
-        self, request: RouterRequest, provider_response: ProviderResponse, signals: TaskSignals
+        self,
+        request: RouterRequest,
+        provider_response: ProviderResponse,
+        signals: TaskSignals,
+        candidate: ModelCandidate,
     ) -> ProviderResponse:
         """Replace token counts the provider did not report with the router's estimates.
 
         An estimated prompt is billed without a prompt-cache discount, and never
-        counts fewer tokens than the provider did report.
+        counts fewer tokens than the provider did report, its prompt-cache counts
+        included when the model accepts a prompt of that size.
         """
         missing = provider_response.unreported_usage
         if not missing:
@@ -1432,8 +1441,12 @@ class NexusRouter:
         )
         updates: dict[str, object] = {}
         if "input" in missing:
+            cache = provider_response.prompt_cache
+            cache_tokens = cache.cached_tokens + cache.write_tokens
             updates["input_tokens"] = max(
-                provider_response.input_tokens, signals.prompt_tokens_estimate
+                provider_response.input_tokens,
+                signals.prompt_tokens_estimate,
+                cache_tokens if cache_tokens <= candidate.input_token_limit else 0,
             )
             updates["prompt_cache"] = PromptCacheUsage()
         if "output" in missing:
