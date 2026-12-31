@@ -24,9 +24,9 @@ from adapters.http_utils import (
     finish_reason,
     json_object,
     message_text,
-    nested_int,
     openai_prompt_cache,
     refusal_text,
+    reported_usage,
 )
 from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
 from router.config import list_cached_rate, list_rates
@@ -156,8 +156,9 @@ class OpenAIAdapter(BaseProviderAdapter):
             if response_format is not None:
                 refusal = refusal_text(choices[0].get("message"))
             stop_reason = choices[0].get("finish_reason")
-        input_tokens = nested_int(body, ["usage", "prompt_tokens"])
-        output_tokens = nested_int(body, ["usage", "completion_tokens"])
+        input_tokens, output_tokens, unreported = reported_usage(
+            body, "prompt_tokens", "completion_tokens"
+        )
         completion = ProviderResponse(
             content="" if refusal else content,
             refusal=refusal,
@@ -167,6 +168,7 @@ class OpenAIAdapter(BaseProviderAdapter):
             cost_usd=0.0,
             finish_reason=finish_reason(stop_reason, {"length"}),
             prompt_cache=openai_prompt_cache(body, "prompt_tokens_details"),
+            unreported_usage=unreported,
         )
         return self.bill(model, completion)
 
@@ -218,8 +220,9 @@ class OpenAIAdapter(BaseProviderAdapter):
                     tool_calls.append(call)
         incomplete = body.get("incomplete_details")
         reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
-        input_tokens = nested_int(body, ["usage", "input_tokens"])
-        output_tokens = nested_int(body, ["usage", "output_tokens"])
+        input_tokens, output_tokens, unreported = reported_usage(
+            body, "input_tokens", "output_tokens"
+        )
         completion = ProviderResponse(
             content="" if refusals else "".join(text_parts),
             refusal="".join(refusals) or None,
@@ -230,6 +233,7 @@ class OpenAIAdapter(BaseProviderAdapter):
             finish_reason=tool_finish_reason(reason, {"max_output_tokens"}, tool_calls),
             tool_calls=tool_calls,
             prompt_cache=openai_prompt_cache(body, "input_tokens_details"),
+            unreported_usage=unreported,
         )
         return self.bill(model, completion)
 
@@ -241,12 +245,12 @@ class OpenAIAdapter(BaseProviderAdapter):
         tool_config: ToolConfig | None = None,
         response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
-        """Stream normalized OpenAI text chunks, then the final response."""
+        """Yield the finished OpenAI response, so it is billed first, then its text."""
         response = await self._complete_once(
             model, messages, max_tokens, tool_config, response_format
         )
-        yield response.content
         yield response
+        yield response.content
 
     def supports_response_format(self, model: str, format_type: str) -> bool:
         """Return whether OpenAI documents the format for the model's family.
@@ -289,6 +293,7 @@ class OpenAIAdapter(BaseProviderAdapter):
             cached=None if cached_rate is None else cached_rate * factor,
             write=None if write is None else write * factor,
             long_write=None if long_write is None else long_write * factor,
+            writes_by_default=write is not None,
         )
 
     def _rates(self, model: str, input_tokens: int, at: datetime | None) -> tuple[float, float]:

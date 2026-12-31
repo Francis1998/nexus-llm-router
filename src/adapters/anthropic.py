@@ -7,7 +7,7 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderError
-from adapters.http_utils import JsonObject, cache_token_count, json_object, nested_int
+from adapters.http_utils import JsonObject, json_object, token_count, unreported
 from adapters.tool_calls import (
     arguments_object,
     history_tool_names,
@@ -16,7 +16,7 @@ from adapters.tool_calls import (
 )
 from router.config import list_cached_rate, list_rates
 from router.model_ids import HAIKU_5_5_LONG_PROMPT_THRESHOLD_TOKENS
-from router.prompt_cache import PromptCacheRates, PromptCacheUsage
+from router.prompt_cache import PromptCacheRates, PromptCacheUsage, write_split
 from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
@@ -27,6 +27,10 @@ from router.schemas import (
     ToolCallFunction,
     ToolConfig,
 )
+
+# Context windows from Anthropic's models overview, checked 2026-12-31.
+_DEFAULT_CONTEXT_WINDOW = 1_000_000
+_CONTEXT_WINDOWS = {"claude-haiku-4-5": 200_000}
 
 
 def _extract_anthropic_text(content_blocks: object) -> str:
@@ -205,22 +209,45 @@ def _anthropic_tool_fields(
     return fields
 
 
-def _prompt_cache_usage(body: JsonObject) -> PromptCacheUsage:
-    """Read the tokens Claude read from and wrote to its prompt cache.
+def _input_usage(model: str, body: JsonObject) -> tuple[int, PromptCacheUsage, bool]:
+    """Read Claude's prompt tokens, which it reports as three separate counts.
 
-    ``cache_creation`` splits the writes by lifetime and adds up to
-    ``cache_creation_input_tokens``. Writes without a split bill as 5-minute
-    writes, Claude's default.
+    ``input_tokens`` leaves out the tokens read from and written to the prompt
+    cache; every other provider's count includes them. ``cache_creation`` splits
+    the writes by lifetime. Null cache counts mean that no cache was used.
+
+    Returns:
+        ``(all input tokens, cache usage, whether the input is fully reported)``.
+        It is not when a count is unusable or they exceed the context window.
     """
+    window = _CONTEXT_WINDOWS.get(model, _DEFAULT_CONTEXT_WINDOW)
+    uncached = token_count(body, ["usage", "input_tokens"])
+    if uncached is not None and uncached > window:
+        uncached = None
+    cached, cached_ok = _cache_count(body, "cache_read_input_tokens", window)
+    created, created_ok = _cache_count(body, "cache_creation_input_tokens", window)
     split = ["usage", "cache_creation"]
-    short = cache_token_count(body, [*split, "ephemeral_5m_input_tokens"])
-    long = cache_token_count(body, [*split, "ephemeral_1h_input_tokens"])
-    writes = cache_token_count(body, ["usage", "cache_creation_input_tokens"]) or short + long
-    return PromptCacheUsage(
-        cached_tokens=cache_token_count(body, ["usage", "cache_read_input_tokens"]),
-        write_tokens=writes,
-        long_write_tokens=min(long, writes),
+    written, long_lived = write_split(
+        created,
+        token_count(body, [*split, "ephemeral_5m_input_tokens"]) or 0,
+        token_count(body, [*split, "ephemeral_1h_input_tokens"]) or 0,
     )
+    input_tokens = (uncached or 0) + (cached or 0) + written
+    if input_tokens > window:
+        return (uncached or 0), PromptCacheUsage(), False
+    usage = PromptCacheUsage(
+        cached_tokens=cached or 0, write_tokens=written, long_write_tokens=long_lived
+    )
+    return input_tokens, usage, uncached is not None and cached_ok and created_ok
+
+
+def _cache_count(body: JsonObject, field: str, window: int) -> tuple[int | None, bool]:
+    """Return a cache count and whether it is usable; null and missing are, as ``None``."""
+    usage = body.get("usage")
+    if not isinstance(usage, dict) or usage.get(field) is None:
+        return None, True
+    count = token_count(body, ["usage", field])
+    return (count, True) if count is not None and count <= window else (0, False)
 
 
 class AnthropicAdapter(BaseProviderAdapter):
@@ -313,25 +340,19 @@ class AnthropicAdapter(BaseProviderAdapter):
             refusal = content or "Claude refused the request without giving a reason."
             content = ""
         tool_calls = _extract_anthropic_tool_calls(body.get("content", []))
-        prompt_cache = _prompt_cache_usage(body)
-        # Claude's ``input_tokens`` leaves out the tokens read from and written to
-        # the prompt cache; every other provider's count includes them.
-        input_tokens = (
-            nested_int(body, ["usage", "input_tokens"])
-            + prompt_cache.cached_tokens
-            + prompt_cache.write_tokens
-        )
-        output_tokens = nested_int(body, ["usage", "output_tokens"])
+        input_tokens, prompt_cache, input_reported = _input_usage(model, body)
+        output_tokens = token_count(body, ["usage", "output_tokens"])
         completion = ProviderResponse(
             content=content,
             refusal=refusal,
             model=model,
             input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            output_tokens=output_tokens or 0,
             cost_usd=0.0,
             finish_reason=tool_finish_reason(body.get("stop_reason"), {"max_tokens"}, tool_calls),
             tool_calls=tool_calls,
             prompt_cache=prompt_cache,
+            unreported_usage=unreported(input_tokens if input_reported else None, output_tokens),
         )
         return self.bill(model, completion)
 
@@ -343,12 +364,12 @@ class AnthropicAdapter(BaseProviderAdapter):
         tool_config: ToolConfig | None = None,
         response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
-        """Stream normalized Anthropic text chunks, then the final response."""
+        """Yield the finished Anthropic response, so it is billed first, then its text."""
         response = await self._complete_once(
             model, messages, max_tokens, tool_config, response_format
         )
-        yield response.content
         yield response
+        yield response.content
 
     def supports_response_format(self, model: str, format_type: str) -> bool:
         """Return whether Claude offers the format: JSON schemas, but no free-form JSON mode."""

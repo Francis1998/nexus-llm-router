@@ -146,6 +146,9 @@ class BaseProviderAdapter(ABC):
             Text chunks from the provider, optionally followed by one final
             ``ProviderResponse`` carrying provider-reported usage, cost, and stop
             reason. Streams that end without it are accounted from estimates.
+            An adapter that holds the whole answer yields the ``ProviderResponse``
+            first: the router then records the cost before it sends any text, so
+            a client that stops reading is still charged.
             Tool calls arrive only in that final ``ProviderResponse``.
         """
 

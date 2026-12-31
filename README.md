@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2535%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2546%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -351,8 +351,9 @@ What changed on 2026-11-19:
   the paid tier only, so drop it from your catalog if your `GOOGLE_API_KEY` is on
   the free tier. Nexus does not set a thinking level, so Neon uses its default
   (`high`), and its default synchronous output limit is 65,536 tokens.
-- Cost estimates before a request use standard input and output rates. The recorded
-  cost also uses the provider's cached-input and cache-write rates
+- Cost estimates before a request use standard input and output rates, plus the
+  cache-write price where the provider stores prompts on its own. The recorded cost
+  uses the provider's cached-input and cache-write rates
   ([prompt-cache billing](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md)). Nexus does not
   model Batch (half price for GPT-6.2; $1.50 / $7.50 for Neon, also its Flex price)
   or Neon's Priority tier ($5.40 / $27).

@@ -3,7 +3,7 @@
 import json
 from bisect import bisect_right
 from collections.abc import AsyncIterator, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
@@ -15,7 +15,7 @@ from adapters.embeddings import (
     parse_google,
     post_embeddings,
 )
-from adapters.http_utils import JsonObject, cache_token_count, json_object, nested_int
+from adapters.http_utils import JsonObject, json_object, token_count, unreported
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
     arguments_object,
@@ -26,7 +26,7 @@ from adapters.tool_calls import (
     stable_call_id,
     tool_finish_reason,
 )
-from router.config import list_cached_rate, list_rates
+from router.config import list_cached_rate, list_rates, utc_now
 from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import ResponseFormat
 from router.schemas import (
@@ -36,6 +36,20 @@ from router.schemas import (
     ToolCall,
     ToolCallFunction,
     ToolConfig,
+)
+
+# From this date Google stores Gemini 4 prompts at 1.25x the input price. The answer's
+# ``usageMetadata`` does not say how many tokens were stored, so only the estimate
+# before a request can account for it.
+_GEMINI_4_PAID_WRITES_FROM = datetime(2027, 1, 12, tzinfo=UTC)
+_GEMINI_4_MODELS = frozenset(
+    {
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    }
 )
 
 
@@ -87,11 +101,11 @@ def _output_tokens(body: JsonObject) -> int:
     the candidates count already includes the thoughts, so they are not added
     twice.
     """
-    prompt = nested_int(body, ["usageMetadata", "promptTokenCount"])
-    tool_prompt = nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
-    candidates = nested_int(body, ["usageMetadata", "candidatesTokenCount"])
-    thoughts = nested_int(body, ["usageMetadata", "thoughtsTokenCount"])
-    total = nested_int(body, ["usageMetadata", "totalTokenCount"])
+    prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) or 0
+    tool_prompt = token_count(body, ["usageMetadata", "toolUsePromptTokenCount"]) or 0
+    candidates = token_count(body, ["usageMetadata", "candidatesTokenCount"]) or 0
+    thoughts = token_count(body, ["usageMetadata", "thoughtsTokenCount"]) or 0
+    total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
     if thoughts and total and total in (prompt + tool_prompt + candidates, prompt + candidates):
         return candidates
     return candidates + thoughts
@@ -107,12 +121,40 @@ def _input_tokens(body: JsonObject, output_tokens: int) -> int:
     ``promptTokenCount + output_tokens`` (without adding ``toolUsePromptTokenCount``),
     the prompt count already includes them, so they are not added twice.
     """
-    prompt = nested_int(body, ["usageMetadata", "promptTokenCount"])
-    tool_prompt = nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
-    total = nested_int(body, ["usageMetadata", "totalTokenCount"])
+    prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) or 0
+    tool_prompt = token_count(body, ["usageMetadata", "toolUsePromptTokenCount"]) or 0
+    total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
     if tool_prompt and total and total == prompt + output_tokens:
         return prompt
     return prompt + tool_prompt
+
+
+def _usage(body: JsonObject, *, answered: bool) -> tuple[int | None, int | None]:
+    """Return billed ``(input, output)`` tokens; ``None`` for a side Gemini did not report.
+
+    A missing side is worked out from ``totalTokenCount`` when the other is known.
+    Gemini leaves out counts that are zero, so an empty answer without
+    ``candidatesTokenCount`` has no output.
+
+    Args:
+        body: Provider response body.
+        answered: Whether the answer has text or tool calls.
+    """
+    output_tokens = _output_tokens(body)
+    input_tokens = _input_tokens(body, output_tokens)
+    has_prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) is not None
+    has_answer = token_count(body, ["usageMetadata", "candidatesTokenCount"]) is not None
+    total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
+    if has_prompt and not has_answer:
+        if total >= input_tokens + output_tokens:
+            return input_tokens, total - input_tokens
+        return input_tokens, None if answered else output_tokens
+    if not has_prompt:
+        known_output = output_tokens if has_answer or not answered else None
+        if known_output is not None and total > known_output:
+            return total - known_output, known_output
+        return None, known_output
+    return input_tokens, output_tokens
 
 
 class GoogleGeminiAdapter(BaseProviderAdapter):
@@ -150,8 +192,7 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         }
         # USD per 1K prompt tokens read from Gemini's cache, from Google's pricing
         # page on 2026-12-31. The page has no Gemini 3.5 Flash, and Carbon's rate
-        # belongs to its PRICE_SCHEDULE entry. Gemini 4 cache writes cost 1.25x input
-        # from 2027-01-12, but ``usageMetadata`` does not report them.
+        # belongs to its PRICE_SCHEDULE entry.
         self._cached_costs: dict[str, float] = {
             "gemini-4-neon": 0.00015,
             "gemini-helium": 0.000075,
@@ -194,19 +235,19 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         stop_reason: object = None
         if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
             stop_reason = candidates[0].get("finishReason")
-        output_tokens = _output_tokens(body)
-        input_tokens = _input_tokens(body, output_tokens)
+        input_tokens, output_tokens = _usage(body, answered=bool(content or tool_calls))
         completion = ProviderResponse(
             content=content,
             model=model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=input_tokens or 0,
+            output_tokens=output_tokens or 0,
             cost_usd=0.0,
             finish_reason=tool_finish_reason(stop_reason, {"MAX_TOKENS"}, tool_calls),
             tool_calls=tool_calls,
             prompt_cache=PromptCacheUsage(
-                cached_tokens=cache_token_count(body, ["usageMetadata", "cachedContentTokenCount"])
+                cached_tokens=token_count(body, ["usageMetadata", "cachedContentTokenCount"]) or 0
             ),
+            unreported_usage=unreported(input_tokens, output_tokens),
         )
         return self.bill(model, completion)
 
@@ -234,12 +275,12 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         tool_config: ToolConfig | None = None,
         response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
-        """Stream normalized Gemini text chunks, then the final response."""
+        """Yield the finished Gemini response, so it is billed first, then its text."""
         response = await self._complete_once(
             model, messages, max_tokens, tool_config, response_format
         )
-        yield response.content
         yield response
+        yield response.content
 
     def supports_response_format(self, model: str, format_type: str) -> bool:
         """Return whether Gemini offers the format: both JSON modes, on every model."""
@@ -266,7 +307,14 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         cached = list_cached_rate(model, self._cached_costs.get(model), at)
         if cached is not None and model == "gemini-3.1-pro-preview" and input_tokens > 200_000:
             cached *= 2
-        return PromptCacheRates(input=list_rates(model, self._costs[model], at)[0], cached=cached)
+        input_cost = list_rates(model, self._costs[model], at)[0]
+        paid_writes = model in _GEMINI_4_MODELS and (at or utc_now()) >= _GEMINI_4_PAID_WRITES_FROM
+        return PromptCacheRates(
+            input=input_cost,
+            cached=cached,
+            write=input_cost * 1.25 if paid_writes else None,
+            writes_by_default=paid_writes,
+        )
 
     async def health_check(self) -> bool:
         """Return whether Google credentials are configured."""

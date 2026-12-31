@@ -617,18 +617,25 @@ def catalog_at(catalog: Mapping[str, ModelCandidate], at: datetime) -> dict[str,
 
     Returns:
         A new mapping: rows with a scheduled change in effect carry its rates;
-        every other row is the same object.
+        every other row is the same object. A row's cached-input rate changes
+        with them; a row without one keeps billing cached tokens as normal input.
     """
     priced: dict[str, ModelCandidate] = {}
     for model, candidate in catalog.items():
-        rates = scheduled_rates(model, at)
-        if rates is None:
+        change = scheduled_price(model, at)
+        if change is None:
             priced[model] = candidate
-        else:
-            input_rate, output_rate = rates
-            priced[model] = candidate.model_copy(
-                update={"input_cost_per_1k": input_rate, "output_cost_per_1k": output_rate}
-            )
+            continue
+        cached_rate = candidate.cached_input_cost_per_1k
+        priced[model] = candidate.model_copy(
+            update={
+                "input_cost_per_1k": change.input_cost_per_1k,
+                "output_cost_per_1k": change.output_cost_per_1k,
+                "cached_input_cost_per_1k": (
+                    None if cached_rate is None else change.cached_input_cost_per_1k
+                ),
+            }
+        )
     return priced
 
 

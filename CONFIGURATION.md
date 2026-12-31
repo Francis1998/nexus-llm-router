@@ -1166,8 +1166,9 @@ Provider limits that affect routing and spend:
   output above 272,000 input tokens, and Claude Haiku 5.5 at $0.50 / $2.50 per 1M
   above 100,000 prompt tokens. Budget guardrails and recorded spend use these
   rates.
-- Estimates before a request use standard input and output rates only. The recorded
-  cost also uses the provider's cached-input and cache-write rates
+- Estimates before a request use standard input and output rates, plus the
+  cache-write price where the provider stores prompts on its own. The recorded cost
+  uses the provider's cached-input and cache-write rates
   ([prompt-cache prices](#prompt-cache-prices)). Batch (half price for GPT-6.2;
   $1.50 / $7.50 for Neon and $0.75 / $3.75 for Helium, also their Flex prices) and
   the Priority tier ($5.40 / $27 for Neon, $2.70 / $13.50 for Helium) are not modeled.
@@ -1261,7 +1262,8 @@ vendor pages on 2026-12-31:
 GPT-6 input, cached, and write prices double above 272,000 input tokens. A model
 without a documented cached rate bills the full input price. For a model billed at
 its catalog prices, set `ModelCandidate.cached_input_cost_per_1k` (USD per 1,000
-tokens; optional). Estimates before a request assume no cache hit. The
+tokens; optional). Estimates before a request assume no cache hit, and include the
+write price where the provider stores prompts on its own. The
 [prompt-cache billing guide](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md) has the
 longer-lived write prices, a worked example, and the limits, including Google's paid
 Gemini 4 cache writes from 2027-01-12.

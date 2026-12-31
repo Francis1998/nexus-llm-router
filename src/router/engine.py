@@ -21,7 +21,7 @@ from observability.metrics import (
     router_latency_seconds,
     router_requests_total,
 )
-from router.analyzer import RequestAnalyzer
+from router.analyzer import RequestAnalyzer, estimate_prompt_tokens
 from router.audit import AuditLog
 from router.capability_catalog import ModelCapabilityCatalog
 from router.config import (
@@ -50,6 +50,7 @@ from router.embeddings import (
 from router.fallback_scoreboard import ProviderFallbackScoreboard
 from router.feedback import FeedbackStore
 from router.model_ids import resolve_catalog_model
+from router.prompt_cache import PromptCacheUsage
 from router.schemas import (
     TOOL_CAPABILITY,
     AuditRecord,
@@ -60,6 +61,7 @@ from router.schemas import (
     RouterResponse,
     RoutingDecision,
     RoutingStrategyName,
+    TaskSignals,
 )
 from router.state import RequestState, RoutingStateMachine
 from router.strategies import (
@@ -702,8 +704,8 @@ class NexusRouter:
             # degrade unrelated traffic.
             try:
                 self._assert_priced(model_name)
-                estimated_cost = candidate.estimate_cost(
-                    signals.prompt_tokens_estimate, request.max_tokens
+                estimated_cost = self._estimated_cost(
+                    model_name, candidate, signals, request, priced_at
                 )
                 self._budget_guardrail.assert_can_spend(request.user_id, estimated_cost)
                 self._assert_key_budget(request, model_name, estimated_cost)
@@ -800,7 +802,11 @@ class NexusRouter:
                     return self._respond(
                         request=request,
                         provider_response=self._apply_list_price(
-                            model_name, provider_response, candidate, adapter, priced_at
+                            model_name,
+                            self._with_estimated_usage(request, provider_response, signals),
+                            candidate,
+                            adapter,
+                            priced_at,
                         ),
                         strategy=strategy,
                         rationale=self._rationale(base_rationale, model_name, attempt_index),
@@ -827,8 +833,9 @@ class NexusRouter:
         Args:
             request: Router request.
             on_complete: Optional callback receiving the final ``RouterResponse``
-                (usage, cost, latency, rationale) once the stream finished
-                successfully, so callers can report it after the last chunk.
+                (usage, cost, latency, rationale) once the provider's answer is
+                complete and recorded: before the first chunk when the adapter
+                holds the whole answer, otherwise after the last one.
 
         Yields:
             Pairs of ``(model_name, text_chunk)`` from the selected provider.
@@ -880,8 +887,8 @@ class NexusRouter:
 
             try:
                 self._assert_priced(model_name)
-                estimated_cost = candidate.estimate_cost(
-                    signals.prompt_tokens_estimate, request.max_tokens
+                estimated_cost = self._estimated_cost(
+                    model_name, candidate, signals, request, priced_at
                 )
                 self._budget_guardrail.assert_can_spend(request.user_id, estimated_cost)
                 self._assert_key_budget(request, model_name, estimated_cost)
@@ -914,6 +921,7 @@ class NexusRouter:
                 self._inflight_stats.begin(candidate.provider)
                 self._inflight_stats.begin_for_tenant(tenant_key, candidate.provider)
                 assembled = ""
+                withheld: list[str] = []
                 reported: ProviderResponse | None = None
                 try:
                     stream = adapter.stream(
@@ -927,6 +935,10 @@ class NexusRouter:
                             reported = chunk
                             continue
                         assembled += chunk
+                        if reported is not None and not output_started:
+                            # The adapter holds the whole answer: bill it before sending it.
+                            withheld.append(chunk)
+                            continue
                         output_started = output_started or bool(chunk)
                         yield model_name, chunk
                 finally:
@@ -938,15 +950,13 @@ class NexusRouter:
                         update={"content": assembled, "model": model_name}
                     )
                 else:
-                    output_tokens = max(1, len(assembled) // 4)
                     provider_response = ProviderResponse(
                         content=assembled,
                         model=model_name,
-                        input_tokens=signals.prompt_tokens_estimate,
-                        output_tokens=output_tokens,
-                        cost_usd=adapter.estimate_cost(
-                            model_name, signals.prompt_tokens_estimate, output_tokens
-                        ),
+                        input_tokens=0,
+                        output_tokens=0,
+                        cost_usd=0.0,
+                        unreported_usage=frozenset({"input", "output"}),
                     )
             except Exception as exception:
                 rejection = self._client_rejection(
@@ -1010,7 +1020,11 @@ class NexusRouter:
                     router_response = self._respond(
                         request=request,
                         provider_response=self._apply_list_price(
-                            model_name, provider_response, candidate, adapter, priced_at
+                            model_name,
+                            self._with_estimated_usage(request, provider_response, signals),
+                            candidate,
+                            adapter,
+                            priced_at,
                         ),
                         strategy=strategy,
                         rationale=self._rationale(base_rationale, model_name, attempt_index),
@@ -1025,6 +1039,8 @@ class NexusRouter:
                     raise self._recording_failure(request, candidate.provider, error) from error
                 if on_complete is not None:
                     on_complete(router_response)
+                for text in withheld:
+                    yield model_name, text
                 return
 
         raise self._request_failure(request, attempt_errors)
@@ -1355,9 +1371,60 @@ class NexusRouter:
                 candidate.estimate_cost(input_tokens, provider_response.output_tokens),
                 candidate.prompt_cache_rates(input_tokens),
             )
-        if has_scheduled_price(model_name):
+        if has_scheduled_price(model_name) or provider_response.unreported_usage:
             return adapter.bill(model_name, provider_response, at=priced_at)
         return provider_response
+
+    def _estimated_cost(
+        self,
+        model_name: str,
+        candidate: ModelCandidate,
+        signals: TaskSignals,
+        request: RouterRequest,
+        priced_at: datetime,
+    ) -> float:
+        """Return what the request may cost on this model, for the budget checks.
+
+        It assumes no prompt-cache hit. Where the provider stores prompts on its
+        own and charges extra for that, it assumes the whole prompt is stored.
+        """
+        prompt_tokens = signals.prompt_tokens_estimate
+        cost_usd = candidate.estimate_cost(prompt_tokens, request.max_tokens)
+        adapter = dict(self._adapter_registry.items()).get(candidate.provider)
+        if adapter is None or model_name in self._catalog_priced_models:
+            return cost_usd
+        rates = adapter.prompt_cache_rates(model_name, prompt_tokens, at=priced_at)
+        return cost_usd if rates is None else cost_usd + rates.write_premium(prompt_tokens)
+
+    def _with_estimated_usage(
+        self, request: RouterRequest, provider_response: ProviderResponse, signals: TaskSignals
+    ) -> ProviderResponse:
+        """Replace token counts the provider did not report with the router's estimates.
+
+        An estimated prompt is billed without a prompt-cache discount, and never
+        counts fewer tokens than the provider did report.
+        """
+        missing = provider_response.unreported_usage
+        if not missing:
+            return provider_response
+        self._logger.warning(
+            "provider_usage_estimated",
+            request_id=request.request_id,
+            model=provider_response.model,
+            unreported=sorted(missing),
+        )
+        updates: dict[str, object] = {}
+        if "input" in missing:
+            updates["input_tokens"] = max(
+                provider_response.input_tokens, signals.prompt_tokens_estimate
+            )
+            updates["prompt_cache"] = PromptCacheUsage()
+        if "output" in missing:
+            answer = [provider_response.content, provider_response.refusal or ""]
+            for call in provider_response.tool_calls:
+                answer += (call.function.name, call.function.arguments)
+            updates["output_tokens"] = estimate_prompt_tokens("".join(answer))
+        return provider_response.model_copy(update=updates)
 
     @staticmethod
     def _routing_failure(attempt_errors: Sequence[Exception]) -> RoutingFailedError:
@@ -1509,6 +1576,7 @@ class NexusRouter:
             prompt_cache_savings_usd=(
                 provider_response.prompt_cache_savings_usd if used_cache else None
             ),
+            usage_estimated=True if provider_response.unreported_usage else None,
         )
         self._append_audit(audit_record)
         self._register_for_feedback(audit_record)

@@ -858,8 +858,8 @@ async def stream_message_events(
     Args:
         message_id: ``msg_`` identifier.
         model: Requested model, reported only if routing never named one.
-        input_tokens: Router prompt estimate for ``message_start``; the final
-            ``message_delta`` carries the provider-reported count.
+        input_tokens: Router prompt estimate for ``message_start`` when the
+            provider has not reported its count yet; ``message_delta`` carries it.
         first_chunk: First non-empty ``(model, text)`` pair, an empty-text pair
             when the stream finished without text, or ``None``.
         chunks: Remaining router stream; drained fully even after a stop
@@ -870,14 +870,16 @@ async def stream_message_events(
     Yields:
         ``event:``/``data:`` SSE frames.
     """
+    usage = AnthropicUsage(input_tokens=input_tokens, output_tokens=0)
     if completed:
+        # The router already has the provider's counts for an answer it received whole.
         model = completed[-1].model_used
+        usage = AnthropicUsage.from_router_response(completed[-1])
+        usage.output_tokens = 0
     elif first_chunk is not None:
         model = first_chunk[0]
     stopper = StopSequenceFilter(stop_sequences)
-    start = AnthropicMessage(
-        id=message_id, model=model, usage=AnthropicUsage(input_tokens=input_tokens, output_tokens=0)
-    )
+    start = AnthropicMessage(id=message_id, model=model, usage=usage)
     try:
         message = start.model_dump(mode="json", exclude={"nexus"})
         yield _sse("message_start", {"type": "message_start", "message": message})

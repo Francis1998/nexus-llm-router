@@ -5,10 +5,12 @@ from typing import cast
 
 import httpx
 
-from router.prompt_cache import MAX_TOKEN_COUNT, PromptCacheUsage
-from router.schemas import FinishReason
+from router.prompt_cache import MAX_TOKEN_COUNT, PromptCacheUsage, write_split
+from router.schemas import FinishReason, UsageSide
 
 JsonObject = dict[str, object]
+# More digits than any real count, and far fewer than ``int`` refuses to parse.
+_MAX_COUNT_DIGITS = 18
 
 
 class UnreadableResponseError(ValueError):
@@ -137,24 +139,66 @@ def nested_int(payload: JsonObject, path: list[str], default: int = 0) -> int:
         return int(value)
     # Some OpenAI-compatible gateways serialize usage counts as strings
     # (for example ``"12"``); a whitespace-trimmed non-negative integer string
-    # is a valid count and must not be dropped to the default.
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    # is a valid count and must not be dropped to the default. ``isdigit`` alone
+    # also accepts characters such as "²", which ``int`` refuses.
+    if isinstance(value, str):
+        digits = value.strip()
+        if digits.isascii() and digits.isdigit() and len(digits) <= _MAX_COUNT_DIGITS:
+            return int(digits)
     return default
 
 
-def cache_token_count(payload: JsonObject, path: list[str]) -> int:
-    """Read a prompt-cache token count, or 0 when it is missing or cannot be a count.
+def token_count(payload: JsonObject, path: list[str]) -> int | None:
+    """Read a reported token count; ``None`` when it is missing or cannot be a count.
+
+    Unlike :func:`nested_int`, this tells a missing count from a reported zero.
 
     Args:
         payload: Source JSON object.
         path: Nested object path.
 
     Returns:
-        The count; 0 for null, boolean, fractional, negative, and absurdly large values.
+        The count; ``None`` for null, boolean, fractional, negative, and implausibly
+        large values. It never raises, whatever the provider sent.
     """
-    value = nested_int(payload, path)
-    return value if 0 < value <= MAX_TOKEN_COUNT else 0
+    value = nested_int(payload, path, default=-1)
+    return value if 0 <= value <= MAX_TOKEN_COUNT else None
+
+
+def reported_usage(
+    body: JsonObject, input_field: str, output_field: str
+) -> tuple[int, int, frozenset[UsageSide]]:
+    """Read input and output tokens from an OpenAI-shaped ``usage`` object.
+
+    A missing side is worked out from ``total_tokens`` when the other side is known.
+
+    Args:
+        body: Provider response body.
+        input_field: Name of the input count.
+        output_field: Name of the output count.
+
+    Returns:
+        ``(input tokens, output tokens, sides not reported)``; a side that was not
+        reported is 0 and the router estimates it.
+    """
+    input_tokens = token_count(body, ["usage", input_field])
+    output_tokens = token_count(body, ["usage", output_field])
+    total = token_count(body, ["usage", "total_tokens"])
+    if total is not None:
+        if input_tokens is None and output_tokens is not None and total > output_tokens:
+            input_tokens = total - output_tokens
+        elif output_tokens is None and input_tokens is not None and total >= input_tokens:
+            output_tokens = total - input_tokens
+    return input_tokens or 0, output_tokens or 0, unreported(input_tokens, output_tokens)
+
+
+def unreported(input_tokens: int | None, output_tokens: int | None) -> frozenset[UsageSide]:
+    """Return which sides of the usage are ``None``."""
+    sides: tuple[tuple[UsageSide, int | None], ...] = (
+        ("input", input_tokens),
+        ("output", output_tokens),
+    )
+    return frozenset(side for side, tokens in sides if tokens is None)
 
 
 def openai_prompt_cache(body: JsonObject, details: str) -> PromptCacheUsage:
@@ -166,12 +210,16 @@ def openai_prompt_cache(body: JsonObject, details: str) -> PromptCacheUsage:
             ``input_tokens_details`` (Responses API).
     """
     path = ["usage", details]
+    split = [*path, "cache_write_tokens_details"]
+    written, long_lived = write_split(
+        token_count(body, [*path, "cache_write_tokens"]),
+        token_count(body, [*split, "ttl_30m_tokens"]) or 0,
+        token_count(body, [*split, "ttl_12h_tokens"]) or 0,
+    )
     return PromptCacheUsage(
-        cached_tokens=cache_token_count(body, [*path, "cached_tokens"]),
-        write_tokens=cache_token_count(body, [*path, "cache_write_tokens"]),
-        long_write_tokens=cache_token_count(
-            body, [*path, "cache_write_tokens_details", "ttl_12h_tokens"]
-        ),
+        cached_tokens=token_count(body, [*path, "cached_tokens"]) or 0,
+        write_tokens=written,
+        long_write_tokens=long_lived,
     )
 
 

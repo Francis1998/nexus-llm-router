@@ -35,6 +35,8 @@ from router.schemas import (
     LongPromptPricing,
     ModelCandidate,
     ProviderResponse,
+    RouterRequest,
+    RoutingStrategyName,
     ToolConfig,
 )
 from safety.gateway_guards import GatewayGuardService
@@ -54,7 +56,7 @@ _TOOLS = ToolConfig.model_validate(
 )
 
 
-def _chat(prompt: int, output: int, **details: object) -> dict[str, Any]:
+def _chat(prompt: object, output: int, **details: object) -> dict[str, Any]:
     """Return a Chat Completions answer (OpenAI, Kimi)."""
     return {
         "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -88,7 +90,7 @@ def _claude(uncached: int, output: int, **cache: object) -> dict[str, Any]:
     }
 
 
-def _gemini(prompt: int, output: int, **usage: object) -> dict[str, Any]:
+def _gemini(prompt: object, output: int, **usage: object) -> dict[str, Any]:
     """Return a Gemini ``generateContent`` answer."""
     return {
         "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
@@ -592,3 +594,277 @@ def test_an_older_ledger_gains_the_columns_and_keeps_its_rows(tmp_path: Path) ->
     summary = SpendLedger(path).summary()
     assert (summary.total_cost_usd, summary.request_count) == (pytest.approx(0.75), 2)
     assert (summary.cached_tokens, summary.prompt_cache_savings_usd) == (8, pytest.approx(0.1))
+
+
+def _stream_request() -> RouterRequest:
+    return RouterRequest(
+        request_id="stream-1",
+        messages=[ChatMessage(content="Hi")],
+        strategy=RoutingStrategyName.FAILOVER_PRIORITY,
+        stream=True,
+    )
+
+
+async def test_a_client_that_stops_reading_is_still_charged(
+    gateway: Callable[..., _Gateway],
+) -> None:
+    """The built-in adapters hold the whole answer before the first chunk is sent."""
+    gw = gateway(OPUS, CLAUDE_CACHED)
+    counted = _cached_token_metric(OPUS)
+    chunks = gw.router.complete_stream(_stream_request())
+
+    assert (await anext(chunks))[1] == "ok"
+    await chunks.aclose()
+
+    spend = gw.spend()
+    assert (spend["request_count"], spend["total_cost_usd"]) == (
+        1,
+        pytest.approx(CLAUDE_CACHED_USD),
+    )
+    assert len(gw.audit()) == 1
+    assert _cached_token_metric(OPUS) - counted == 100_000
+
+
+async def test_a_stream_read_to_the_end_is_charged_once(gateway: Callable[..., _Gateway]) -> None:
+    gw = gateway(OPUS, CLAUDE_CACHED)
+    request = _stream_request()
+
+    text = [chunk async for _, chunk in gw.router.complete_stream(request)]
+
+    assert text == ["ok"]
+    assert gw.spend()["request_count"] == len(gw.audit()) == 1
+
+
+def test_message_start_carries_the_reported_prompt_usage(
+    gateway: Callable[..., _Gateway],
+) -> None:
+    """Clients that read input counts only from ``message_start`` get the real ones."""
+    gw = gateway(OPUS, CLAUDE_CACHED)
+
+    lines = gw.post("/v1/messages", stream=True).text.splitlines()
+
+    start = json.loads(next(line for line in lines if line.startswith("data: "))[6:])
+    assert start["message"]["usage"] == {
+        "input_tokens": 50,
+        "cache_creation_input_tokens": 2_000,
+        "cache_read_input_tokens": 100_000,
+        "output_tokens": 0,
+    }
+
+
+# About 10,000 prompt tokens by the router's estimate of four characters each.
+LONG_PROMPT = "word " * 8_000
+
+
+@pytest.mark.parametrize(
+    ("model", "body", "input_tokens", "cost_usd"),
+    [
+        # A negative count is no count: at least the 100,000 cached tokens, at $4.
+        pytest.param(
+            OPUS, _claude(-100_000, 0, cache_read_input_tokens=100_000), 100_000, 0.4, id="negative"
+        ),
+        # More than the context window: the 10,000-token estimate at $4, plus 400*$20.
+        pytest.param(
+            OPUS, _claude(50, 400, cache_creation_input_tokens=1_500_000), 10_000, 0.048, id="write"
+        ),
+        pytest.param(OPUS, _claude(1_500_000, 400), 10_000, 0.048, id="uncached"),
+        # Each count fits the window, their sum does not: the reported 600,000 at $4.
+        pytest.param(
+            OPUS, _claude(600_000, 0, cache_read_input_tokens=600_000), 600_000, 2.4, id="sum"
+        ),
+        # No usable total either: the estimate at $2, plus 500*$10.
+        pytest.param(
+            "gpt-6.2-sol", _chat(None, 500, cached_tokens=8_192), 10_000, 0.025, id="null"
+        ),
+        pytest.param("kimi-k3.1-pro", _chat("many", 500), 10_000, 0.025, id="text"),
+        # The estimate at $3, plus 100*$15.
+        pytest.param("gemini-4-neon", _gemini(None, 100), 10_000, 0.0315, id="gemini"),
+    ],
+)
+def test_an_unusable_input_count_is_estimated_and_marked(
+    gateway: Callable[..., _Gateway],
+    model: str,
+    body: dict[str, Any],
+    input_tokens: int,
+    cost_usd: float,
+) -> None:
+    gw = gateway(model, body)
+
+    usage = gw.post("/v1/chat/completions", messages=[_user(LONG_PROMPT)]).json()["usage"]
+
+    assert usage["prompt_tokens"] == input_tokens
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+    assert gw.spend()["total_cost_usd"] == pytest.approx(cost_usd)
+    assert gw.audit()[0]["usage_estimated"] is True
+
+
+def test_a_missing_output_count_is_estimated_from_the_answer(
+    gateway: Callable[..., _Gateway],
+) -> None:
+    body = _claude(1_000, 0)
+    body["usage"]["output_tokens"] = None
+    body["content"] = [{"type": "text", "text": "word" * 100}]
+    gw = gateway(OPUS, body)
+
+    usage = gw.post("/v1/chat/completions").json()["usage"]
+
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (1_000, 100)
+    assert gw.spend()["total_cost_usd"] == pytest.approx(0.006)  # 1,000*$4 + 100*$20
+
+
+@pytest.mark.parametrize(
+    ("model", "body", "total_field"),
+    [
+        ("gpt-6.2-sol", _chat(None, 0, cached_tokens=8_192), "total_tokens"),
+        ("gemini-4-neon", _gemini(None, 0, cachedContentTokenCount=8_192), "totalTokenCount"),
+    ],
+    ids=["openai", "google"],
+)
+def test_a_missing_input_count_is_recovered_from_the_total(
+    gateway: Callable[..., _Gateway], model: str, body: dict[str, Any], total_field: str
+) -> None:
+    usage_key = "usage" if "usage" in body else "usageMetadata"
+    gw = gateway(model, {**body, usage_key: {**body[usage_key], total_field: 10_000}})
+
+    usage = gw.post("/v1/chat/completions").json()["usage"]
+
+    assert usage["prompt_tokens"] == 10_000
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 8_192
+    assert "usage_estimated" not in gw.audit()[0]
+
+
+def test_a_reported_zero_is_not_an_estimate(gateway: Callable[..., _Gateway]) -> None:
+    gw = gateway("gpt-6.2-sol", _chat(0, 0))
+
+    gw.post("/v1/chat/completions")
+
+    assert gw.spend()["total_cost_usd"] == 0
+    assert "usage_estimated" not in gw.audit()[0]
+
+
+@pytest.mark.parametrize(
+    "junk", ["\u00b2", "9" * 4_400, "\u0661"], ids=["squared", "long", "arabic"]
+)
+def test_malformed_digits_never_cause_a_second_paid_call(
+    gateway: Callable[..., _Gateway], junk: str
+) -> None:
+    gw = gateway("gpt-6.2-sol", _chat(12_000, 500, cached_tokens=junk))
+
+    answer = gw.post("/v1/chat/completions").json()
+
+    assert answer["model"] == "gpt-6.2-sol"
+    assert gw.spend()["total_cost_usd"] == pytest.approx(0.029)  # 12,000*$2 + 500*$10
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("model", "at", "cap_usd", "status"),
+    [
+        # 10,000*$2 + 100*$10 = $0.021, or $0.026 when OpenAI stores the prompt at $2.50.
+        pytest.param("gpt-6.2-sol", datetime(2026, 12, 31, tzinfo=UTC), 0.022, 402, id="openai"),
+        pytest.param("gpt-6.2-sol", datetime(2026, 12, 31, tzinfo=UTC), 0.027, 200, id="fits"),
+        # 10,000*$3 + 100*$15 = $0.0315, or $0.039 once Google charges $3.75 for storing it.
+        pytest.param("gemini-4-neon", datetime(2027, 1, 11, tzinfo=UTC), 0.035, 200, id="free"),
+        pytest.param("gemini-4-neon", datetime(2027, 1, 12, tzinfo=UTC), 0.035, 402, id="paid"),
+        # Claude stores nothing unless asked: 10,000*$4 + 100*$20 = $0.042.
+        pytest.param(OPUS, datetime(2026, 12, 31, tzinfo=UTC), 0.043, 200, id="claude"),
+    ],
+)
+def test_the_budget_check_includes_automatic_cache_writes(
+    gateway: Callable[..., _Gateway],
+    model: str,
+    at: datetime,
+    cap_usd: float,
+    status: int,
+    stream: bool,
+) -> None:
+    body = {OPUS: _claude(1, 1), "gemini-4-neon": _gemini(1, 1)}.get(model, _chat(1, 1))
+    gw = gateway(model, body, budget_cap_usd=cap_usd, at=at)
+
+    response = gw.client.post(
+        "/v1/messages",
+        json={
+            "model": "auto",
+            "messages": [_user(LONG_PROMPT)],
+            "max_tokens": 100,
+            "stream": stream,
+        },
+        headers={"X-Router-Strategy": "failover-priority"},
+    )
+
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "body", "cost_usd"),
+    [
+        # 1,000*$2 + 4,000*$0.10 + 7,000*$2.50 + 500*$10
+        pytest.param(
+            "openai",
+            "gpt-6.2-sol",
+            _chat(
+                12_000,
+                500,
+                cached_tokens=4_000,
+                cache_write_tokens=7_000,
+                cache_write_tokens_details={"ttl_30m_tokens": 0, "ttl_12h_tokens": 13_000},
+            ),
+            0.0249,
+            id="openai",
+        ),
+        # 1,000*$4 + 2,000*$5
+        pytest.param(
+            "anthropic",
+            OPUS,
+            _claude(
+                1_000,
+                0,
+                cache_creation_input_tokens=2_000,
+                cache_creation={"ephemeral_1h_input_tokens": 9_000},
+            ),
+            0.014,
+            id="anthropic",
+        ),
+        # An explicit total of zero wins over the split: 1,000*$4
+        pytest.param(
+            "anthropic",
+            OPUS,
+            _claude(
+                1_000,
+                0,
+                cache_creation_input_tokens=0,
+                cache_creation={"ephemeral_5m_input_tokens": 500},
+            ),
+            0.004,
+            id="explicit-zero",
+        ),
+    ],
+)
+def test_a_split_that_contradicts_the_total_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    body: dict[str, Any],
+    cost_usd: float,
+) -> None:
+    result = _complete(monkeypatch, provider, model, body)
+
+    assert result.cost_usd == pytest.approx(cost_usd)
+
+
+def test_a_catalog_priced_row_follows_the_dated_cached_rate(
+    gateway: Callable[..., _Gateway],
+) -> None:
+    """The row bills 20,000*$1.50 + 80,000*$0.15 + 20,000*$7.50 from 2027-01-01."""
+    row = _custom_row(
+        model="gemini-3.8-flash",
+        input_cost_per_1k=0.00075,
+        output_cost_per_1k=0.00375,
+        cached_input_cost_per_1k=0.000075,
+    )
+    body = _chat(100_000, 20_000, cached_tokens=80_000)
+    gw = gateway(row.model, body, row=row, at=datetime(2027, 1, 1, tzinfo=UTC))
+
+    gw.post("/v1/chat/completions")
+
+    assert gw.spend()["total_cost_usd"] == pytest.approx(0.192)

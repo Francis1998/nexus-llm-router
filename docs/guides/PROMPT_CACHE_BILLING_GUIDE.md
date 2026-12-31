@@ -97,9 +97,14 @@ more than reads have saved. The `tenant`, `provider`, and `model` filters apply 
 - **Existing ledgers** gain three columns the first time the new version opens them.
   Older rows count as zero, and an older version can still write to the file.
 
-Budget checks before a request still assume that nothing is cached, because a hit is
-never guaranteed. A request can therefore be refused near the limit even though a
-cache hit would have fitted. Only the recorded cost afterwards is lower.
+Budget checks before a request assume the dearer outcome: no cached tokens, and the
+whole prompt stored where the provider does that on its own and charges extra for it
+(GPT-6, and Gemini 4 from 2027-01-12). A request can therefore be refused near the
+limit even though a cache hit would have fitted. The recorded cost afterwards uses the
+reported counts.
+
+A streamed answer is recorded before its text is sent, so a client that disconnects
+is still charged for what the provider charged.
 
 ## Prices
 
@@ -181,10 +186,17 @@ Adapters that do none of this keep working and bill the full rate.
 Anthropic's `input_tokens` leaves the cached and written tokens out. Nexus used to
 read only that field, so it lost them; now it adds them back.
 
-A count that is missing, null, negative, fractional, a boolean, or larger than the
-prompt is ignored, and those tokens are billed at the full input price. If cached and
-written tokens together exceed the prompt, only the written ones are believed. A
-request never costs less than a fully cached prompt.
+A cached or written count that is missing, null, negative, fractional, a boolean, or
+larger than the prompt is ignored, and those tokens are billed at the full input
+price. If cached and written tokens together exceed the prompt, only the written ones
+are believed. If the split by lifetime does not add up to the written total, all writes
+bill at the default rate. A request never costs less than a fully cached prompt.
+
+If the prompt count itself is missing or impossible, nexus works it out from the
+provider's total. Without a usable total it uses its own estimate (about four
+characters per token) at the full input price. For Claude, whose prompt is the sum of
+three counts, one impossible count or a sum above the context window has the same
+effect. The audit line of an estimated request has `"usage_estimated": true`.
 
 ## Limits
 
@@ -201,6 +213,9 @@ request never costs less than a fully cached prompt.
   is not sent.
 - **Standard tier only.** Batch, Flex, Fast, and Priority prices, regional surcharges,
   and Google's hourly storage fee for explicit caches are not modeled.
+- **`savings_usd` is not reliable for four older models.** The input prices nexus has
+  for `gpt-5.5`, `gpt-4.1-mini`, `claude-haiku-4-5`, and `gemini-3.1-pro-preview` differ
+  from the vendor pages, and the saving is measured against them.
 - **`GET /v1/models` does not list cached prices.**
 - **Custom adapters that stream without a final usage report** are billed from
   estimates at the full rate.

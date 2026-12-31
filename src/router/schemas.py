@@ -559,6 +559,9 @@ FinishReason = Literal["stop", "length", "tool_calls"]
 when the model stopped to call tools, otherwise ``stop``."""
 
 
+UsageSide = Literal["input", "output"]
+
+
 class ProviderResponse(BaseModel):
     """Provider-normalized completion response.
 
@@ -569,6 +572,8 @@ class ProviderResponse(BaseModel):
     tokens in ``prompt_cache`` (Anthropic reports those separately).
     ``prompt_cache_savings_usd`` is how much less ``cost_usd`` is than the same
     request without the provider's prompt cache; negative after a cache write.
+    ``unreported_usage`` names the token counts the provider did not report; the
+    router replaces them with its own estimates.
     """
 
     content: str
@@ -581,6 +586,7 @@ class ProviderResponse(BaseModel):
     refusal: str | None = None
     prompt_cache: PromptCacheUsage = Field(default_factory=PromptCacheUsage)
     prompt_cache_savings_usd: float = 0.0
+    unreported_usage: frozenset[UsageSide] = frozenset()
 
     def billed(self, full_cost_usd: float, rates: PromptCacheRates | None) -> "ProviderResponse":
         """Return the response priced at ``full_cost_usd`` less the prompt-cache savings.
@@ -633,6 +639,8 @@ class AuditRecord(BaseModel):
     ``tool_call_names`` the functions the model called; tool arguments and
     tool results are never recorded. ``cached_tokens``, ``cache_write_tokens`` and
     ``prompt_cache_savings_usd`` are present when the provider's prompt cache was used.
+    ``usage_estimated`` is present, and true, when the provider reported no usable
+    token count, so the tokens and cost are estimates.
     """
 
     request_id: str
@@ -656,10 +664,11 @@ class AuditRecord(BaseModel):
     cached_tokens: int | None = None
     cache_write_tokens: int | None = None
     prompt_cache_savings_usd: float | None = None
+    usage_estimated: Literal[True] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_tool_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Keep audit lines unchanged by dropping unset tool, prompt and prompt-cache fields."""
+        """Keep audit lines unchanged by dropping unset tool, prompt and usage fields."""
         data: dict[str, Any] = handler(self)
         for key in (
             "tool_count",
@@ -670,6 +679,7 @@ class AuditRecord(BaseModel):
             "cached_tokens",
             "cache_write_tokens",
             "prompt_cache_savings_usd",
+            "usage_estimated",
         ):
             if data.get(key) is None:
                 data.pop(key, None)

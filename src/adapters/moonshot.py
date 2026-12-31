@@ -9,9 +9,9 @@ from adapters.base import BaseProviderAdapter, ProviderError
 from adapters.http_utils import (
     json_object,
     message_text,
-    nested_int,
     openai_prompt_cache,
     refusal_text,
+    reported_usage,
 )
 from adapters.tool_calls import (
     openai_chat_messages,
@@ -109,8 +109,9 @@ class MoonshotAdapter(BaseProviderAdapter):
                 refusal = refusal_text(choices[0].get("message"))
             stop_reason = choices[0].get("finish_reason")
             tool_calls = parse_openai_tool_calls(choices[0].get("message"))
-        input_tokens = nested_int(body, ["usage", "prompt_tokens"])
-        output_tokens = nested_int(body, ["usage", "completion_tokens"])
+        input_tokens, output_tokens, unreported = reported_usage(
+            body, "prompt_tokens", "completion_tokens"
+        )
         completion = ProviderResponse(
             content="" if refusal else content,
             refusal=refusal,
@@ -121,6 +122,7 @@ class MoonshotAdapter(BaseProviderAdapter):
             finish_reason=tool_finish_reason(stop_reason, {"length"}, tool_calls),
             tool_calls=tool_calls,
             prompt_cache=openai_prompt_cache(body, "prompt_tokens_details"),
+            unreported_usage=unreported,
         )
         return self.bill(model, completion)
 
@@ -132,12 +134,12 @@ class MoonshotAdapter(BaseProviderAdapter):
         tool_config: ToolConfig | None = None,
         response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
-        """Stream normalized Moonshot text chunks, then the final response."""
+        """Yield the finished Moonshot response, so it is billed first, then its text."""
         response = await self._complete_once(
             model, messages, max_tokens, tool_config, response_format
         )
-        yield response.content
         yield response
+        yield response.content
 
     def supports_response_format(self, model: str, format_type: str) -> bool:
         """Return whether Kimi offers the format: both JSON modes, on every model."""
