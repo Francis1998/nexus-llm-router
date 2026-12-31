@@ -76,15 +76,15 @@ def test_pii_scrubber_redacts_email_and_phone() -> None:
 def test_pii_scrubber_time_does_not_grow_with_the_square_of_the_text(
     prefix: str, unit: str
 ) -> None:
-    """A long run without an address must not stall the gateway (40,000 characters took 6 s)."""
+    """A long run without an address must not stall the gateway for seconds."""
     scrubber = PiiScrubber(enabled=True)
-    text = prefix + unit * (200_000 // len(unit))
+    text = prefix + unit * (40_000 // len(unit))
 
     started = time.perf_counter()
     assert scrubber.scrub_text(text) == text
 
-    # About 5 ms here; the quadratic search needed minutes for this length.
-    assert time.perf_counter() - started < 5
+    # About 1 ms here; the quadratic search needed 5 to 7 seconds.
+    assert time.perf_counter() - started < 1
 
 
 def test_pii_scrubber_finds_exactly_the_addresses_of_the_email_pattern() -> None:
