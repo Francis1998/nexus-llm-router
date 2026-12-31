@@ -192,6 +192,8 @@ class RouterSettings(BaseSettings):
     spend_ledger_path: str = "migrations/spend-ledger.sqlite3"
     response_cache_enabled: bool = True
     response_cache_ttl_seconds: Annotated[float, Field(ge=0.0)] = 300.0
+    # JSON file of content rules for live traffic; unset means no rule runs.
+    guardrails_file: str | None = None
     idempotency_path: str = "migrations/idempotency.sqlite3"
     idempotency_ttl_seconds: Annotated[float, Field(gt=0.0)] = 86_400.0
     idempotency_lease_seconds: Annotated[float, Field(gt=0.0)] = 300.0

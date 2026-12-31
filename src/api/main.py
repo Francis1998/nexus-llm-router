@@ -42,6 +42,7 @@ from api.errors import (
     routing_error,
 )
 from api.feedback import FEEDBACK_PATH, FEEDBACK_SUMMARY_PATH
+from api.guardrails import RequestGuard, input_segments
 from api.image_input import content_part_error, image_limit_error, without_media
 from api.keys import (
     KEY_INFO_PATH,
@@ -141,6 +142,7 @@ from safety.alert_webhooks import WebhookConfig, parse_webhook_secret
 from safety.budget import BudgetExceededError
 from safety.budget_alerts import BudgetAlertService, BudgetAlertStore, WebhookDispatcher
 from safety.gateway_guards import GatewayGuardService
+from safety.guardrails import Guardrails, TextSegment, load_guardrails
 from safety.idempotency import (
     IdempotencyKeyInUseError,
     IdempotencyRecord,
@@ -167,6 +169,7 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     shutdown; undelivered alerts stay queued for the next start.
     """
     settings = get_settings()
+    get_guardrails()
     if settings.model_groups:
         get_router()  # Validate every group member against the active catalog before serving.
     if settings.auth_mode == "virtual_keys":
@@ -234,6 +237,17 @@ def get_router() -> NexusRouter:
     return NexusRouter(
         get_settings(), get_adapter_registry(), key_spend_listener=get_budget_alerts()
     )
+
+
+@lru_cache(maxsize=1)
+def get_guardrails() -> Guardrails | None:
+    """Return the operator's guardrail rules, or ``None`` while no rules file is set.
+
+    Returns:
+        The rules of ``NEXUS_GUARDRAILS_FILE``, read once per process.
+    """
+    path = get_settings().guardrails_file
+    return None if path is None else load_guardrails(path)
 
 
 @lru_cache(maxsize=1)
@@ -644,6 +658,18 @@ def _admit_caller(
     return caller
 
 
+def _request_guard(caller: _Caller, endpoint: str) -> RequestGuard:
+    """Return the guardrails for one admitted request, with the id it is routed under."""
+    return RequestGuard(
+        rules=get_guardrails(),
+        audit=lambda event: AuditLog(get_settings().audit_log_path).append_event(event),
+        endpoint=endpoint,
+        request_id=uuid4().hex,
+        api_key_id=caller.api_key_id,
+        tenant_id=caller.tenant_id,
+    )
+
+
 def _refuse_embedding_model(request: Request, model: str | None) -> None:
     """Raise a 400 when a chat endpoint is asked for an embedding model."""
     if model not in get_router().embedding_catalog:
@@ -1002,6 +1028,10 @@ async def chat_completions(
         )
     except GatewayError as exception:
         raise HTTPException(exception.status_code, detail=exception.message) from exception
+    guard = _request_guard(caller, _CHAT_COMPLETIONS_PATH)
+    guard.check_input(
+        lambda: input_segments(effective_messages, payload.tool_config(), payload.response_format)
+    )
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
     prompt_headers = _prompt_headers(rendered_prompt)
@@ -1023,14 +1053,16 @@ async def chat_completions(
             else:
                 existing = claim
         if existing is not None:
+            stored = json.loads(existing.response_json)
+            guard.check_output(lambda: stored)
             return JSONResponse(
-                content=json.loads(existing.response_json),
+                content=stored,
                 status_code=existing.status_code,
                 headers=prompt_headers,
             )
     try:
         router_request = RouterRequest(
-            request_id=uuid4().hex,
+            request_id=guard.request_id,
             messages=effective_messages,
             api_key_id=caller.api_key_id,
             key_limits=caller.key_limits,
@@ -1052,10 +1084,11 @@ async def chat_completions(
                 router_request.uses_tools
                 or router_request.response_format is not None
                 or router_request.images
+                or guard.blocks_output
             ):
-                stream_response = await _stream_buffered_completion(router_request)
+                stream_response = await _stream_buffered_completion(router_request, guard)
             else:
-                stream_response = _stream_chat_completion(router_request)
+                stream_response = _stream_chat_completion(router_request, guard)
             if prompt_headers:
                 stream_response.headers.update(prompt_headers)
             return stream_response
@@ -1071,6 +1104,8 @@ async def chat_completions(
         completion = ChatCompletionResponse.from_router_response(router_response)
         if reservation is not None:
             guards.complete_idempotency(reservation, completion.model_dump_json())
+        # Checked after it is stored: a retry of a blocked answer is not paid for again.
+        guard.check_output(lambda: completion)
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
@@ -1247,6 +1282,8 @@ async def _create_response(
     caller = _admit_caller(
         request, x_tenant_id, end_user, model=payload.model, strategy=strategy, metered=True
     )
+    guard = _request_guard(caller, RESPONSES_PATH)
+    guard.check_input(lambda: input_segments(messages))
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
     if idempotency_key and not payload.stream:
@@ -1254,13 +1291,14 @@ async def _create_response(
             guards, _idempotency_scope(idempotency_key, RESPONSES_PATH), caller
         )
         if isinstance(claim, IdempotencyRecord):
-            return JSONResponse(
-                content=json.loads(claim.response_json),
-                status_code=claim.status_code,
-            )
+            stored = json.loads(claim.response_json)
+            guard.check_output(lambda: stored)
+            return JSONResponse(content=stored, status_code=claim.status_code)
         reservation = claim
     try:
-        return await _route_response(payload, messages, caller, end_user, guards, reservation)
+        return await _route_response(
+            payload, messages, caller, end_user, guard, guards, reservation
+        )
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
@@ -1272,12 +1310,13 @@ async def _route_response(
     messages: list[ChatMessage],
     caller: _Caller,
     end_user: str | None,
+    guard: RequestGuard,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
 ) -> JSONResponse | StreamingResponse:
     """Route an admitted ``/v1/responses`` request and store its idempotent result."""
     router_request = RouterRequest(
-        request_id=uuid4().hex,
+        request_id=guard.request_id,
         messages=messages,
         api_key_id=caller.api_key_id,
         key_limits=caller.key_limits,
@@ -1296,7 +1335,7 @@ async def _route_response(
         model=payload.model or "nexus-routed",
     )
     if payload.stream:
-        return await _stream_response(router_request, draft)
+        return await _stream_response(router_request, draft, guard)
 
     router_response = await _complete_cached(
         router_request,
@@ -1306,6 +1345,8 @@ async def _route_response(
     body = complete_response(draft, router_response, f"msg_{uuid4().hex}").model_dump(mode="json")
     if reservation is not None:
         guards.complete_idempotency(reservation, json.dumps(body))
+    # Checked after it is stored: a retry of a blocked answer is not paid for again.
+    guard.check_output(lambda: body)
     return JSONResponse(content=body)
 
 
@@ -1362,6 +1403,9 @@ async def _create_embeddings(
         model=model.model,
         metered=not idempotency_key,
         embeddings=True,
+    )
+    _request_guard(caller, EMBEDDINGS_PATH).check_input(
+        lambda: [TextSegment("user", text) for text in texts]
     )
     # The provider charges for a call that has started, so a cancelled request must not
     # stop it: its spend is recorded and its answer stored for a repeat of the key.
@@ -1496,17 +1540,24 @@ class _RoutedStream:
     completed: list[RouterResponse]
 
 
-async def _start_stream(router_request: RouterRequest) -> _RoutedStream:
+async def _start_stream(
+    router_request: RouterRequest, on_answer: Callable[[RouterResponse], None]
+) -> _RoutedStream:
     """Start a routed stream and pull it until its first non-empty chunk.
 
     Routing failures before any output (rate limits, every provider failed)
     therefore surface as normal HTTP errors instead of a 200 event stream.
     ``completed`` receives the final ``RouterResponse`` (usage, cost, stop
-    reason) once the stream finished; spend is recorded by the router exactly
-    as for ``/v1/chat/completions`` streams.
+    reason) once the stream finished, just before ``on_answer`` is called with it;
+    spend is recorded by the router exactly as for ``/v1/chat/completions`` streams.
     """
     completed: list[RouterResponse] = []
-    chunks = get_router().complete_stream(router_request, on_complete=completed.append)
+
+    def finish(response: RouterResponse) -> None:
+        completed.append(response)
+        on_answer(response)
+
+    chunks = get_router().complete_stream(router_request, on_complete=finish)
     first_chunk: tuple[str, str] | None = None
     try:
         # Empty chunks are not output: keep pulling until text arrives or the
@@ -1520,11 +1571,51 @@ async def _start_stream(router_request: RouterRequest) -> _RoutedStream:
     return _RoutedStream(first_chunk=first_chunk, chunks=chunks, completed=completed)
 
 
+async def _whole_answer(router_request: RouterRequest) -> RouterResponse:
+    """Return the complete answer to a streamed request, before any of it is sent.
+
+    Tool, JSON-format, and image requests make one non-streaming provider call. Text is
+    still streamed from the provider, whose timeout then applies to each chunk
+    instead of the whole answer, and collected here.
+    """
+    try:
+        if (
+            router_request.uses_tools
+            or router_request.response_format is not None
+            or router_request.images
+        ):
+            return await get_router().complete(router_request)
+        completed: list[RouterResponse] = []
+        async for _ in get_router().complete_stream(router_request, on_complete=completed.append):
+            pass
+        if not completed:
+            raise RoutingFailedError("stream ended without a routed response")
+        return completed[-1]
+    except ROUTING_ERRORS as exception:
+        raise routing_error(exception) from exception
+
+
+async def _no_chunks() -> AsyncGenerator[tuple[str, str], None]:
+    """Yield nothing: the rest of a stream whose whole text was read beforehand."""
+    nothing: tuple[tuple[str, str], ...] = ()
+    for chunk in nothing:
+        yield chunk
+
+
 async def _stream_response(
-    router_request: RouterRequest, draft: ResponseObject
+    router_request: RouterRequest, draft: ResponseObject, guard: RequestGuard
 ) -> StreamingResponse:
     """Start a routed stream and render it as Responses API SSE events."""
-    stream = await _start_stream(router_request)
+
+    def check(response: RouterResponse) -> None:
+        guard.check_output(lambda: complete_response(draft, response, "msg"))
+
+    if guard.blocks_output:
+        answer = await _whole_answer(router_request)
+        check(answer)
+        stream = _RoutedStream((answer.model_used, answer.content), _no_chunks(), [answer])
+    else:
+        stream = await _start_stream(router_request, check)
     return StreamingResponse(
         stream_response_events(draft, stream.first_chunk, stream.chunks, stream.completed),
         media_type="text/event-stream",
@@ -1585,6 +1676,8 @@ async def _create_message(
     caller = _admit_caller(
         request, x_tenant_id, end_user, x_api_key=True, model=model, strategy=strategy, metered=True
     )
+    guard = _request_guard(caller, MESSAGES_PATH)
+    guard.check_input(lambda: input_segments(messages, tools))
     guards = get_gateway_guards()
     reservation: IdempotencyReservation | None = None
     if idempotency_key and not payload.stream:
@@ -1592,14 +1685,13 @@ async def _create_message(
             guards, _idempotency_scope(idempotency_key, MESSAGES_PATH), caller
         )
         if isinstance(claim, IdempotencyRecord):
-            return JSONResponse(
-                content=json.loads(claim.response_json),
-                status_code=claim.status_code,
-            )
+            stored = json.loads(claim.response_json)
+            guard.check_output(lambda: stored)
+            return JSONResponse(content=stored, status_code=claim.status_code)
         reservation = claim
     try:
         return await _route_message(
-            _RoutedMessage(payload, model, messages, tools), caller, guards, reservation
+            _RoutedMessage(payload, model, messages, tools), caller, guard, guards, reservation
         )
     except BaseException:
         if reservation is not None:
@@ -1644,13 +1736,14 @@ def _messages_model(requested: str) -> str:
 async def _route_message(
     routed: _RoutedMessage,
     caller: _Caller,
+    guard: RequestGuard,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
 ) -> JSONResponse | StreamingResponse:
     """Route an admitted ``/v1/messages`` request and store its idempotent result."""
     payload = routed.payload
     router_request = RouterRequest(
-        request_id=uuid4().hex,
+        request_id=guard.request_id,
         messages=routed.messages,
         api_key_id=caller.api_key_id,
         key_limits=caller.key_limits,
@@ -1665,10 +1758,15 @@ async def _route_message(
     )
     message_id = anthropic_messages.new_message_id()
     stop_sequences = payload.stop_sequences or []
-    if payload.stream and router_request.uses_tools:
-        return await _stream_tool_message(router_request, message_id, stop_sequences)
+    if payload.stream and (router_request.uses_tools or guard.blocks_output):
+        return await _stream_whole_message(router_request, message_id, stop_sequences, guard)
     if payload.stream:
-        stream = await _start_stream(router_request)
+        stream = await _start_stream(
+            router_request,
+            lambda response: guard.check_output(
+                lambda: anthropic_messages.complete_message(message_id, response, stop_sequences)
+            ),
+        )
         return StreamingResponse(
             anthropic_messages.stream_message_events(
                 message_id=message_id,
@@ -1693,24 +1791,27 @@ async def _route_message(
     body = message.model_dump(mode="json")
     if reservation is not None:
         guards.complete_idempotency(reservation, json.dumps(body))
+    # Checked after it is stored: a retry of a blocked answer is not paid for again.
+    guard.check_output(lambda: body)
     return JSONResponse(content=body)
 
 
-async def _stream_tool_message(
-    router_request: RouterRequest, message_id: str, stop_sequences: list[str]
+async def _stream_whole_message(
+    router_request: RouterRequest, message_id: str, stop_sequences: list[str], guard: RequestGuard
 ) -> StreamingResponse:
-    """Answer a streamed ``/v1/messages`` tool request from one non-streaming provider call.
+    """Answer a streamed ``/v1/messages`` request once its whole answer is known.
 
-    As for streamed tool calling on ``/v1/chat/completions``, the routed
-    completion is fetched in full (spend, audit, and fallbacks work exactly as
-    for non-streaming requests) and then sent as Anthropic's event sequence, so
-    routing errors are HTTP errors before any event, never a half-written stream.
+    Used for tool requests and when a guardrail may block the answer. As on
+    ``/v1/chat/completions``, the completion is fetched in full (spend, audit, and
+    fallbacks work as usual) and then sent as Anthropic's event sequence, so
+    routing errors and blocked answers are HTTP errors before any event, never a
+    half-written stream.
     """
-    try:
-        router_response = await get_router().complete(router_request)
-    except ROUTING_ERRORS as exception:
-        raise routing_error(exception) from exception
+    router_response = await _whole_answer(router_request)
     frames = anthropic_messages.tool_message_events(message_id, router_response, stop_sequences)
+    guard.check_output(
+        lambda: anthropic_messages.complete_message(message_id, router_response, stop_sequences)
+    )
     return StreamingResponse(iter(frames), media_type="text/event-stream")
 
 
@@ -1767,26 +1868,31 @@ def _chat_error(error: GatewayError) -> Exception:
     return HTTPException(error.status_code, detail=error.message)
 
 
-async def _stream_buffered_completion(router_request: RouterRequest) -> StreamingResponse:
-    """Answer a streamed tool, JSON-format, or image request from one provider call.
+async def _stream_buffered_completion(
+    router_request: RouterRequest, guard: RequestGuard
+) -> StreamingResponse:
+    """Answer a streamed chat request once its whole answer is known.
 
-    The routed completion is fetched in full (spend, audit, and fallbacks work
-    exactly as for non-streaming requests), then sent as OpenAI
-    ``chat.completion.chunk`` frames: the whole text (a complete JSON document
-    for a JSON format) in one delta, then any ``delta.tool_calls``. Routing errors
-    therefore surface as HTTP errors before any event is sent, never as a
-    half-written stream.
+    Used for tool, JSON-format, and image requests and when a guardrail may block the
+    answer. The completion is fetched in full (spend, audit, and fallbacks work as
+    usual), then sent as OpenAI ``chat.completion.chunk`` frames: the whole text (a
+    complete JSON document for a JSON format) in one delta, then any
+    ``delta.tool_calls``. Routing errors and blocked answers therefore surface as
+    HTTP errors before any event is sent, never as a half-written stream.
     """
     try:
-        router_response = await get_router().complete(router_request)
-    except ROUTING_ERRORS as exception:
-        raise _chat_error(routing_error(exception)) from exception
+        router_response = await _whole_answer(router_request)
+    except GatewayError as exception:
+        raise _chat_error(exception) from exception
+    guard.check_output(lambda: ChatCompletionResponse.from_router_response(router_response))
     return StreamingResponse(
         iter(tool_call_stream_frames(router_response)), media_type="text/event-stream"
     )
 
 
-def _stream_chat_completion(router_request: RouterRequest) -> StreamingResponse:
+def _stream_chat_completion(
+    router_request: RouterRequest, guard: RequestGuard
+) -> StreamingResponse:
     """Return an OpenAI-compatible SSE stream for a routed completion."""
 
     async def event_publisher() -> AsyncIterator[str]:
@@ -1794,9 +1900,14 @@ def _stream_chat_completion(router_request: RouterRequest) -> StreamingResponse:
         created = int(time())
         model_name = router_request.requested_model or "nexus-routed"
         completed: list[RouterResponse] = []
+
+        def finish(response: RouterResponse) -> None:
+            completed.append(response)
+            guard.check_output(lambda: ChatCompletionResponse.from_router_response(response))
+
         try:
             first = True
-            stream = get_router().complete_stream(router_request, on_complete=completed.append)
+            stream = get_router().complete_stream(router_request, on_complete=finish)
             async for model_name, chunk in stream:
                 delta: dict[str, str] = {"content": chunk}
                 if first:
