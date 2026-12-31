@@ -28,6 +28,9 @@ works without vector DBs or embedding API calls.
 4. On `set`, store the value with TTL (`ttl_seconds`, default `300`) and evict
    oldest entries when `max_entries` (default `256`) is exceeded.
 
+Requests with images or other media are never stored or answered, because similar text
+about another picture is another question (see the [image input guide](IMAGE_INPUT_GUIDE.md)).
+
 ## Configuration
 
 ```bash

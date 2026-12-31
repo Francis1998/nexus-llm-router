@@ -391,7 +391,18 @@ class PromptAdmin:
         return PromptDeletedResponse(id=prompt_id)
 
     def render(self, prompt_id: str, payload: PromptRenderRequest) -> PromptRenderResponse:
-        """Dry-run render a prompt version without dispatching to any provider."""
+        """Dry-run render a prompt version without dispatching to any provider.
+
+        The preview is text, so images in ``extra_messages`` are refused, not left out.
+        """
+        if any(message.images for message in payload.extra_messages or ()):
+            raise GatewayError(
+                400,
+                "Invalid value for 'extra_messages': the preview shows text only; send images "
+                "with prompt_id to /v1/chat/completions.",
+                code="unsupported_value",
+                param="extra_messages",
+            )
         try:
             rendered = self._registry.render(
                 prompt_id,

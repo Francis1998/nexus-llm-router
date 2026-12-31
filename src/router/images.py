@@ -22,7 +22,10 @@ MAX_IMAGES_PER_REQUEST = 20
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 """Decoded size of one image (Anthropic accepts 10 MB base64-encoded)."""
 MAX_REQUEST_IMAGE_BYTES = 12 * 1024 * 1024
-"""Decoded size of all images: 16 MiB as base64, below Gemini's 20 MB for a whole request."""
+"""Decoded size of all images: 16 MiB as base64."""
+MAX_IMAGE_REQUEST_BYTES = 19_000_000
+"""Base64 images plus text and tools. Gemini accepts 20 MB for a whole request with inline
+data; the difference is left for field names and escaping."""
 MAX_IMAGE_SIDE_PX = 8000
 """Anthropic's largest image side."""
 MAX_IMAGE_PATCHES = 30_000
@@ -40,8 +43,6 @@ _MAX_JPEG_SEGMENTS = 4096
 # Start-of-frame markers carry the size; C4, C8, and CC share the range but are not frames.
 _JPEG_FRAMES = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 _JPEG_STANDALONE = frozenset({0x01, *range(0xD0, 0xD9)})
-# A GIF graphic control extension, which precedes every frame of an animation.
-_GIF_FRAME_CONTROL = re.compile(rb"\x21\xf9\x04.{4}\x00[\x21\x2c]", re.DOTALL)
 
 
 class ContentPartError(ValueError):
@@ -272,10 +273,7 @@ def _is_animated(raw: bytes, mime_type: str) -> bool:
     """
     if mime_type == "image/webp":
         return raw[12:16] == b"VP8X" and bool(raw[20] & 0x02)
-    if mime_type != "image/gif":
-        return False
-    first = _GIF_FRAME_CONTROL.search(raw)
-    return first is not None and _GIF_FRAME_CONTROL.search(raw, first.end()) is not None
+    return mime_type == "image/gif" and len(_gif_frames(raw) or ()) > 1
 
 
 def _png_size(raw: bytes) -> tuple[int, int] | None:
@@ -285,9 +283,55 @@ def _png_size(raw: bytes) -> tuple[int, int] | None:
 
 
 def _gif_size(raw: bytes) -> tuple[int, int] | None:
-    if len(raw) < 13:
+    frames = _gif_frames(raw)
+    if not frames:
         return None
-    return int.from_bytes(raw[6:8], "little"), int.from_bytes(raw[8:10], "little")
+    # Decoders enlarge a canvas that is smaller than its frame.
+    width, height = int.from_bytes(raw[6:8], "little"), int.from_bytes(raw[8:10], "little")
+    return max(width, frames[0][0]), max(height, frames[0][1])
+
+
+def _gif_frames(raw: bytes) -> list[tuple[int, int]] | None:
+    """Return the right and bottom edge of the first two frames, or ``None`` if damaged.
+
+    Walks the block structure, because the extensions that time an animation are
+    optional. Data blocks hold up to 255 bytes; a file made of far smaller ones is
+    treated as damaged, which bounds the work.
+    """
+
+    def color_table(flags: int) -> int:
+        return 3 << (flags & 0x07) + 1 if flags & 0x80 else 0
+
+    frames: list[tuple[int, int]] = []
+    blocks_left = len(raw) // 64 + 1024
+    try:
+        position = 13 + color_table(raw[10])
+        while blocks_left > 0 and len(frames) < 2:
+            blocks_left -= 1
+            if position == len(raw) or raw[position] == 0x3B:
+                return frames
+            introducer = raw[position]
+            if introducer == 0x2C:
+                left, top, width, height = (
+                    int.from_bytes(raw[start : start + 2], "little")
+                    for start in range(position + 1, position + 9, 2)
+                )
+                position += 11 + color_table(raw[position + 9])
+                frames.append((left + width, top + height))
+            elif introducer == 0x21:
+                position += 2
+            elif introducer == 0x00:  # A stray terminator, which decoders skip.
+                position += 1
+                continue
+            else:
+                return None
+            while blocks_left > 0 and (size := raw[position]):
+                blocks_left -= 1
+                position += 1 + size
+            position += 1
+    except IndexError:
+        return None
+    return frames if blocks_left > 0 else None
 
 
 def _webp_size(raw: bytes) -> tuple[int, int] | None:

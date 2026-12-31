@@ -983,7 +983,10 @@ async def chat_completions(
         return JSONResponse(status_code=invalid.status_code, content=invalid.to_openai_body())
     if (invalid := json_mode_error(payload.response_format, effective_messages)) is not None:
         return _openai_error(invalid)
-    if (invalid := image_limit_error(effective_messages)) is not None:
+    invalid = image_limit_error(
+        effective_messages, payload.tool_config(), payload.response_format
+    )
+    if invalid is not None:
         return _openai_error(invalid)
     try:
         strategy = _parse_strategy(x_router_strategy)

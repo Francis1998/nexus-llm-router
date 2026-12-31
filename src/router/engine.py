@@ -511,6 +511,7 @@ class NexusRouter:
             thinking_complexity_threshold=settings.thinking_complexity_threshold,
             feedback_stats=self._feedback_store,
             dispatch_guard=self,
+            image_guard=self,
             feedback_metric=settings.feedback_metric,
             feedback_min_samples=settings.feedback_min_samples,
         )
@@ -1805,7 +1806,8 @@ class NexusRouter:
         disallowed models leave the chosen model and fallback chain; the key's
         other catalog models, best quality prior first, take their places, so
         the request keeps as many attempts as before and never reaches a
-        disallowed model.
+        disallowed model. For a request with images, models that cannot serve it
+        do not use up those attempts.
 
         Args:
             request: Router request carrying the key's limits.
@@ -1830,7 +1832,7 @@ class NexusRouter:
             key=lambda model: self._model_catalog[model].quality_score,
             reverse=True,
         )
-        chain = [*kept, *spare][: len(ranked)]
+        chain = self._serving_first(request, [*kept, *spare])[: len(ranked)]
         if not chain:
             raise NoEligibleModelError(
                 "none of the models this API key may use is in the gateway's model catalog"
@@ -1838,10 +1840,12 @@ class NexusRouter:
         chosen = chain[0]
         rationale = decision.rationale
         if chosen != decision.chosen_model:
-            rationale = (
-                f"{rationale}; {decision.chosen_model} is not allowed for this API key, "
-                f"so routed to {chosen}"
+            reason = (
+                "cannot serve this request"
+                if decision.chosen_model in allowed
+                else "is not allowed for this API key"
             )
+            rationale = f"{rationale}; {decision.chosen_model} {reason}, so routed to {chosen}"
         return decision.model_copy(
             update={
                 "chosen_model": chosen,
@@ -2009,6 +2013,34 @@ class NexusRouter:
         except KeyError:
             return False
         return all(adapter.supports_image_input(model, mime_type) for mime_type in mime_types)
+
+    def _serving_first(self, request: RouterRequest, models: Sequence[str]) -> list[str]:
+        """Put the models that can serve a request with images first, keeping their order.
+
+        A key's allowlist can hold more models than a request gets attempts. Ordering
+        before the list is cut keeps a model that reads the images from being cut in
+        favour of one that does not.
+
+        Args:
+            request: Router request.
+            models: Ordered candidates.
+
+        Returns:
+            The candidates, unchanged for a request without images.
+        """
+        mime_types = {image.mime_type for image in request.images}
+        if not mime_types:
+            return list(models)
+        output = request.response_format
+
+        def cannot_serve(model: str) -> bool:
+            return not (
+                self.supports_image_input(model, mime_types)
+                and (not request.uses_tools or self.supports_tools(model))
+                and (output is None or self.supports_response_format(model, output.type))
+            )
+
+        return sorted(models, key=cannot_serve)
 
     def _image_capable_attempts(
         self,

@@ -45,6 +45,23 @@ def _normalize_messages(messages: Sequence[object]) -> str:
     return "\n".join(parts).strip().lower()
 
 
+def _has_media(messages: Sequence[object]) -> bool:
+    """Return whether a message, given as a dict or an object, holds more than text."""
+    for message in messages:
+        if getattr(message, "images", ()):
+            return True
+        content = (
+            message.get("content")
+            if isinstance(message, dict)
+            else getattr(message, "content", None)
+        )
+        if isinstance(content, list) and any(
+            not isinstance(part, dict) or part.get("type") != "text" for part in content
+        ):
+            return True
+    return False
+
+
 def _char_trigrams(text: str) -> frozenset[str]:
     padded = f"  {text}  "
     if len(padded) < 3:
@@ -68,6 +85,9 @@ class SemanticFuzzyCache:
     Distinct from exact-match ``ResponseCache`` and from the ``semantic-cache``
     *routing* strategy. Closes the Portkey/LiteLLM semantic response-cache gap
     without an embeddings dependency.
+
+    Requests with images or other media are never stored or answered: similar text
+    about another picture is another question.
     """
 
     def __init__(
@@ -118,17 +138,10 @@ class SemanticFuzzyCache:
 
     @staticmethod
     def _namespace(
-        tenant: str | None,
-        model: str | None,
-        response_format: str | None = None,
-        messages: Sequence[object] = (),
+        tenant: str | None, model: str | None, response_format: str | None = None
     ) -> str:
-        # Similar text about another image is another question, so images must match exactly.
-        images = [
-            image.cache_fields() for message in messages for image in getattr(message, "images", ())
-        ]
         # JSON keeps the parts apart whatever characters the names contain.
-        return json.dumps([tenant or "", model or "", response_format, *images])
+        return json.dumps([tenant or "", model or "", response_format])
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [key for key, entry in self._entries.items() if entry.expires_at <= now]
@@ -158,14 +171,14 @@ class SemanticFuzzyCache:
                 prompts share an answer only when they ask for the same format.
 
         Returns:
-            ``FuzzyCacheHit`` on success, or None on miss / disabled / expiry.
+            ``FuzzyCacheHit`` on success, or None on miss / disabled / expiry / media.
         """
-        if not self._enabled:
+        if not self._enabled or _has_media(messages):
             self.misses += 1
             return None
         text = _normalize_messages(messages)
         trigrams = _char_trigrams(text)
-        namespace = self._namespace(tenant, model, response_format, messages)
+        namespace = self._namespace(tenant, model, response_format)
         now = time.monotonic()
         best: FuzzyCacheHit | None = None
         with self._lock:
@@ -204,13 +217,13 @@ class SemanticFuzzyCache:
                 prompts share an answer only when they ask for the same format.
 
         Returns:
-            Stable entry key string (empty when disabled).
+            Stable entry key string (empty when disabled or for a request with media).
         """
-        if not self._enabled:
+        if not self._enabled or _has_media(messages):
             return ""
         text = _normalize_messages(messages)
         trigrams = _char_trigrams(text)
-        namespace = self._namespace(tenant, model, response_format, messages)
+        namespace = self._namespace(tenant, model, response_format)
         key = hashlib.sha256(f"{namespace}\n{text}\n{uuid.uuid4().hex}".encode()).hexdigest()
         expires_at = time.monotonic() + self._ttl_seconds
         entry = _FuzzyEntry(

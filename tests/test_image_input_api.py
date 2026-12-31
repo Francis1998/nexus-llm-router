@@ -268,6 +268,61 @@ def test_only_user_messages_may_carry_images(gateway: GatewayFactory, role: str)
     assert "only in user messages" in error["message"]
 
 
+def _gif(frames: int, *, controls: bool, canvas: tuple[int, int] = (2, 2)) -> bytes:
+    """Return a GIF built by hand; graphic control extensions are optional."""
+    width, height = (side.to_bytes(2, "little") for side in canvas)
+    frame = b"\x2c" + bytes(4) + b"\x02\x00\x02\x00\x00" + b"\x02\x02\x84\x51\x00"
+    control = b"\x21\xf9\x04\x00\x0a\x00\x00\x00" if controls else b""
+    comment = b"\x21\xfe\x05\x2c\x2c\x2c\x2c\x2c\x00"
+    table = b"\x00\x00\x00\xff\xff\xff"
+    head = b"GIF89a" + width + height + b"\x80\x00\x00" + table + comment
+    return head + (control + frame) * frames + b"\x3b"
+
+
+def test_gif_frames_are_counted_by_their_image_blocks(gateway: GatewayFactory) -> None:
+    gw = gateway()
+    for controls in (True, False):
+        still = image_part(_gif(1, controls=controls), "image/gif")
+        assert "image/gif 2x2" in _content(gw.ask([still]))
+        moving = image_part(_gif(2, controls=controls), "image/gif")
+        assert "animated" in _refusal(gw.ask([moving]))["message"]
+    # A frame larger than the canvas sets the size, as decoders do.
+    small_canvas = image_part(_gif(1, controls=False, canvas=(1, 1)), "image/gif")
+    assert "image/gif 2x2" in _content(gw.ask([small_canvas]))
+    for broken in (_gif(1, controls=True)[:-9], _gif(0, controls=True)):
+        assert "damaged" in _refusal(gw.ask([image_part(broken, "image/gif")]))["message"]
+
+
+def test_images_and_text_together_fit_the_smallest_provider_request(
+    gateway: GatewayFactory,
+) -> None:
+    gw = gateway()
+    big = image_part(PNG + bytes(MAX_IMAGE_BYTES - len(PNG)))
+    allowed = [text_part("x" * 1_000_000), big, big]
+    assert gw.ask(allowed).status_code == 200
+    error = _refusal(gw.ask([text_part("\n" * 2_600_000), big, big]))
+    assert "19000000 bytes" in error["message"]
+    schema = {"type": "object", "description": "x" * 5_100_000}
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": schema}}]
+    assert "19000000 bytes" in _refusal(gw.ask([big, big], tools=tools))["message"]
+    # Text alone keeps its behaviour.
+    assert gw.ask("x" * 20_000_000).status_code == 200
+
+
+def test_a_prompt_preview_refuses_images_instead_of_dropping_them(gateway: GatewayFactory) -> None:
+    gw = gateway()
+    template = {"id": "see", "messages": [{"role": "system", "content": "Be brief."}]}
+    assert gw.client.post("/v1/prompts", json=template).status_code < 300
+
+    def render(*parts: dict[str, Any]) -> Response:
+        extra = [{"role": "user", "content": list(parts)}]
+        return gw.client.post("/v1/prompts/see/render", json={"extra_messages": extra})
+
+    assert render(text_part("Hi")).json()["messages"][-1]["content"] == "Hi"
+    error = _refusal(render(text_part("Hi"), image_part()))
+    assert (error["code"], error["param"]) == ("unsupported_value", "extra_messages")
+
+
 def test_count_and_total_size_are_limited_across_messages(gateway: GatewayFactory) -> None:
     gw = gateway()
 

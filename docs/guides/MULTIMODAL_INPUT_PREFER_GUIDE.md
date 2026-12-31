@@ -30,6 +30,9 @@ Kimi K3.1.
    the built-in known-model map (`vision`, `audio`, or `multimodal`).
    When neither is present for a model, treat names containing `gpt-5`,
    `gpt-6`, `claude`, `gemini`, `kimi-k3`, or `vision` as multimodal-capable.
+   A model that the router would skip for the images in the request (no `vision` in
+   the live capability catalog, or a type its provider does not take) counts as not
+   capable, whatever these sources say.
 4. Rank by `(supports_multimodal desc, quality desc, cost asc)`.
 5. When the multimodal signal is absent, route quality-first among
    healthy domain-eligible candidates.

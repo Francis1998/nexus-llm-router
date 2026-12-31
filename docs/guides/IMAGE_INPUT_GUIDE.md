@@ -141,19 +141,22 @@ Download the image in your application and send the bytes.
 ## Limits on images
 
 Every limit is checked before a provider is called. They are fixed, and each comes from
-the strictest provider, so an accepted image is accepted on every route.
+the strictest provider, so no route refuses a request within them because of its size.
 
 | Limit | Value | Source |
 |---|---|---|
 | Images per request | 20, over all messages | Anthropic applies a stricter size limit above 20 |
 | One image | 5 MiB decoded | Anthropic: 10 MB base64-encoded |
-| All images together | 12 MiB decoded (16 MiB as base64) | Gemini: 20 MB for the whole request with inline data |
+| All images together | 12 MiB decoded (16 MiB as base64) | Leaves room for text in the next limit |
+| Base64 images, text, and tools together | 19,000,000 bytes | Gemini: 20 MB for the whole request with inline data |
 | Side length | 8,000 pixels | Anthropic |
 | Area | 30,000 patches of 32 x 32 pixels, about 30 megapixels | OpenAI |
 | Frames | 1 | OpenAI refuses animations; Kimi bills them as video |
 
 Conversation history counts: a client that resends earlier images with every turn sends
 them all again.
+
+A GIF counts as one frame when it holds one image block, whatever its timing data says.
 
 Nexus also checks that the base64 is strict (standard alphabet, correct padding, no line
 breaks), that the file signature matches the declared type, and that the header holds a
@@ -183,14 +186,17 @@ The strategy ranks models as usual. Nexus then keeps the models that satisfy bot
    [`GET /v1/models`](MODELS_API_GUIDE.md)). Every model of the default catalog has it.
 2. The provider takes every image type in the request. A GIF therefore skips Gemini.
 
-Skipped models are named in `router.rationale`
+Models that the strategy chose and this check skipped are named in `router.rationale`
 (`...; image input skipped gemini-4-carbon`). When none is left, the answer is a 400
 `image_input_unsupported` and no provider is called. Images are never dropped to make a
-request fit. This applies to every strategy, to model groups, and to the model list of a
-virtual key, and nexus never adds a model that the strategy did not choose.
+request fit. This applies to every strategy and to model groups.
 
-The [`multimodal-input-prefer`](MULTIMODAL_INPUT_PREFER_GUIDE.md) strategy recognises these
-requests and ranks models with image support first.
+A virtual key with a model list works slightly differently. When the strategy chose a model
+the key may not use, other models of the key take its place, and those that can serve the
+request come first. Otherwise nexus never adds a model that the strategy did not choose.
+
+The [`multimodal-input-prefer`](MULTIMODAL_INPUT_PREFER_GUIDE.md) strategy applies the same
+two rules when it ranks models, so it puts models that can read the images first.
 
 If you run your own model catalog, declare the capability with
 `router.capability_catalog.upsert("my-model", {"vision", "tools"})`. A custom adapter must
@@ -243,18 +249,22 @@ Two assumptions to know about:
 - **Prompt-injection checks** read the text parts only. Text inside a picture can carry
   instructions; treat the answer accordingly.
 - **Response cache.** The key contains the SHA-256, type, `detail`, and position of every
-  image, so another picture is never answered from the cache.
+  image, so another picture is never answered from the cache. The
+  [fuzzy cache](SEMANTIC_FUZZY_CACHE_GUIDE.md), a Python class that matches similar text,
+  neither stores nor answers requests with images.
 - **Idempotency.** `Idempotency-Key` works as for text: the same key returns the stored
   answer, whatever the body holds.
 - **Registered prompts.** Templates hold text. Send `prompt_id` together with a user
-  message that carries the image.
+  message that carries the image. The preview endpoint `/v1/prompts/{id}/render` shows text
+  only and refuses images in `extra_messages` with a 400.
 - **Tools and `response_format`** can be combined with images; the model must support both.
 - **Streaming.** With `stream: true` the answer arrives in one text chunk, as for tool
   requests, so a routing error is an HTTP error and not an event inside the stream.
 
 ## Errors
 
-All of these are HTTP 400 with OpenAI's `{"error": {...}}` body. `param` names the part.
+All of these are HTTP 400 with OpenAI's `{"error": {...}}` body. `param` names the part, or
+`messages` when no single part is at fault.
 
 | `code` | Example message |
 |---|---|
@@ -264,8 +274,9 @@ All of these are HTTP 400 with OpenAI's `{"error": {...}}` body. `param` names t
 | `unsupported_value` | `Invalid value for 'messages[0].content[0].type': unsupported content part type ('input_audio'); send 'text' or 'image_url' parts.` |
 | `image_input_unsupported` | `no model in the routing decision accepts image/gif input (failover-priority chose gemini-4-carbon)` |
 
-A provider that refuses an image itself (a damaged file, a content policy) returns a 4xx
-that nexus passes on with code `provider_rejected_request`, without trying a fallback.
+When the provider itself refuses the request (a damaged file, a content policy) with 400,
+413, or 422, nexus returns that status without trying a fallback. As for text requests, the
+body is then `{"detail": "..."}`, with no `code` or `param`.
 
 ## Known limits
 

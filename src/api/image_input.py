@@ -6,15 +6,22 @@ never image data.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from api.errors import GatewayError
-from router.images import MAX_IMAGES_PER_REQUEST, MAX_REQUEST_IMAGE_BYTES
-from router.schemas import CONTENT_PART_ERROR, ChatMessage
+from router.images import (
+    MAX_IMAGE_REQUEST_BYTES,
+    MAX_IMAGES_PER_REQUEST,
+    MAX_REQUEST_IMAGE_BYTES,
+)
+from router.response_format import ResponseFormat
+from router.schemas import CONTENT_PART_ERROR, ChatMessage, RouterRequest, ToolConfig
 
 _MEDIA_PART_TYPES = frozenset({"image_url", "image", "input_image", "input_audio", "file"})
 _REDACTED = "[media omitted]"
+_MESSAGE_OVERHEAD_BYTES = 64
 
 
 def content_part_error(errors: Sequence[Any]) -> GatewayError | None:
@@ -41,21 +48,45 @@ def content_part_error(errors: Sequence[Any]) -> GatewayError | None:
     return None
 
 
-def image_limit_error(messages: Sequence[ChatMessage]) -> GatewayError | None:
-    """Return a 400 when the conversation holds too many or too large images in total.
+def image_limit_error(
+    messages: Sequence[ChatMessage],
+    tool_config: ToolConfig | None,
+    response_format: ResponseFormat | None,
+) -> GatewayError | None:
+    """Return a 400 when a request with images is larger than some provider accepts.
 
     Args:
         messages: Conversation sent to the model (a rendered prompt template included).
+        tool_config: Tools of the request.
+        response_format: JSON output the request asks for.
 
     Returns:
-        The error to return, or ``None`` when the images fit.
+        The error to return, or ``None`` when the request has no images or fits.
     """
     images = [image for message in messages for image in message.images]
+    if not images:
+        return None
     total_bytes = sum(image.size_bytes for image in images)
+    text = RouterRequest(
+        request_id="",
+        messages=list(messages),
+        tool_config=tool_config,
+        response_format=response_format,
+    ).token_estimate_text
+    request_bytes = (
+        sum(len(image.data) for image in images)
+        + len(json.dumps(text, ensure_ascii=False).encode())
+        + _MESSAGE_OVERHEAD_BYTES * len(messages)
+    )
     if len(images) > MAX_IMAGES_PER_REQUEST:
         reason = f"at most {MAX_IMAGES_PER_REQUEST} images are accepted, got {len(images)}"
     elif total_bytes > MAX_REQUEST_IMAGE_BYTES:
         reason = f"the images hold {total_bytes} bytes; the limit is {MAX_REQUEST_IMAGE_BYTES}"
+    elif request_bytes > MAX_IMAGE_REQUEST_BYTES:
+        reason = (
+            f"base64 images, text, and tools together need {request_bytes} bytes; a request "
+            f"with images is limited to {MAX_IMAGE_REQUEST_BYTES} bytes"
+        )
     else:
         return None
     return GatewayError(

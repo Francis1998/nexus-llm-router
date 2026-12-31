@@ -319,8 +319,8 @@ fingerprints, and client-chosen metric names beyond 32 per process share the
 
 - **Nexus never fetches a URL.** Only base64 data URLs are accepted; `http(s)` and other
   addresses get a 400, so the gateway cannot be used to reach internal services.
-- **Checked before routing.** At most 20 images, 5 MiB each and 12 MiB together, 8,000
-  pixels per side, one frame, strict base64, and a file signature that matches the
+- **Checked before routing.** At most 20 images, 5 MiB each and 12 MiB together, 19 MB for
+  base64 images, text, and tools, 8,000 pixels per side, one frame, strict base64, and a file signature that matches the
   declared type. Nexus reads image headers only and does not decode pictures.
 - **Capability gate.** Images only go to models that read them; otherwise the request
   fails with 400 `image_input_unsupported` before any provider call.

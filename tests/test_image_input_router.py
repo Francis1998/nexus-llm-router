@@ -23,7 +23,12 @@ from router.capability_catalog import ModelCapabilityCatalog
 from router.config import RouterSettings, default_model_catalog
 from router.engine import BudgetRefusedError, ImageInputUnsupportedError, NexusRouter
 from router.images import ImageInput
-from router.model_ids import OPENAI_BALANCED_MODEL, OPENAI_FRONTIER_MODEL
+from router.model_ids import (
+    ANTHROPIC_FAST_MODEL,
+    MOONSHOT_BALANCED_MODEL,
+    OPENAI_BALANCED_MODEL,
+    OPENAI_FRONTIER_MODEL,
+)
 from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
@@ -42,6 +47,7 @@ TOOLS = ToolConfig.model_validate({"tools": [{"type": "function", "function": {"
 PNG = image_bytes()
 DATA = encoded(PNG)
 DATA_URL = f"data:image/png;base64,{DATA}"
+REDS = ("#ff0000", "#fe0000")
 
 
 def _user(*parts: dict[str, Any]) -> ChatMessage:
@@ -283,6 +289,41 @@ async def test_every_default_model_can_serve_an_image(tmp_path: Path) -> None:
         assert response.model_used == model
 
 
+@pytest.mark.parametrize(
+    "strategy", [RoutingStrategyName.RULE_BASED, RoutingStrategyName.MULTIMODAL_INPUT_PREFER]
+)
+async def test_a_key_reaches_its_one_model_that_reads_the_image(
+    tmp_path: Path, strategy: RoutingStrategyName
+) -> None:
+    """Models that cannot serve the request must not use up the key's attempts."""
+    adapters = {name: RecordingAdapter(name) for name in PROVIDERS}
+    vision = {model: {"vision", "tools"} for model in default_model_catalog()}
+    vision[ANTHROPIC_FAST_MODEL] = {"tools"}
+    router = _router(tmp_path, adapters, ModelCapabilityCatalog(seed=vision))
+    gemini = {name for name, model in default_model_catalog().items() if model.provider == "google"}
+    allowed = frozenset({*gemini, ANTHROPIC_FAST_MODEL, MOONSHOT_BALANCED_MODEL})
+    gif = image_part(image_bytes("image/gif"), "image/gif")
+    limits = KeyLimits(allowed_models=allowed)
+    response = await router.complete(_request(gif, key_limits=limits, strategy=strategy))
+    assert response.model_used == MOONSHOT_BALANCED_MODEL
+    # Text keeps the strategy's order: the same key still gets a Gemini model first.
+    text = await router.complete(_request(text_part("Hi"), key_limits=limits, strategy=strategy))
+    assert text.model_used in gemini
+    blind = KeyLimits(allowed_models=frozenset(gemini))
+    with pytest.raises(ImageInputUnsupportedError):
+        await router.complete(_request(gif, key_limits=blind, strategy=strategy))
+
+
+async def test_multimodal_prefer_follows_the_live_capability_catalog(tmp_path: Path) -> None:
+    adapters = {name: RecordingAdapter(name) for name in PROVIDERS}
+    only_luna: dict[str, set[str]] = {model: set() for model in default_model_catalog()}
+    only_luna[OPENAI_BALANCED_MODEL] = {"vision"}
+    router = _router(tmp_path, adapters, ModelCapabilityCatalog(seed=only_luna))
+    strategy = RoutingStrategyName.MULTIMODAL_INPUT_PREFER
+    response = await router.complete(_request(image_part(PNG), strategy=strategy))
+    assert response.model_used == OPENAI_BALANCED_MODEL
+
+
 async def test_multimodal_prefer_sees_real_images(tmp_path: Path) -> None:
     adapters = {name: RecordingAdapter(name) for name in PROVIDERS}
     router = _router(tmp_path, adapters)
@@ -356,15 +397,22 @@ def test_a_message_never_prints_or_dumps_its_image() -> None:
         assert DATA[:40] not in text
 
 
-def test_the_fuzzy_cache_needs_the_same_image() -> None:
+def test_the_fuzzy_cache_never_answers_for_a_request_with_an_image() -> None:
     cache = SemanticFuzzyCache()
     question = text_part("What is in this picture of a street?")
-    red, blue = (image_part(image_bytes(color=color)) for color in ("red", "blue"))
-    cache.set([_user(question, red)], "a red car")
-    assert cache.get([_user(question, blue)]) is None
-    assert cache.get([_user(question)]) is None
-    hit = cache.get([_user(question, red)])
-    assert hit is not None and hit.value == "a red car"
+    near = [image_part(image_bytes("image/jpeg", color=color), "image/jpeg") for color in REDS]
+    for as_message in (dict, ChatMessage.model_validate):
+        stored, asked = (
+            [as_message({"role": "user", "content": [question, image]})] for image in near
+        )
+        assert cache.set(stored, "a red car") == ""
+        assert cache.get(asked) is None
+        assert cache.get(stored) is None
+    assert len(cache) == 0
+    parts = [{"role": "user", "content": [question]}]
+    cache.set(parts, "text only")
+    hit = cache.get(parts)
+    assert hit is not None and hit.value == "text only"
 
 
 @pytest.mark.parametrize("mime_type", MIME_TYPES)
