@@ -66,6 +66,14 @@ class TextSegment:
 
 
 @dataclass(frozen=True, slots=True)
+class ScanText:
+    """One text a check searches; ``is_json`` marks a JSON document whose values follow."""
+
+    text: str
+    is_json: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class GuardrailHit:
     """A rule that matched, or whose check failed. It never carries the matched text.
 
@@ -101,11 +109,11 @@ class _Rule(BaseModel):
         """Return whether the rule looks at messages of this role."""
         return self.roles is None or segment.role in self.roles
 
-    def find(self, texts: Sequence[str]) -> tuple[str, ...]:
+    def find(self, texts: Sequence[ScanText]) -> tuple[str, ...]:
         """Return the names of what the check found in any of ``texts``."""
-        return tuple(dict.fromkeys(name for text in texts for name in self._find(text)))
+        return tuple(dict.fromkeys(name for scan in texts for name in self._find(scan)))
 
-    def _find(self, text: str) -> Iterable[str]:
+    def _find(self, scan: ScanText) -> Iterable[str]:
         raise NotImplementedError
 
 
@@ -134,14 +142,16 @@ class DenyPatternsRule(_Rule):
         self._folded, self._compiled = folded, tuple(compiled)
         return self
 
-    def _find(self, text: str) -> Iterable[str]:
+    def _find(self, scan: ScanText) -> Iterable[str]:
         if self._folded:
-            folded = _fold(text)
+            folded = _fold(scan.text)
             for index, literal in enumerate(self._folded):
                 if literal in folded:
                     yield f"literals[{index}]"
+        if scan.is_json:
+            return  # A gap such as ``\W{1,3}`` would match the punctuation between two values.
         for index, pattern in enumerate(self._compiled):
-            if pattern.search(text):
+            if pattern.search(scan.text):
                 yield f"patterns[{index}]"
 
 
@@ -151,9 +161,9 @@ class MaxCharsRule(_Rule):
     check: Literal["max_chars"]
     max_chars: Annotated[int, Field(ge=1, le=100_000_000)]
 
-    def find(self, texts: Sequence[str]) -> tuple[str, ...]:
+    def find(self, texts: Sequence[ScanText]) -> tuple[str, ...]:
         """Return ``over_limit`` when the total length exceeds the limit."""
-        return ("over_limit",) if sum(map(len, texts)) > self.max_chars else ()
+        return ("over_limit",) if sum(len(scan.text) for scan in texts) > self.max_chars else ()
 
 
 class PiiRule(_Rule):
@@ -162,8 +172,10 @@ class PiiRule(_Rule):
     check: Literal["pii"]
     entities: Annotated[list[Literal["email", "phone"]], Field(min_length=1)] | None = None
 
-    def _find(self, text: str) -> Iterable[str]:
-        return (name for name in find_pii(text) if self.entities is None or name in self.entities)
+    def _find(self, scan: ScanText) -> Iterable[str]:
+        return (
+            name for name in find_pii(scan.text) if self.entities is None or name in self.entities
+        )
 
 
 class SecretsRule(_Rule):
@@ -171,8 +183,8 @@ class SecretsRule(_Rule):
 
     check: Literal["secrets"]
 
-    def _find(self, text: str) -> Iterable[str]:
-        return find_secrets(text)
+    def _find(self, scan: ScanText) -> Iterable[str]:
+        return find_secrets(scan.text)
 
 
 class PromptInjectionRule(_Rule):
@@ -189,8 +201,8 @@ class PromptInjectionRule(_Rule):
         )
         return self
 
-    def _find(self, text: str) -> Iterable[str]:
-        verdict = self._gateway.inspect(text)
+    def _find(self, scan: ScanText) -> Iterable[str]:
+        verdict = self._gateway.inspect(scan.text)
         return verdict.matched_patterns if verdict.action == "block" else ()
 
 
@@ -274,18 +286,18 @@ class _Texts:
     def __init__(self, collect: Callable[[], Sequence[TextSegment]]) -> None:
         self._collect = collect
         self._segments: Sequence[TextSegment] | None = None
-        self._scanned: dict[int, tuple[str, ...]] = {}
+        self._scanned: dict[int, tuple[ScanText, ...]] = {}
 
-    def for_rule(self, rule: GuardrailRule) -> list[str]:
+    def for_rule(self, rule: GuardrailRule) -> list[ScanText]:
         """Return what ``rule`` looks at: whole texts for ``max_chars``, else decoded too."""
         if self._segments is None:
             self._segments = self._collect()
-        texts: list[str] = []
+        texts: list[ScanText] = []
         for index, segment in enumerate(self._segments):
             if not rule.covers(segment):
                 continue
             if isinstance(rule, MaxCharsRule):
-                texts.append(segment.text)
+                texts.append(ScanText(segment.text))
                 continue
             if index not in self._scanned:
                 self._scanned[index] = _scan_texts(segment.text)
@@ -405,43 +417,45 @@ def _fold(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
-def _scan_texts(text: str) -> tuple[str, ...]:
-    """Return ``text`` without invisible characters and, for JSON, each decoded string.
+def _scan_texts(text: str) -> tuple[ScanText, ...]:
+    """Return ``text`` without invisible characters and, for JSON, each decoded value.
 
     Tool arguments and results are often JSON, where escapes such as ``\\n`` or
-    ``\\u0069`` would hide a phrase from a text search. The strings stay apart, so a
-    pattern cannot match across two of them.
+    ``\\u0069`` would hide a phrase from a text search.
     """
-    strings = _json_strings(text.removeprefix(TOOL_ERROR_PREFIX))
-    return tuple(dict.fromkeys(_visible(part) for part in (text, *strings)))
+    document = text.removeprefix(TOOL_ERROR_PREFIX)
+    values = _json_values(document)
+    if values is None:
+        return (ScanText(_visible(text)),)
+    if document != text:
+        values.append(TOOL_ERROR_PREFIX)
+    parts = dict.fromkeys(_visible(value) for value in values)
+    return (ScanText(_visible(text), is_json=True), *(ScanText(part) for part in parts))
 
 
 def _visible(text: str) -> str:
     return text if text.isascii() else text.translate(_INVISIBLE)
 
 
-def _json_strings(text: str) -> list[str]:
-    """Return every key and string of a JSON object or array (none for other text)."""
+def _json_values(text: str) -> list[str] | None:
+    """Return every key, string, and number of a JSON object or array, or ``None``."""
     if not text.lstrip().startswith(("{", "[")):
-        return []
+        return None
     try:
-        # Pairs keep the earlier value of a repeated key. Numbers are skipped because
-        # ``json`` refuses integers of more than 4,300 digits; the raw text has them.
-        pending: list[object] = [json.loads(text, object_pairs_hook=tuple, parse_int=_skip_number)]
+        # Pairs keep the earlier value of a repeated key. Numbers stay text because
+        # ``json`` refuses integers of more than 4,300 digits.
+        decoded = json.loads(text, object_pairs_hook=tuple, parse_int=str, parse_float=str)
     except ValueError:
-        return []
-    strings: list[str] = []
+        return None
+    pending: list[object] = [decoded]
+    values: list[str] = []
     while pending:
         value = pending.pop()
         if isinstance(value, str):
-            strings.append(value)
+            values.append(value)
         elif isinstance(value, list | tuple):
             pending.extend(reversed(value))
-    return strings
-
-
-def _skip_number(literal: str) -> None:
-    del literal
+    return values
 
 
 def compile_pattern(pattern: str) -> re.Pattern[str]:
