@@ -86,6 +86,8 @@ default catalog, so the `rule-based` strategy honors it:
   "stop_sequence": null,
   "usage": {
     "input_tokens": 65,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
     "output_tokens": 16
   },
   "nexus": {
@@ -104,7 +106,7 @@ Add `"stream": true`. Real output for the same body (`curl -sN`):
 
 ```text
 event: message_start
-data: {"type": "message_start", "message": {"id": "msg_19e95410996944059081efbb58a6fe9a", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 65, "output_tokens": 0}}}
+data: {"type": "message_start", "message": {"id": "msg_19e95410996944059081efbb58a6fe9a", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 65, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}}}
 
 event: content_block_start
 data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
@@ -125,7 +127,7 @@ event: content_block_stop
 data: {"type": "content_block_stop", "index": 0}
 
 event: message_delta
-data: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 65, "output_tokens": 16}, "nexus": {"routing_strategy": "rule-based", "rationale": "explicit compatible model request honored", "cost_usd": 8.1e-05, "latency_ms": 1.2114578858017921, "request_id": "f50a0a51338b4fffaad32a7718ce4bdf"}}
+data: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 65, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 16}, "nexus": {"routing_strategy": "rule-based", "rationale": "explicit compatible model request honored", "cost_usd": 8.1e-05, "latency_ms": 1.2114578858017921, "request_id": "f50a0a51338b4fffaad32a7718ce4bdf"}}
 
 event: message_stop
 data: {"type": "message_stop"}
@@ -353,7 +355,7 @@ mock answer is 64 tokens long):
 ```text
 {"max_tokens_sent":16,"stop_reason":"max_tokens","output_tokens":16}
 {"max_tokens_sent":256,"stop_reason":"end_turn","output_tokens":64}
-data: {"type": "message_delta", "delta": {"stop_reason": "max_tokens", "stop_sequence": null}, "usage": {"input_tokens": 7, "output_tokens": 16}, ...}
+data: {"type": "message_delta", "delta": {"stop_reason": "max_tokens", "stop_sequence": null}, "usage": {"input_tokens": 7, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 16}, ...}
 ```
 
 ## Headers
@@ -456,8 +458,10 @@ provider cache counters, so `cache_creation_input_tokens` and
 - **Tool turns stream synthesized**: one provider call, then the whole event
   sequence, so there is no time-to-first-token gain on tool requests.
 - **No prompt caching control.** `cache_control` is accepted but never
-  forwarded, `usage` has no cache counters, and `max_tokens: 0` cache
-  pre-warming is rejected.
+  forwarded, and `max_tokens: 0` cache pre-warming is rejected. Cache use that a
+  provider reports on its own is in `cache_read_input_tokens` and
+  `cache_creation_input_tokens`, which `input_tokens` leaves out
+  ([prompt-cache billing guide](PROMPT_CACHE_BILLING_GUIDE.md)).
 - **No assistant prefill.** The last message must be a `user` turn (Anthropic
   also rejects prefill on models that do not support it).
 - **Stop sequences are enforced by nexus, not the provider.** The provider

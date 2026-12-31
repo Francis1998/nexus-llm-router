@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2519%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2535%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -96,6 +96,7 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | --- | --- | --- |
 | OpenAI- and Anthropic-compatible API | `POST /v1/chat/completions` (with SSE streaming), `POST /v1/responses` (OpenAI Responses API and its SSE event stream), `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages API with client tool use and Anthropic SSE events), `GET /v1/models` (model discovery with pricing, limits, and health), `GET`/`POST /v1/spend`, `GET /health`, `GET /metrics` | [Responses API guide](docs/guides/RESPONSES_API_GUIDE.md), [Anthropic Messages API guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md), [Models API guide](docs/guides/MODELS_API_GUIDE.md), [SSE streaming guide](docs/guides/SSE_STREAMING_GUIDE.md) |
 | Embeddings | `POST /v1/embeddings` for OpenAI and Google embedding models under the same keys, budgets, spend ledger, and audit log as chat. A failed call is retried on the same model only, because vectors of different models cannot be compared. | [Embeddings guide and demo](docs/guides/EMBEDDINGS_API_GUIDE.md) |
+| Prompt-cache billing | Prompt tokens a provider serves from its own cache are billed at its cached rate (90 to 98 percent below input on current models) and cache writes at its write rate, for OpenAI, Anthropic, Google, and Kimi. Clients get the counts in each API's own `usage` fields, and `GET /v1/spend` shows the saving. | [Prompt-cache billing guide and demo](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md) |
 | Routing | 125 strategies chosen per request with `X-Router-Strategy` (default `rule-based`), from cost-optimal and latency-aware to token-budget, long-context, A/B, canary, and feedback-aware routing | [Routing Strategies](#routing-strategies), [CONFIGURATION.md](CONFIGURATION.md) |
 | Named model groups | Send `model: "group:support"` on Chat, Responses or Messages. Operators can change the preferred model and its fallbacks without editing clients. Every attempt stays inside both the group and the key's allowlist. | [Setup and recorded failover demo](docs/guides/MODEL_GROUPS_GUIDE.md) |
 | Virtual keys | Admin-issued gateway keys (`sk-nexus-...`, stored as HMAC-SHA-256 hashes) with per-key USD budgets that reset per fixed UTC window, model allowlists the router and every fallback respect, RPM limits, expiry, tenant binding, blocking, rotation, and audit-preserving revocation; `NEXUS_AUTH_MODE=virtual_keys` enforces them on every model endpoint, `/v1/keys` manages them with the master key, `GET /v1/key/info` shows a key its own spend and reset time | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
@@ -157,6 +158,7 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 | fill a client's model picker with nexus models | [Models API guide](docs/guides/MODELS_API_GUIDE.md) |
 | give an agent tools (OpenAI function calling across every provider) | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) |
 | get JSON that follows a schema from any provider | [Structured outputs guide](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md) |
+| see what repeated prompts really cost | [Prompt-cache billing guide](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md) |
 | rate answers and route by user feedback | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) |
 | give each team its own API key, budget, and model list | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
 | get a signed webhook before a key runs out of budget | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
@@ -236,7 +238,9 @@ Carbon) for catalogs that still list it.
 On 2026-12-22 we checked the two new Claude 5.6 IDs and base rates against
 [Anthropic's model list](https://platform.claude.com/docs/en/models/overview) and
 [pricing](https://platform.claude.com/docs/en/about-claude/pricing). These are
-standard input and output prices, not cache write or cache read rates.
+standard input and output prices. Prompt tokens a provider serves from its own cache
+bill at its lower cached rate, and cache writes at its write rate; see the
+[prompt-cache billing guide](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md#prices).
 
 What changed on 2026-12-24 (Gemini Helium):
 
@@ -347,11 +351,11 @@ What changed on 2026-11-19:
   the paid tier only, so drop it from your catalog if your `GOOGLE_API_KEY` is on
   the free tier. Nexus does not set a thinking level, so Neon uses its default
   (`high`), and its default synchronous output limit is 65,536 tokens.
-- Cost estimates use standard input and output rates. Nexus does not model cached
-  input (GPT-6.2 Astra $0.40, GPT-6.2 Sol $0.10, and Gemini 4 Neon $0.15 per 1M,
-  Neon through implicit caching only), cache writes (GPT-6.2 Astra $10, Sol $2.50
-  per 1M for 30 minutes; $20 and $5 for 12 hours), Batch (half price for GPT-6.2;
-  $1.50 / $7.50 for Neon, also its Flex price), or Neon's Priority tier ($5.40 / $27).
+- Cost estimates before a request use standard input and output rates. The recorded
+  cost also uses the provider's cached-input and cache-write rates
+  ([prompt-cache billing](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md)). Nexus does not
+  model Batch (half price for GPT-6.2; $1.50 / $7.50 for Neon, also its Flex price)
+  or Neon's Priority tier ($5.40 / $27).
 
 The other roles were unchanged on 2026-11-19:
 
@@ -377,6 +381,10 @@ Model discovery (`GET /v1/models`) with the official OpenAI SDK:
 Embeddings (`POST /v1/embeddings`): the official OpenAI SDK ranks documents, then a virtual key is refused another model, an unsupported vector length, and a request over its budget (mock vectors; [guide](docs/guides/EMBEDDINGS_API_GUIDE.md)):
 
 ![Nexus embeddings API demo](assets/demo/embeddings-api.gif)
+
+Prompt-cache billing: three models are asked about the same long handbook twice, and the repeat is billed at the cached rate (invented token counts, real prices; [guide](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md)):
+
+![Nexus prompt-cache billing demo](assets/demo/prompt-cache-billing.gif)
 
 Tool calling (`tools` → `tool_calls` → the client's `role: "tool"` result → the final answer, then the streamed `delta.tool_calls` chunks and a rejected orphan result) against the mock-provider server:
 
@@ -809,6 +817,7 @@ Select a strategy with `X-Router-Strategy`:
 | [Anthropic Messages API guide](docs/guides/ANTHROPIC_MESSAGES_API_GUIDE.md) | Anthropic Messages API compatibility (`POST /v1/messages`, `count_tokens`), streaming events, supported fields, error mapping, limitations |
 | [Models API guide](docs/guides/MODELS_API_GUIDE.md) | OpenAI-compatible model discovery (`GET /v1/models`) with pricing, limits, capabilities, and live health |
 | [Embeddings API guide](docs/guides/EMBEDDINGS_API_GUIDE.md) | OpenAI-compatible embeddings (`POST /v1/embeddings`) with OpenAI and Google models: limits, prices, why the model is never switched, errors |
+| [Prompt-cache billing guide](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md) | How cached and cache-write tokens are priced and reported: worked example, price table, client fields, `GET /v1/spend` savings, limits |
 | [Tool calling guide](docs/guides/TOOL_CALLING_GUIDE.md) | OpenAI tool / function calling on `POST /v1/chat/completions` across OpenAI (Responses API), Anthropic, Gemini, and Kimi, capability-aware routing, streaming, errors, limitations |
 | [Structured outputs guide](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md) | `response_format` with JSON schemas or JSON mode: curl and pydantic examples, support by provider, portable schemas, streaming, caching, errors, limits |
 | [Claude Code gateway guide](docs/guides/CLAUDE_CODE_GATEWAY_GUIDE.md) | Anthropic tool use on `POST /v1/messages` for Claude Code and agent loops: setup, model mapping, what works, tool-use reference, streaming events, errors, safety, comparison with claude-code-router and LiteLLM |
@@ -873,4 +882,4 @@ Select a strategy with `X-Router-Strategy`:
 
 Apache-2.0 © [Francis1998](https://github.com/Francis1998)
 
-*Last updated: 2026-12-29*
+*Last updated: 2026-12-31*

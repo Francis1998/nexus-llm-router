@@ -1117,8 +1117,8 @@ Two things to plan for:
   `max_tokens`, so a small limit can end in an empty answer with
   `finish_reason: "length"`. Leave room, and compare the recorded cost per request
   with your other economy models rather than the price per token alone.
-- Repeated prompt prefixes are billed at $0.006 per 1M cached tokens. Nexus records
-  the full input price, so it overstates the cost of those requests.
+- Repeated prompt prefixes are billed at $0.006 per 1M cached tokens, and nexus
+  records that price ([prompt-cache prices](#prompt-cache-prices)).
 
 Sources, checked on 2026-12-29:
 [quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-2-flash-quickstart),
@@ -1166,14 +1166,11 @@ Provider limits that affect routing and spend:
   output above 272,000 input tokens, and Claude Haiku 5.5 at $0.50 / $2.50 per 1M
   above 100,000 prompt tokens. Budget guardrails and recorded spend use these
   rates.
-- Cost estimates use standard input and output rates only. Cached input (GPT-6.2
-  Astra $0.40, GPT-6.2 Sol $0.10, Gemini 4 Neon $0.15, Gemini Helium and Hydrogen
-  $0.075 per 1M; Gemini 4 and Helium support implicit caching only), cache writes
-  (GPT-6.2 Astra $10, Sol $2.50 per 1M), Batch (half price for GPT-6.2; $1.50 /
-  $7.50 for Neon and $0.75 / $3.75 for Helium, also their Flex prices), and the
-  Priority tier ($5.40 / $27 for Neon, $2.70 / $13.50 for Helium) are not modeled.
-  Google caches prompts of at least 4,096 tokens on its own, so nexus overstates
-  the cost of a Gemini request that repeats a long prefix.
+- Estimates before a request use standard input and output rates only. The recorded
+  cost also uses the provider's cached-input and cache-write rates
+  ([prompt-cache prices](#prompt-cache-prices)). Batch (half price for GPT-6.2;
+  $1.50 / $7.50 for Neon and $0.75 / $3.75 for Helium, also their Flex prices) and
+  the Priority tier ($5.40 / $27 for Neon, $2.70 / $13.50 for Helium) are not modeled.
 
 ### Provider parameter compatibility
 
@@ -1238,6 +1235,39 @@ thinking model's thoughts (`usageMetadata.thoughtsTokenCount`) apart from its
 answer (`candidatesTokenCount`) and bills them at the output rate, so nexus
 counts both as output tokens, in `usage` as well as in the billed cost.
 
+### Prompt-cache prices
+
+Prompt tokens that a provider read from its own prompt cache, or wrote to it, are
+billed at these rates instead of the input price. USD per 1M tokens, read from the
+vendor pages on 2026-12-31:
+
+| Model | Input | Cached input | Cache write |
+|---|---|---|---|
+| `gpt-6.3-astra`, `gpt-6.2-astra` | $8 | $0.40 | $10 |
+| `gpt-6.2-sol`, `gpt-6.1-sol` | $2 | $0.10 | $2.50 |
+| `gpt-6.1-terra` | $1 | $0.05 | $1.25 |
+| `gpt-6-luna` | $0.10 | $0.01 | $0.125 |
+| `claude-fable-5-2` | $8 | $0.20 | $10 |
+| `claude-opus-5-6`, `claude-opus-5-5` | $4 | $0.20 | $5 |
+| `claude-sonnet-5-6`, `claude-sonnet-5-5` | $2 | $0.10 | $2.50 |
+| `claude-haiku-5-5` (above 100K prompt tokens) | $0.10 ($0.50) | $0.01 ($0.05) | $0.125 ($0.625) |
+| `gemini-4-carbon` | $4 | $0.20 | not reported by Google |
+| `gemini-4-neon` | $3 | $0.15 | not reported by Google |
+| `gemini-helium`, `gemini-4-hydrogen` | $1.50 | $0.075 | not reported by Google |
+| `gemini-3.8-flash` (from 2027-01-01) | $0.75 ($1.50) | $0.075 ($0.15) | input price |
+| `kimi-k3.2-flash` | $0.30 | $0.006 | input price |
+| `kimi-k3.1-pro` | $2 | $0.20 | input price |
+
+GPT-6 input, cached, and write prices double above 272,000 input tokens. A model
+without a documented cached rate bills the full input price. For a model billed at
+its catalog prices, set `ModelCandidate.cached_input_cost_per_1k` (USD per 1,000
+tokens; optional). Estimates before a request assume no cache hit. The
+[prompt-cache billing guide](docs/guides/PROMPT_CACHE_BILLING_GUIDE.md) has the
+longer-lived write prices, a worked example, and the limits, including Google's paid
+Gemini 4 cache writes from 2027-01-12.
+
+### When a budget refuses a request
+
 When the budget cap (`NEXUS_BUDGET_CAP_USD`) refuses every candidate, the
 request fails with HTTP 402 (`budget_exceeded`; `billing_error` on
 `/v1/messages`). If an affordable candidate failed at its provider instead,
@@ -1262,7 +1292,9 @@ Announced list-price changes live in one table, `PRICE_SCHEDULE` in
 | `gemini-3.8-flash` | $0.75 / $3.75 | 2027-01-01 | $1.50 / $7.50 |
 
 Each entry (`ScheduledPrice`) names a model id, the UTC instant it takes effect
-(`effective_from`), and the new standard input and output rates per 1K tokens.
+(`effective_from`), and the new standard input and output rates per 1K tokens. The
+optional `cached_input_cost_per_1k` is the new rate for tokens read from the
+provider's prompt cache; without it those tokens bill at the new input rate.
 From that instant on it replaces the model's static rates wherever nexus prices
 it: adapter billing (`estimate_cost`), the catalog that routing strategies rank,
 pre-dispatch budget estimates, and `GET /v1/models`, and so the response
@@ -1292,6 +1324,7 @@ ScheduledPrice(
     effective_from=datetime(2026, 12, 1, tzinfo=UTC),
     input_cost_per_1k=0.004,
     output_cost_per_1k=0.020,
+    cached_input_cost_per_1k=0.0002,
 ),
 ```
 
