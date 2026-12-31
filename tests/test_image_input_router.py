@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from adapters.anthropic import AnthropicAdapter
 from adapters.base import BaseProviderAdapter, ProviderError
@@ -382,6 +383,32 @@ def test_scrubbing_redacts_each_text_run_and_keeps_images_in_place() -> None:
     assert clean.content == f"{before}\n{after}"
     assert isinstance(image, ImageInput) and image.data == DATA
     assert message.content.startswith("I am ada@")
+
+
+@pytest.mark.parametrize("texts", [("415 555", "1234 ok"), ("415", "555", "1234 ok")])
+def test_scrubbing_finds_a_phone_number_that_an_image_splits(texts: tuple[str, ...]) -> None:
+    parts = [part for text in texts for part in (text_part(text), image_part(PNG))]
+    message = _user(*parts)
+    [clean] = PiiScrubber(enabled=True).scrub_messages([message])
+    assert clean.content == "[REDACTED_PHONE] ok"
+    # The number belonged to several runs, so its replacement precedes the images.
+    assert clean.parts == ("[REDACTED_PHONE] ok", *message.images)
+
+
+def test_the_router_itself_enforces_the_totals() -> None:
+    def request(*parts: dict[str, Any], count: int) -> RouterRequest:
+        return RouterRequest(request_id="r", messages=[_user(*parts)] * count)
+
+    assert len(request(image_part(PNG), count=20).images) == 20
+    big = image_part(PNG + bytes(5_000_000))
+    text = text_part("x" * 6_000_000)
+    for parts, count, reason in (
+        ([image_part(PNG)], 21, "at most 20 images"),
+        ([big], 3, "limit is 12582912"),
+        ([big, text], 2, "limited to 19000000 bytes"),
+    ):
+        with pytest.raises(ValidationError, match=reason):
+            request(*parts, count=count)
 
 
 def test_replaced_content_wins_over_the_original_text_runs() -> None:

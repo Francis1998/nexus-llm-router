@@ -6,22 +6,17 @@ never image data.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from pydantic import ValidationError
+
 from api.errors import GatewayError
-from router.images import (
-    MAX_IMAGE_REQUEST_BYTES,
-    MAX_IMAGES_PER_REQUEST,
-    MAX_REQUEST_IMAGE_BYTES,
-)
 from router.response_format import ResponseFormat
 from router.schemas import CONTENT_PART_ERROR, ChatMessage, RouterRequest, ToolConfig
 
 _MEDIA_PART_TYPES = frozenset({"image_url", "image", "input_image", "input_audio", "file"})
 _REDACTED = "[media omitted]"
-_MESSAGE_OVERHEAD_BYTES = 64
 
 
 def content_part_error(errors: Sequence[Any]) -> GatewayError | None:
@@ -36,8 +31,15 @@ def content_part_error(errors: Sequence[Any]) -> GatewayError | None:
     for entry in errors:
         if entry.get("type") != CONTENT_PART_ERROR:
             continue
-        index = next((part for part in entry.get("loc", ()) if isinstance(part, int)), 0)
         context = entry["ctx"]
+        index = next((part for part in entry.get("loc", ()) if isinstance(part, int)), None)
+        if index is None:  # A total over all messages.
+            return GatewayError(
+                400,
+                f"Invalid 'messages': {context['reason']}.",
+                code=context["code"],
+                param="messages",
+            )
         param = f"messages[{index}].{context['path']}"
         return GatewayError(
             400,
@@ -55,6 +57,9 @@ def image_limit_error(
 ) -> GatewayError | None:
     """Return a 400 when a request with images is larger than some provider accepts.
 
+    ``RouterRequest`` enforces the totals. Asking it here refuses the request before
+    the caller's rate limit is charged and an idempotency key is reserved.
+
     Args:
         messages: Conversation sent to the model (a rendered prompt template included).
         tool_config: Tools of the request.
@@ -63,35 +68,18 @@ def image_limit_error(
     Returns:
         The error to return, or ``None`` when the request has no images or fits.
     """
-    images = [image for message in messages for image in message.images]
-    if not images:
+    if not any(message.images for message in messages):
         return None
-    total_bytes = sum(image.size_bytes for image in images)
-    text = RouterRequest(
-        request_id="",
-        messages=list(messages),
-        tool_config=tool_config,
-        response_format=response_format,
-    ).token_estimate_text
-    request_bytes = (
-        sum(len(image.data) for image in images)
-        + len(json.dumps(text, ensure_ascii=False).encode())
-        + _MESSAGE_OVERHEAD_BYTES * len(messages)
-    )
-    if len(images) > MAX_IMAGES_PER_REQUEST:
-        reason = f"at most {MAX_IMAGES_PER_REQUEST} images are accepted, got {len(images)}"
-    elif total_bytes > MAX_REQUEST_IMAGE_BYTES:
-        reason = f"the images hold {total_bytes} bytes; the limit is {MAX_REQUEST_IMAGE_BYTES}"
-    elif request_bytes > MAX_IMAGE_REQUEST_BYTES:
-        reason = (
-            f"base64 images, text, and tools together need {request_bytes} bytes; a request "
-            f"with images is limited to {MAX_IMAGE_REQUEST_BYTES} bytes"
+    try:
+        RouterRequest(
+            request_id="",
+            messages=list(messages),
+            tool_config=tool_config,
+            response_format=response_format,
         )
-    else:
-        return None
-    return GatewayError(
-        400, f"Invalid 'messages': {reason}.", code="invalid_value", param="messages"
-    )
+    except ValidationError as error:
+        return content_part_error(error.errors())
+    return None
 
 
 def without_media(errors: Sequence[Any]) -> list[Any]:

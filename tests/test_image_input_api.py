@@ -309,6 +309,22 @@ def test_images_and_text_together_fit_the_smallest_provider_request(
     assert gw.ask("x" * 20_000_000).status_code == 200
 
 
+def test_request_totals_are_checked_before_any_image_is_decoded(
+    gateway: GatewayFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = gateway()
+
+    def no_decoding(*args: object, **kwargs: object) -> bytes:
+        raise AssertionError("decoded an image of a request that is over a total limit")
+
+    monkeypatch.setattr("router.images.binascii.a2b_base64", no_decoding)
+    big = image_part(PNG + bytes(MAX_IMAGE_BYTES - len(PNG)))
+    for images, reason in (([image_part()] * 21, "at most 20 images"), ([big] * 3, "12582912")):
+        messages = [{"role": "user", "content": [image]} for image in images]
+        error = _refusal(gw.client.post("/v1/chat/completions", json={"messages": messages}))
+        assert reason in error["message"] and error["param"] == "messages"
+
+
 def test_a_prompt_preview_refuses_images_instead_of_dropping_them(gateway: GatewayFactory) -> None:
     gw = gateway()
     template = {"id": "see", "messages": [{"role": "system", "content": "Be brief."}]}

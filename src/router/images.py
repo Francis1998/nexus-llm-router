@@ -112,6 +112,60 @@ def join_text(parts: Sequence[MessagePart]) -> str:
     return "\n".join(part for part in parts if isinstance(part, str))
 
 
+def check_totals(count: int, decoded_bytes: int, request_bytes: int = 0) -> None:
+    """Refuse a request whose images are too many or too large in total.
+
+    Args:
+        count: Number of images.
+        decoded_bytes: Size of all images.
+        request_bytes: Size of the base64 images, text, and tools together.
+
+    Raises:
+        ContentPartError: If a limit is exceeded; its ``path`` is empty.
+    """
+    if count > MAX_IMAGES_PER_REQUEST:
+        reason = f"at most {MAX_IMAGES_PER_REQUEST} images are accepted, got {count}"
+    elif decoded_bytes > MAX_REQUEST_IMAGE_BYTES:
+        reason = (
+            f"the images hold {decoded_bytes} bytes; the limit is {MAX_REQUEST_IMAGE_BYTES} bytes"
+        )
+    elif request_bytes > MAX_IMAGE_REQUEST_BYTES:
+        reason = (
+            f"base64 images, text, and tools together need {request_bytes} bytes; a request "
+            f"with images is limited to {MAX_IMAGE_REQUEST_BYTES} bytes"
+        )
+    else:
+        return
+    raise ContentPartError("", reason)
+
+
+def check_undecoded_totals(messages: object) -> None:
+    """Apply :func:`check_totals` to a decoded JSON ``messages`` array before any image is read.
+
+    Sizes come from the length of the base64 text, so a request over the limit costs
+    no decoding. Anything malformed is left for the checks of the single part.
+
+    Args:
+        messages: The request's ``messages``.
+
+    Raises:
+        ContentPartError: If a limit is exceeded.
+    """
+    count = decoded_bytes = 0
+    for message in messages if isinstance(messages, list) else ():
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            count += 1
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else None
+            if isinstance(url, str):
+                data = len(url) - url.find(",", 0, 100) - 1
+                decoded_bytes += max(0, data // 4 * 3 - 2)
+    check_totals(count, decoded_bytes)
+
+
 def parse_content_parts(content: Sequence[object], role: object) -> tuple[MessagePart, ...]:
     """Parse an OpenAI ``content`` array of ``text`` and ``image_url`` parts.
 

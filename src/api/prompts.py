@@ -26,7 +26,12 @@ from router.prompt_registry import (
     RenderedPrompt,
     TemplateRole,
 )
-from router.schemas import ChatMessage, ModelCandidate, RoutingStrategyName
+from router.schemas import (
+    ChatMessage,
+    IncomingMessages,
+    ModelCandidate,
+    RoutingStrategyName,
+)
 
 PROMPTS_PATH = "/v1/prompts"
 PROMPT_PATH = "/v1/prompts/{prompt_id}"
@@ -95,7 +100,7 @@ class PromptRenderRequest(UnicodeRequest):
     variables: dict[str, str] | None = None
     version: StrictInt | None = Field(default=None, ge=1)
     label: str | None = Field(default=None, pattern=LABEL_PATTERN)
-    extra_messages: list[ChatMessage] | None = None
+    extra_messages: IncomingMessages | None = None
 
 
 class PromptVersionObject(BaseModel):

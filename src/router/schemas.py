@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ModelWrapValidatorHandler,
@@ -23,6 +24,8 @@ from router.images import (
     ContentPartError,
     ImageInput,
     MessagePart,
+    check_totals,
+    check_undecoded_totals,
     join_text,
     parse_content_parts,
 )
@@ -334,6 +337,19 @@ class ToolConfig(BaseModel):
 CONTENT_PART_ERROR = "content_part"
 """Pydantic error type of an invalid content part (``ctx``: ``path``, ``reason``, ``code``)."""
 
+_RUN_SEPARATOR = "\x1d"
+"""Joins text runs for a scrubber: white space to its patterns, but not found in normal text."""
+
+_MESSAGE_OVERHEAD_BYTES = 64
+"""Allowance per message for the field names a provider's format adds."""
+
+
+def _validation_error(error: ContentPartError) -> PydanticCustomError:
+    """Return the pydantic error that carries ``error`` to the API layer."""
+    context = {"path": error.path, "reason": error.reason, "code": error.code}
+    return PydanticCustomError(CONTENT_PART_ERROR, "{reason}", context)
+
+
 _CONTENT_SCHEMA = {
     "anyOf": [
         {"type": "string"},
@@ -406,11 +422,7 @@ class ChatMessage(BaseModel):
         try:
             parts = parse_content_parts(data["content"], data.get("role", "user"))
         except ContentPartError as error:
-            raise PydanticCustomError(
-                CONTENT_PART_ERROR,
-                "{reason}",
-                {"path": error.path, "reason": error.reason, "code": error.code},
-            ) from None
+            raise _validation_error(error) from None
         message = handler({**data, "content": join_text(parts)})
         if any(isinstance(part, ImageInput) for part in parts):
             message._parts = parts
@@ -433,13 +445,24 @@ class ChatMessage(BaseModel):
         return self._parts
 
     def map_text(self, transform: Callable[[str], str]) -> "ChatMessage":
-        """Return a copy with ``transform`` applied to each text run, images unchanged."""
+        """Return a copy with ``transform`` applied to the text, images unchanged.
+
+        The runs are transformed as one text, so a match that an image splits is
+        found. If ``transform`` replaced text across an image, the runs can no longer
+        be told apart: the new text then comes first and the images follow in order.
+        """
         parts = self.parts
-        if not parts:
-            return self.model_copy(update={"content": transform(self.content)})
-        parts = tuple(transform(part) if isinstance(part, str) else part for part in parts)
-        message = self.model_copy(update={"content": join_text(parts)})
-        message._parts = parts
+        runs = [part for part in parts if isinstance(part, str)]
+        if len(runs) < 2:
+            changed = [transform(self.content)]
+        else:
+            changed = transform(_RUN_SEPARATOR.join(runs)).split(_RUN_SEPARATOR)
+            if len(changed) != len(runs):
+                changed = [transform("\n".join(runs))]
+        message = self.model_copy(update={"content": "\n".join(changed)})
+        if runs and len(changed) == len(runs):
+            texts = iter(changed)
+            message._parts = tuple(next(texts) if isinstance(part, str) else part for part in parts)
         return message
 
     @model_validator(mode="before")
@@ -454,6 +477,19 @@ class ChatMessage(BaseModel):
         if calls_tools and data.get("content") is None:
             data = {**data, "content": ""}
         return data
+
+
+def _check_image_totals(messages: object) -> object:
+    """Refuse excess images before the messages, and so the images, are parsed."""
+    try:
+        check_undecoded_totals(messages)
+    except ContentPartError as error:
+        raise _validation_error(error) from None
+    return messages
+
+
+IncomingMessages = Annotated[list[ChatMessage], BeforeValidator(_check_image_totals)]
+"""``messages`` of a request body: the totals of its images are checked first."""
 
 
 class KeyLimits(BaseModel):
@@ -494,6 +530,24 @@ class RouterRequest(BaseModel):
     prompt_id: str | None = None
     prompt_version: int | None = None
     prompt_digest: str | None = None
+
+    @model_validator(mode="after")
+    def _limit_images(self) -> "RouterRequest":
+        """Refuse images that some provider would reject for their number or total size."""
+        images = self.images
+        if not images:
+            return self
+        text = json.dumps(self.token_estimate_text, ensure_ascii=False).encode()
+        request_bytes = (
+            sum(len(image.data) for image in images)
+            + len(text)
+            + _MESSAGE_OVERHEAD_BYTES * len(self.messages)
+        )
+        try:
+            check_totals(len(images), sum(image.size_bytes for image in images), request_bytes)
+        except ContentPartError as error:
+            raise _validation_error(error) from None
+        return self
 
     @property
     def prompt_text(self) -> str:

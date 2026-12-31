@@ -153,6 +153,12 @@ the strictest provider, so no route refuses a request within them because of its
 | Area | 30,000 patches of 32 x 32 pixels, about 30 megapixels | OpenAI |
 | Frames | 1 | OpenAI refuses animations; Kimi bills them as video |
 
+Number and total size are checked before any image is decoded. Python code that builds a
+`RouterRequest` itself gets a `ValidationError` for the same totals.
+
+Nexus has no limit on the size of a request body as such, for text or images. Set one on the
+reverse proxy in front of it; 20 MB is enough for every request with images.
+
 Conversation history counts: a client that resends earlier images with every turn sends
 them all again.
 
@@ -243,7 +249,9 @@ Two assumptions to know about:
   and SHA-256 of each image. Image data is not written to the audit log, the application
   log, traces, the idempotency store, or error messages. The digest identifies a file you
   already have; it does not reveal the picture.
-- **PII scrubbing** redacts the text parts. It does not read images: names, faces, and
+- **PII scrubbing** redacts the text parts, also when an image splits a phone number or
+  address. In that rare case the redacted text is sent first and the images follow in order,
+  because the match belongs to several text parts. Scrubbing does not read images: names, faces, and
   photo metadata such as GPS coordinates go to the provider unchanged. Remove them before
   you send the image if that matters.
 - **Prompt-injection checks** read the text parts only. Text inside a picture can carry
