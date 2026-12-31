@@ -1,10 +1,13 @@
 """Tests for safety controls."""
 
+import random
+import time
+
 import pytest
 
 from safety.budget import BudgetExceededError, BudgetGuardrail
 from safety.circuit_breaker import CircuitBreakerRegistry, CircuitOpenError
-from safety.pii import PiiScrubber
+from safety.pii import EMAIL_PATTERN, PiiScrubber
 from safety.rate_limiter import RateLimitExceededError, TokenBucketRateLimiter
 
 
@@ -66,6 +69,35 @@ def test_pii_scrubber_redacts_email_and_phone() -> None:
     redacted = scrubber.scrub_text("Email jane@example.com or call 415-555-1212.")
     assert "[REDACTED_EMAIL]" in redacted
     assert "[REDACTED_PHONE]" in redacted
+
+
+@pytest.mark.parametrize("unit", ["a.", "-a", "v1.2.3-rc."], ids=["dots", "dashes", "versions"])
+@pytest.mark.parametrize("prefix", ["", "b@"], ids=["no-at-sign", "at-sign"])
+def test_pii_scrubber_time_does_not_grow_with_the_square_of_the_text(
+    prefix: str, unit: str
+) -> None:
+    """A long run without an address must not stall the gateway for seconds."""
+    scrubber = PiiScrubber(enabled=True)
+    text = prefix + unit * (40_000 // len(unit))
+
+    started = time.perf_counter()
+    assert scrubber.scrub_text(text) == text
+
+    # About 1 ms here; the quadratic search needed 5 to 7 seconds.
+    assert time.perf_counter() - started < 1
+
+
+def test_pii_scrubber_finds_exactly_the_addresses_of_the_email_pattern() -> None:
+    """The linear search redacts what ``EMAIL_PATTERN`` matches, also in odd neighbourhoods."""
+    scrubber = PiiScrubber(enabled=True)
+    pieces = ["a", "Z", "1", ".", "-", "_", "%", "+", "@", "\\u0040", "\\", "u", " ", "\n"]
+    pieces += ["\u00e9", "\u017f", "\u212a", ".com", "b.co", ","]
+    rng = random.Random(7)  # noqa: S311
+    texts = ["a@b.com-c@d.org", "a@b.com1@c.org", "a\\u0040b@c.org", "%.x@y.zz", "\u00e9a@b.co"]
+    texts += ["".join(rng.choices(pieces, k=rng.randint(1, 14))) for _ in range(20_000)]
+
+    for text in texts:
+        assert scrubber.scrub_text(text) == EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text), repr(text)
 
 
 def test_pii_scrubber_fully_redacts_parenthesized_and_prefixed_phone() -> None:

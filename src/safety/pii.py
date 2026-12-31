@@ -10,12 +10,35 @@ from router.schemas import TOOL_ERROR_PREFIX, ChatMessage, ToolCall
 # ``\u0040`` is the JSON escape of ``@``: text that embeds JSON (tool-result blocks
 # joined into one string) can carry an address written that way.
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+(?:@|\\u0040)[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+# ``EMAIL_PATTERN`` defines an address, but searching a whole text with it takes
+# quadratic time: in ``a.a.a.a`` every letter starts a scan to the end of the run.
+# ``redact_emails`` finds the same addresses in linear time with these pieces: a run
+# of local-part characters that an at sign follows, its first possible start, and
+# the at sign with the domain.
+_LOCAL_RUN = re.compile(r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]++(?=@|\\u0040)", re.I)
+_LOCAL_START = re.compile(r"\b[A-Z0-9._%+-]", re.I)
+_AT_DOMAIN = re.compile(r"(?:@|\\u0040)[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 # A leading ``\b`` cannot match before a ``(`` or ``+`` (non-word characters), so
 # numbers written as ``(415) 555-1234`` or ``+1 415 555 1234`` had their leading
 # ``(``/``+`` left dangling outside the redaction. Use non-consuming
 # ``(?<!\w)``/``(?!\w)`` boundaries that hold whether the number starts with a
 # digit, a ``(``, or a ``+`` so the whole number is replaced.
 PHONE_PATTERN = re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\w)")
+
+
+def redact_emails(text: str, replacement: str = "[REDACTED_EMAIL]") -> str:
+    """Return ``EMAIL_PATTERN.sub(replacement, text)``, computed in linear time."""
+    pieces: list[str] = []
+    end = 0
+    for run in _LOCAL_RUN.finditer(text):
+        # Part of the run may belong to the address before it: ``a@b.com-c@d.org``.
+        start = _LOCAL_START.search(text, max(run.start(), end), run.end())
+        domain = _AT_DOMAIN.match(text, run.end())
+        if start is None or domain is None:
+            continue
+        pieces += (text[end : start.start()], replacement)
+        end = domain.end()
+    return "".join(pieces) + text[end:]
 
 
 class _NumberLiteral(str):
@@ -228,7 +251,7 @@ class PiiScrubber:
         Returns:
             Redacted text.
         """
-        redacted_text = EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text)
+        redacted_text = redact_emails(text)
         redacted_text = PHONE_PATTERN.sub("[REDACTED_PHONE]", redacted_text)
         if self._presidio_analyzer is None or self._presidio_anonymizer is None:
             return redacted_text
