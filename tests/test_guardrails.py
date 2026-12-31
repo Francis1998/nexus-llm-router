@@ -75,7 +75,9 @@ def detail(entry: dict[str, Any], *texts: str, role: guardrails.Role = "user") -
         ({"guardrails": [RULE | deny(patterns=["(a|aa){1,40}b"])]}, "could need more than"),
         ({"guardrails": [RULE | deny(patterns=[r"(a)\1"])]}, "back-reference"),
         ({"guardrails": [RULE | deny(patterns=["(?=a)a"])]}, "lookaround"),
-        ({"guardrails": [RULE | deny(patterns=["a{0,3}"])]}, "matches empty text"),
+        ({"guardrails": [RULE | deny(patterns=["(?:(?:(?:){2000}){2000}){2000}b"])]}, "could need"),
+        ({"guardrails": [RULE | deny(patterns=["a{0,3}"])]}, "can match without any character"),
+        ({"guardrails": [RULE | deny(patterns=[r"\b(foo)?"])]}, "can match without any character"),
     ],
 )
 def test_a_bad_rules_file_is_refused_with_one_line(
@@ -139,6 +141,29 @@ def test_separate_json_strings_are_not_read_as_one_text() -> None:
     assert detail({"check": "pii"}, '["415", "555", "1234"]', role="tool") == ()
 
 
+def test_anchors_apply_to_each_decoded_json_string() -> None:
+    rule = deny(patterns=[r"^EMP-\d{6}$"])
+    assert detail(rule, r'{"id": "\u0045MP-123456"}', role="tool") == ("patterns[0]",)
+    assert detail(rule, r'{"id": "see \u0045MP-123456"}', role="tool") == ()
+
+
+def test_text_over_a_blocking_limit_is_not_scanned(monkeypatch: pytest.MonkeyPatch) -> None:
+    limit = {"name": "limit", "check": "max_chars", "max_chars": 5}
+    segment = [TextSegment("user", "123456")]
+
+    def scanned(text: str) -> tuple[str, ...]:
+        raise AssertionError(text)
+
+    monkeypatch.setattr(guardrails, "find_secrets", scanned)
+    hits = rules({"name": "keys"}, limit).check("input", lambda: segment)
+    assert [(hit.rule, hit.error) for hit in hits] == [("limit", None)]
+    hits = rules({"name": "keys"}, limit | {"action": "observe"}).check("input", lambda: segment)
+    assert [(hit.rule, hit.error) for hit in hits] == [
+        ("keys", "AssertionError"),
+        ("limit", None),
+    ]
+
+
 def test_max_chars_counts_the_covered_texts_together() -> None:
     rule = {"check": "max_chars", "max_chars": 10}
     assert detail(rule, "12345", "67890") == ()
@@ -196,7 +221,7 @@ def test_pii_finds_what_the_scrubber_redacts() -> None:
     [
         ({"check": "pii"}, "a." * 100_000),
         ({"check": "pii"}, ("a." * 31 + "@") * 1_000),
-        (deny(patterns=["(?:a{0,9}){3}b"]), "a" * 50_000),
+        (deny(patterns=["(?:a{0,7}){3}b"]), "a" * 50_000),
         ({"check": "prompt_injection"}, "ignore" + " " * 200_000),
         ({"check": "secrets"}, "-----BEGIN A A A " * 12_000 + "PRIVATE KEY"),
         ({"check": "prompt_injection"}, json.dumps([str(number) for number in range(50_000)])),

@@ -71,7 +71,8 @@ Every rule has these fields:
 
 A file may hold up to 64 rules and 1 MiB. All rules of a stage run, so one request can
 record several hits. If more than one `block` rule matches, the client sees the first
-in file order.
+in file order. There is one exception: when a `max_chars` rule blocks, the other rules
+are skipped, because the time they need grows with the length of the text.
 
 The gateway reads the file once, at startup. A relative path starts at the gateway's
 working directory. An unknown field, a repeated name or
@@ -94,11 +95,13 @@ limit. A refused pattern stops the start.
 
 - Allowed: characters, classes, `.`, `^`, `$`, `\b`, groups, `|`, and repeats with a
   maximum (`?`, `{6}`, `{1,20}`). Refused: `*`, `+`, `{2,}`, look-around, and
-  back-references.
+  back-references. A pattern that can match without any character, such as `(foo)?`, is
+  refused too.
 - One attempt at one position may need at most 2,000 steps. Each character or class is
-  one step. A repeat that allows several lengths multiplies the steps of everything
-  after it by the number of lengths, so `{1,4}` multiplies by 4 and `{6}` by nothing.
-  Nexus counts the worst case, so it also refuses some patterns that would be fast.
+  one step, and so is each repetition. A repeat that allows several lengths multiplies
+  the steps of everything after it by the number of lengths, so `{1,4}` multiplies by 4.
+  An exact count such as `{6}` does not multiply. Nexus counts the worst case, so it
+  also refuses some patterns that would be fast.
 
 | Refused | Why | Use instead |
 | --- | --- | --- |
@@ -109,17 +112,20 @@ limit. A refused pattern stops the start.
 A rule only asks whether the pattern occurs, so the end of a pattern needs no varying
 length: `id-\d` finds the same texts as `id-\d{1,9}`.
 
-The slowest accepted pattern we measured took 0.7 s on 100,000 characters. Ordinary
-patterns take far less: all three input rules of the example file took about 9 ms on
-100,000 characters of prose (Apple M5 Pro, Python 3.12).
+**Add a `max_chars` rule with `"action": "block"` when you use expensive patterns.** The
+checks run on the gateway's event loop, so other requests wait while a long text is
+searched. The slowest accepted pattern we measured took 0.75 s on 100,000 characters,
+and the time grows in proportion to the length. Ordinary patterns take far less: all
+three input rules of the example file took about 9 ms on 100,000 characters of prose
+(Apple M5 Pro, Python 3.12).
 
 ## What is checked
 
 | Request | Input rules see | Output rules see |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | Messages after a registered prompt is rendered, earlier tool calls, tool results, tool definitions, response schema | Text, refusal, tool-call names and arguments |
+| `POST /v1/chat/completions` | Messages after a registered prompt is rendered, earlier tool calls, tool results, tool definitions, response schema | Text, refusal, tool-call ids, names, and arguments |
 | `POST /v1/responses` | `instructions` and `input` | Text |
-| `POST /v1/messages` | `system`, messages, `tool_use` and `tool_result` blocks, tool definitions | Text after stop sequences are applied, `tool_use` names and input |
+| `POST /v1/messages` | `system`, messages, `tool_use` and `tool_result` blocks, tool definitions | Text after stop sequences are applied, `tool_use` ids, names, and input |
 | `POST /v1/embeddings` | Every input text | Nothing: the answer is numbers |
 
 If a text is a JSON object or array, such as tool arguments, each string in it is also
@@ -184,9 +190,9 @@ Once text is sent it cannot be taken back. So if the file has any output rule wi
 - A provider that fails half-way is an HTTP 503. Without the rule, the client would
   have received a partial answer and an error event.
 
-With only `observe` output rules, streams are not delayed. The check runs when the
-answer is complete, so a stream that the client or the provider cuts off is not
-recorded.
+With only `observe` output rules, streams are not delayed. The check runs when nexus has
+the complete answer, so a stream that the client or the provider cuts off before that is
+not recorded.
 
 ## See what matched
 
@@ -264,6 +270,5 @@ add no dependency.
   `NEXUS_ENABLE_PII_SCRUBBING`. Guardrails run first and see the original text.
 - `POST /v1/messages/count_tokens` and `POST /v1/prompts/{id}/render` are not checked,
   because they call no provider.
-- Checks run on the gateway's event loop. A very long text delays other requests for the
-  time given under [Literals and patterns](#literals-and-patterns); a `max_chars` rule
-  limits what is sent to a provider, but the other rules still run on the text.
+- Without a blocking `max_chars` rule, a very long text delays other requests for the time
+  given under [Literals and patterns](#literals-and-patterns).

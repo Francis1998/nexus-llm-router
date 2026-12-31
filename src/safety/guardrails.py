@@ -242,7 +242,10 @@ class Guardrails:
     def check(
         self, stage: Stage, collect: Callable[[], Sequence[TextSegment]]
     ) -> list[GuardrailHit]:
-        """Run every rule of ``stage`` and return the hits in file order.
+        """Run the rules of ``stage`` and return the hits in file order.
+
+        ``max_chars`` rules run first. If one blocks, the others are skipped: they could
+        not change the outcome, and their cost grows with the length of the text.
 
         A check that raises (or texts that cannot be collected) becomes a hit with
         ``error`` set, so a rule whose action is ``block`` still blocks.
@@ -254,35 +257,53 @@ class Guardrails:
         Returns:
             One hit per rule that matched or failed.
         """
-        hits: list[GuardrailHit] = []
-        segments: Sequence[TextSegment] | None = None
-        scanned: dict[int, tuple[str, ...]] = {}
-        for rule in self._rules:
-            if rule.stage != stage:
+        rules = [rule for rule in self._rules if rule.stage == stage]
+        limits = [rule for rule in rules if isinstance(rule, MaxCharsRule)]
+        texts = _Texts(collect)
+        hits = [hit for rule in limits if (hit := _run(rule, texts)) is not None]
+        if not any(hit.action == "block" for hit in hits):
+            others = [rule for rule in rules if not isinstance(rule, MaxCharsRule)]
+            hits += [hit for rule in others if (hit := _run(rule, texts)) is not None]
+        names = [rule.name for rule in rules]
+        return sorted(hits, key=lambda hit: names.index(hit.rule))
+
+
+class _Texts:
+    """The texts of one request or answer, collected and decoded once for all rules."""
+
+    def __init__(self, collect: Callable[[], Sequence[TextSegment]]) -> None:
+        self._collect = collect
+        self._segments: Sequence[TextSegment] | None = None
+        self._scanned: dict[int, tuple[str, ...]] = {}
+
+    def for_rule(self, rule: GuardrailRule) -> list[str]:
+        """Return what ``rule`` looks at: whole texts for ``max_chars``, else decoded too."""
+        if self._segments is None:
+            self._segments = self._collect()
+        texts: list[str] = []
+        for index, segment in enumerate(self._segments):
+            if not rule.covers(segment):
                 continue
-            detail: tuple[str, ...] = ()
-            failure: str | None = None
-            try:
-                if segments is None:
-                    segments = collect()
-                texts: list[str] = []
-                for index, segment in enumerate(segments):
-                    if not rule.covers(segment):
-                        continue
-                    if isinstance(rule, MaxCharsRule):
-                        texts.append(segment.text)
-                        continue
-                    if index not in scanned:
-                        scanned[index] = _scan_texts(segment.text)
-                    texts.extend(scanned[index])
-                detail = rule.find(texts)
-            except Exception as error:  # a broken check must not let the text through
-                failure = type(error).__name__
-            if detail or failure is not None:
-                hits.append(
-                    GuardrailHit(rule.name, rule.check, stage, rule.action, detail, failure)
-                )
-        return hits
+            if isinstance(rule, MaxCharsRule):
+                texts.append(segment.text)
+                continue
+            if index not in self._scanned:
+                self._scanned[index] = _scan_texts(segment.text)
+            texts.extend(self._scanned[index])
+        return texts
+
+
+def _run(rule: GuardrailRule, texts: _Texts) -> GuardrailHit | None:
+    """Return the rule's hit, or ``None`` when it did not match."""
+    detail: tuple[str, ...] = ()
+    failure: str | None = None
+    try:
+        detail = rule.find(texts.for_rule(rule))
+    except Exception as error:  # a broken check must not let the text through
+        failure = type(error).__name__
+    if not detail and failure is None:
+        return None
+    return GuardrailHit(rule.name, rule.check, rule.stage, rule.action, detail, failure)
 
 
 def load_guardrails(path: str) -> Guardrails:
@@ -438,15 +459,16 @@ def compile_pattern(pattern: str) -> re.Pattern[str]:
         The compiled pattern (case-insensitive).
 
     Raises:
-        ValueError: If the pattern is invalid, unbounded, or matches empty text.
+        ValueError: If the pattern is invalid, unbounded, or can match no character.
     """
     try:
         compiled = re.compile(pattern, re.IGNORECASE)
-        _match_cost(_parser.parse(pattern, re.IGNORECASE))
+        parsed = _parser.parse(pattern, re.IGNORECASE)
+        _match_cost(parsed)
     except (re.error, OverflowError, RecursionError) as error:
         raise ValueError(f"is not a valid regular expression: {error}") from None
-    if compiled.search("") is not None:
-        raise ValueError("matches empty text, so it would match every request")
+    if parsed.getwidth()[0] == 0:
+        raise ValueError("can match without any character, so it would match almost every text")
     return compiled
 
 
@@ -490,6 +512,7 @@ def _repeat_cost(low: int, high: int, items: Iterable[tuple[Any, Any]]) -> tuple
             "instead of \\s+"
         )
     item_steps, item_ways = _match_cost(items)
+    item_steps += 1  # repeating an empty group costs time too
     steps, ways, reached = 0, 0, 1
     for count in range(high + 1):
         if count >= low:

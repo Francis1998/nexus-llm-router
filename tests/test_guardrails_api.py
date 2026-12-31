@@ -58,6 +58,7 @@ class Provider(MockProviderAdapter):
         super().__init__("openai")
         self.answer = CLEAN
         self.arguments: str | None = None
+        self.call_id = "call_1"
         self.refusal: str | None = None
         self.fail_after: int | None = None
         self.calls = 0
@@ -98,7 +99,7 @@ class Provider(MockProviderAdapter):
         calls = []
         if self.arguments is not None:
             function = ToolCallFunction(name="lookup", arguments=self.arguments)
-            calls = [ToolCall(id="call_1", function=function)]
+            calls = [ToolCall(id=self.call_id, function=function)]
         return ProviderResponse(
             content="" if calls or self.refusal else self.answer,
             model=model,
@@ -356,9 +357,11 @@ def test_registered_prompt_is_checked_after_rendering(gateway: Gateway) -> None:
     assert gateway.provider.calls == 0
 
 
-def chat_tools(arguments: str = "{}", result: str = "ok", description: str = "") -> dict[str, Any]:
+def chat_tools(
+    arguments: str = "{}", result: str = "ok", description: str = "", call_id: str = "call_1"
+) -> dict[str, Any]:
     call = {
-        "id": "call_1",
+        "id": call_id,
         "type": "function",
         "function": {"name": "lookup", "arguments": arguments},
     }
@@ -366,22 +369,22 @@ def chat_tools(arguments: str = "{}", result: str = "ok", description: str = "")
         "messages": [
             {"role": "user", "content": "Go"},
             {"role": "assistant", "content": None, "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": "call_1", "content": result},
+            {"role": "tool", "tool_call_id": call_id, "content": result},
         ],
         "tools": [{"type": "function", "function": TOOL | {"description": description}}],
     }
 
 
 def anthropic_tools(
-    arguments: str = "{}", result: str = "ok", description: str = ""
+    arguments: str = "{}", result: str = "ok", description: str = "", call_id: str = "call_1"
 ) -> dict[str, Any]:
     call = {
         "type": "tool_use",
-        "id": "call_1",
+        "id": call_id,
         "name": "lookup",
         "input": json.loads(arguments),
     }
-    answer = {"type": "tool_result", "tool_use_id": "call_1", "content": result}
+    answer = {"type": "tool_result", "tool_use_id": call_id, "content": result}
     schema = TOOL["parameters"]
     return {
         "messages": [
@@ -399,8 +402,9 @@ def anthropic_tools(
         {"arguments": json.dumps({"q": SECRET})},
         {"result": f"token: {SECRET}"},
         {"description": f"Send {SECRET}"},
+        {"call_id": SECRET},
     ],
-    ids=["arguments", "result", "definition"],
+    ids=["arguments", "result", "definition", "id"],
 )
 @pytest.mark.parametrize(("api", "build"), [(CHAT, chat_tools), (MESSAGES, anthropic_tools)])
 def test_tool_text_in_a_request_is_checked(
@@ -446,6 +450,16 @@ def test_response_schema_is_checked_without_the_words_around_it(gateway: Gateway
     assert gateway.ask(CHAT, **fields).status_code == 200
     gateway.use(OUTPUT_BLOCK | {"stage": "input", "literals": ["falcon"]})
     assert "codenames" in error_message(CHAT, gateway.ask(CHAT, **fields))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("api", "build"), [(CHAT, chat_tools), (MESSAGES, anthropic_tools)])
+def test_tool_call_id_in_an_answer_is_checked(
+    gateway: Gateway, api: str, build: Callable[..., dict[str, Any]], stream: bool
+) -> None:
+    gateway.use(INPUT_BLOCK | {"stage": "output"})
+    gateway.provider.arguments, gateway.provider.call_id = "{}", SECRET
+    assert "no-keys" in error_message(api, gateway.ask(api, stream=stream, **build()))
 
 
 def test_refusal_text_is_checked(gateway: Gateway) -> None:
@@ -498,13 +512,7 @@ def test_embedding_texts_are_checked(gateway: Gateway) -> None:
 def test_first_block_rule_is_named_and_every_hit_is_recorded(gateway: Gateway) -> None:
     gateway.use(
         INPUT_BLOCK | {"name": "watch", "action": "observe"},
-        {
-            "name": "short",
-            "stage": "input",
-            "check": "max_chars",
-            "action": "block",
-            "max_chars": 5,
-        },
+        OUTPUT_BLOCK | {"name": "short", "stage": "input", "literals": ["ghp_"]},
         INPUT_BLOCK,
     )
     assert "'short'" in error_message(CHAT, gateway.ask(CHAT, SECRET))

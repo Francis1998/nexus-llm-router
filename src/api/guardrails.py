@@ -56,9 +56,11 @@ def input_segments(
         segments += _definition(schema.name, schema.description, schema.definition)
     for message in messages:
         segments.append(TextSegment(message.role, message.content))
+        if message.tool_call_id is not None:
+            segments.append(TextSegment(message.role, message.tool_call_id))
         for call in message.tool_calls or ():
-            segments.append(TextSegment("assistant", call.function.name))
-            segments.append(TextSegment("assistant", call.function.arguments))
+            for text in (call.id, call.function.name, call.function.arguments):
+                segments.append(TextSegment("assistant", text))
     return segments
 
 
@@ -80,7 +82,7 @@ def output_segments(body: Mapping[str, Any]) -> list[TextSegment]:
         body: ``chat.completion``, ``response``, or Anthropic ``message`` object.
 
     Returns:
-        Text, refusals, and the names and arguments of tool calls.
+        Text, refusals, and the ids, names, and arguments of tool calls.
 
     Raises:
         ValueError: If the body is none of the three.
@@ -95,6 +97,7 @@ def _output_texts(body: Mapping[str, Any]) -> Iterator[str | None]:
             yield message.get("content")
             yield message.get("refusal")
             for call in message.get("tool_calls") or ():
+                yield call["id"]
                 yield call["function"]["name"]
                 yield call["function"]["arguments"]
     elif body.get("object") == "response":
@@ -104,6 +107,7 @@ def _output_texts(body: Mapping[str, Any]) -> Iterator[str | None]:
     elif body.get("type") == "message":
         for block in body["content"]:
             if block["type"] == "tool_use":
+                yield block["id"]
                 yield block["name"]
                 yield json.dumps(block["input"], ensure_ascii=False)
             else:
