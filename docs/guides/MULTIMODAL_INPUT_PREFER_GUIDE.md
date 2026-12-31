@@ -1,7 +1,8 @@
 # Multimodal-Input-Prefer Routing Guide
 
 Use `multimodal-input-prefer` to bias selection toward vision /
-multimodal-capable models when a request declares `metadata.has_images`
+multimodal-capable models when a request carries images
+([image input guide](IMAGE_INPUT_GUIDE.md)) or declares `metadata.has_images`
 or `metadata.has_audio`, for GPT-6 / Claude Opus 5.5 / Gemini 4 /
 Kimi K3.1.
 
@@ -19,7 +20,8 @@ Kimi K3.1.
 
 ## How it works
 
-1. Read `metadata.has_images` or `metadata.has_audio`. Truthy values are
+1. Look for images in the messages, then read `metadata.has_images` or
+   `metadata.has_audio`. Truthy values are
    `true` / `1` / `yes` / `on`, or any other non-empty non-falsy token.
 2. Filter domain-eligible candidates through provider circuit health
    (emergency-retain the full eligible pool when every circuit is open).
@@ -28,6 +30,9 @@ Kimi K3.1.
    the built-in known-model map (`vision`, `audio`, or `multimodal`).
    When neither is present for a model, treat names containing `gpt-5`,
    `gpt-6`, `claude`, `gemini`, `kimi-k3`, or `vision` as multimodal-capable.
+   A model that the router would skip for the images in the request (no `vision` in
+   the live capability catalog, or a type its provider does not take) counts as not
+   capable, whatever these sources say.
 4. Rank by `(supports_multimodal desc, quality desc, cost asc)`.
 5. When the multimodal signal is absent, route quality-first among
    healthy domain-eligible candidates.

@@ -15,6 +15,7 @@ import re
 from collections.abc import Collection, Sequence
 
 from adapters.base import ProviderError
+from router.images import MessagePart
 from router.schemas import (
     ChatMessage,
     FinishReason,
@@ -196,14 +197,18 @@ def tool_finish_reason(
     return "tool_calls" if tool_calls else "stop"
 
 
-def openai_chat_messages(messages: Sequence[ChatMessage]) -> list[JsonObject]:
+def openai_chat_messages(
+    messages: Sequence[ChatMessage], *, image_detail: bool = True
+) -> list[JsonObject]:
     """Serialize router messages for an OpenAI-compatible Chat Completions API.
 
     Text-only messages keep their ``{"role", "content"}`` shape; assistant tool
-    calls and tool results add ``tool_calls`` / ``tool_call_id``.
+    calls and tool results add ``tool_calls`` / ``tool_call_id``. Images become
+    ``image_url`` parts with a data URL.
 
     Args:
         messages: Router chat messages.
+        image_detail: Whether the API documents ``image_url.detail``.
 
     Returns:
         Chat Completions ``messages``.
@@ -211,6 +216,8 @@ def openai_chat_messages(messages: Sequence[ChatMessage]) -> list[JsonObject]:
     serialized: list[JsonObject] = []
     for message in messages:
         item: JsonObject = {"role": message.role, "content": message.content}
+        if message.parts:
+            item["content"] = [_chat_part(part, image_detail) for part in sent_parts(message)]
         if message.tool_calls:
             item["content"] = message.content or None
             item["tool_calls"] = [call.model_dump() for call in message.tool_calls]
@@ -218,6 +225,28 @@ def openai_chat_messages(messages: Sequence[ChatMessage]) -> list[JsonObject]:
             item["tool_call_id"] = message.tool_call_id
         serialized.append(item)
     return serialized
+
+
+def _chat_part(part: MessagePart, image_detail: bool) -> JsonObject:
+    """Return the Chat Completions content part for a text run or an image."""
+    if isinstance(part, str):
+        return {"type": "text", "text": part}
+    image: JsonObject = {"url": part.data_url}
+    if image_detail and part.detail is not None:
+        image["detail"] = part.detail
+    return {"type": "image_url", "image_url": image}
+
+
+def sent_parts(message: ChatMessage) -> list[MessagePart]:
+    """Return a message's parts without blank text, which Anthropic refuses as a block.
+
+    Args:
+        message: A message with images.
+
+    Returns:
+        Text runs and images in request order.
+    """
+    return [part for part in message.parts if not isinstance(part, str) or part.strip()]
 
 
 def openai_chat_tool_fields(tool_config: ToolConfig | None) -> JsonObject:

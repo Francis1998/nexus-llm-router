@@ -26,7 +26,12 @@ from router.prompt_registry import (
     RenderedPrompt,
     TemplateRole,
 )
-from router.schemas import ChatMessage, ModelCandidate, RoutingStrategyName
+from router.schemas import (
+    ChatMessage,
+    IncomingMessages,
+    ModelCandidate,
+    RoutingStrategyName,
+)
 
 PROMPTS_PATH = "/v1/prompts"
 PROMPT_PATH = "/v1/prompts/{prompt_id}"
@@ -95,7 +100,7 @@ class PromptRenderRequest(UnicodeRequest):
     variables: dict[str, str] | None = None
     version: StrictInt | None = Field(default=None, ge=1)
     label: str | None = Field(default=None, pattern=LABEL_PATTERN)
-    extra_messages: list[ChatMessage] | None = None
+    extra_messages: IncomingMessages | None = None
 
 
 class PromptVersionObject(BaseModel):
@@ -391,7 +396,18 @@ class PromptAdmin:
         return PromptDeletedResponse(id=prompt_id)
 
     def render(self, prompt_id: str, payload: PromptRenderRequest) -> PromptRenderResponse:
-        """Dry-run render a prompt version without dispatching to any provider."""
+        """Dry-run render a prompt version without dispatching to any provider.
+
+        The preview is text, so images in ``extra_messages`` are refused, not left out.
+        """
+        if any(message.images for message in payload.extra_messages or ()):
+            raise GatewayError(
+                400,
+                "Invalid value for 'extra_messages': the preview shows text only; send images "
+                "with prompt_id to /v1/chat/completions.",
+                code="unsupported_value",
+                param="extra_messages",
+            )
         try:
             rendered = self._registry.render(
                 prompt_id,

@@ -271,7 +271,7 @@ of being silently dropped.
 | `tools` (non-empty), `tool_choice` (other than `auto`/`none`) | Rejected | Tool calling is not routed by this endpoint yet; send `tools` to `POST /v1/chat/completions` instead ([Tool calling guide](TOOL_CALLING_GUIDE.md)). |
 | `prompt` | Rejected | Prompt templates are not stored; send rendered text. |
 | `text.format` other than `{"type": "text"}` | Rejected | No structured outputs: `json_schema` / `json_object` → `unsupported_parameter`; a malformed `text` or `text.format` (not an object, missing or unknown `type`) → `invalid_value` instead of a silent plain-text answer. |
-| `input_image`, `input_file`, `input_audio` parts | Rejected | Nexus routes text-only messages. |
+| `input_image`, `input_file`, `input_audio` parts | Rejected | This endpoint routes text only; send images to `POST /v1/chat/completions` ([Image input guide](IMAGE_INPUT_GUIDE.md)). |
 | Non-message input items (`function_call_output`, `item_reference`, `reasoning`, …) | Rejected | Text messages only. |
 | `top_p`, `reasoning`, `include`, `truncation`, `service_tier`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options`, other unknown fields | Ignored | Accepted for SDK compatibility, not applied. |
 
@@ -339,7 +339,8 @@ do not surface provider reasoning counters yet.
 - **Text only, stateless.** No tools, structured outputs, multimodal parts,
   stored responses, or `GET`/`DELETE /v1/responses/{id}` (see the field table).
   For JSON output use
-  [`response_format` on chat completions](STRUCTURED_OUTPUTS_GUIDE.md).
+  [`response_format` on chat completions](STRUCTURED_OUTPUTS_GUIDE.md), and for images
+  [`image_url` parts](IMAGE_INPUT_GUIDE.md) there.
 - **Sampling parameters are not forwarded** to providers (`temperature` is
   validated, echoed, and cached on; `top_p` is ignored).
 - **`reasoning_tokens` is always zero.** Adapters do not report it yet.
