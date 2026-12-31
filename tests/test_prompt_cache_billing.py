@@ -56,7 +56,7 @@ _TOOLS = ToolConfig.model_validate(
 )
 
 
-def _chat(prompt: object, output: int, **details: object) -> dict[str, Any]:
+def _chat(prompt: object, output: object, **details: object) -> dict[str, Any]:
     """Return a Chat Completions answer (OpenAI, Kimi)."""
     return {
         "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -703,6 +703,26 @@ def test_an_unusable_input_count_is_estimated_and_marked(
     assert usage["prompt_tokens"] == input_tokens
     assert usage["prompt_tokens_details"]["cached_tokens"] == 0
     assert gw.spend()["total_cost_usd"] == pytest.approx(cost_usd)
+    assert gw.audit()[0]["usage_estimated"] is True
+
+
+@pytest.mark.parametrize(
+    ("model", "body"),
+    [
+        ("gemini-4-neon", _gemini(0, None)),
+        ("gemini-4-neon", _gemini(1_000, None, totalTokenCount=1_000)),
+        ("gpt-6.2-sol", _with_total(_chat(1_000, None), 1_000)),
+    ],
+    ids=["gemini-no-total", "gemini-total-is-prompt", "openai-total-is-prompt"],
+)
+def test_an_answer_with_text_never_counts_zero_output_tokens(
+    gateway: Callable[..., _Gateway], model: str, body: dict[str, Any]
+) -> None:
+    gw = gateway(model, body)
+
+    usage = gw.post("/v1/chat/completions").json()["usage"]
+
+    assert usage["completion_tokens"] == 1  # "ok"
     assert gw.audit()[0]["usage_estimated"] is True
 
 

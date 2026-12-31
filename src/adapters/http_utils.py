@@ -171,7 +171,7 @@ def reported_usage(
     """Read input and output tokens from an OpenAI-shaped ``usage`` object.
 
     A missing side is worked out from ``total_tokens`` when the other side is known.
-    A total that leaves no input is not used: every request has a prompt.
+    A total that leaves nothing for that side is not used: it left the side out.
 
     Args:
         body: Provider response body.
@@ -188,7 +188,7 @@ def reported_usage(
     if total is not None:
         if input_tokens is None and output_tokens is not None and total > output_tokens:
             input_tokens = total - output_tokens
-        elif output_tokens is None and input_tokens is not None and total >= input_tokens:
+        elif output_tokens is None and input_tokens is not None and total > input_tokens:
             output_tokens = total - input_tokens
     return input_tokens or 0, output_tokens or 0, unreported(input_tokens, output_tokens)
 

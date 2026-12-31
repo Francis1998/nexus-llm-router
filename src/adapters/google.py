@@ -147,7 +147,7 @@ def _usage(body: JsonObject, *, answered: bool) -> tuple[int, int, frozenset[Usa
     has_prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) is not None
     has_answer = token_count(body, ["usageMetadata", "candidatesTokenCount"]) is not None
     total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
-    if has_prompt and not has_answer and total >= input_tokens + output_tokens:
+    if has_prompt and not has_answer and total > input_tokens + output_tokens:
         return input_tokens, total - input_tokens, frozenset()
     output_known = has_answer or not answered
     if not has_prompt and output_known and total > output_tokens:
