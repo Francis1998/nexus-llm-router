@@ -20,6 +20,7 @@ from api.schemas import (
     NexusRoutingMetadata,
     ResponseCreateRequest,
     ResponseErrorInfo,
+    ResponseInputTokensDetails,
     ResponseObject,
     ResponseOutputMessage,
     ResponseOutputText,
@@ -309,6 +310,9 @@ def complete_response(
             "output": [_output_message(message_id, output_text, status)],
             "usage": ResponseUsage(
                 input_tokens=router_response.input_tokens,
+                input_tokens_details=ResponseInputTokensDetails.from_router_response(
+                    router_response
+                ),
                 output_tokens=router_response.output_tokens,
                 total_tokens=router_response.input_tokens + router_response.output_tokens,
             ),

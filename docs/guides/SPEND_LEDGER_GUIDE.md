@@ -25,7 +25,9 @@ instances pointing at the same database path.
    (`recorded_at >= since` and `recorded_at < until`); `key_spend(api_key_id,
    since=...)` returns one key's spend and request count, which virtual-key
    budgets are checked against (see `VIRTUAL_KEYS_GUIDE.md`).
-4. `GET /v1/spend` returns totals plus breakdowns by tenant / provider / model.
+4. `GET /v1/spend` returns totals plus breakdowns by tenant / provider / model, and
+   `prompt_cache`: the tokens providers served from their own prompt caches and what
+   that saved (see the [prompt-cache billing guide](PROMPT_CACHE_BILLING_GUIDE.md)).
    In `virtual_keys` mode a virtual key sees only its own requests.
 5. `POST /v1/spend` accepts manual records for demos or offline ingestion
    (master key only in `virtual_keys` mode).

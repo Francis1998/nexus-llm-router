@@ -174,7 +174,7 @@ curl -s localhost:8794/v1/messages \
   ],
   "stop_reason": "tool_use",
   "stop_sequence": null,
-  "usage": {"input_tokens": 63, "output_tokens": 16},
+  "usage": {"input_tokens": 63, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 16},
   "nexus": {
     "routing_strategy": "rule-based",
     "rationale": "explicit compatible model request honored",
@@ -296,7 +296,7 @@ tool-capable models by quality, then cost).
 | Pre-release fields (`context_management`, `output_config.format`, `defer_loading`, `strict` tools, ...) | Not routed: 400 | Set `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`. `output_config.effort` is accepted and ignored. |
 | Anthropic server tools: web search, code execution, computer use, the advisor tool | Not routed: 400 | The 400 carries Anthropic's `Input tag '<type>'` wording, which Claude Code recognizes to drop the advisor tool and retry. Claude Code's WebSearch tool, which asks the API to run Anthropic's server-side web search, reports an error instead of results. |
 | Pasted images and screenshots, PDFs | Not routed: 400 | Nexus routes text only (`image` / `document` blocks). |
-| Prompt caching (`cache_control`) | Accepted, not forwarded | Every turn bills as uncached input at the routed provider; Claude Code's cache counters stay empty. |
+| Prompt caching (`cache_control`) | Accepted, not forwarded | Claude models bill every turn as uncached input. OpenAI, Google, and Kimi cache long prompts on their own: those turns bill at the cached rate and fill Claude Code's cache counters ([guide](PROMPT_CACHE_BILLING_GUIDE.md)). |
 | Gateway model discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`) | Not verified | `GET /v1/models` returns nexus's OpenAI-format list; nexus does not test it with Claude Code. |
 | Rate-limit headers (`anthropic-ratelimit-unified-*`, `retry-after`) | Not sent | 429s carry the Anthropic error envelope only. |
 
@@ -399,7 +399,7 @@ Real output of the quickstart request with `"stream": true` (`curl -sN`):
 
 ```text
 event: message_start
-data: {"type": "message_start", "message": {"id": "msg_ef8f5db1223d40de91796299a1497655", "type": "message", "role": "assistant", "model": "gpt-6.2-sol", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 63, "output_tokens": 0}}}
+data: {"type": "message_start", "message": {"id": "msg_ef8f5db1223d40de91796299a1497655", "type": "message", "role": "assistant", "model": "gpt-6.2-sol", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 63, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}}}
 
 event: content_block_start
 data: {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "call_d8beb1ed7ce23e236e8edb06", "name": "get_weather", "input": {}}}
@@ -414,7 +414,7 @@ event: content_block_stop
 data: {"type": "content_block_stop", "index": 0}
 
 event: message_delta
-data: {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"input_tokens": 63, "output_tokens": 16}, "nexus": {"routing_strategy": "rule-based", "rationale": "explicit compatible model request honored", "cost_usd": 7.9e-05, "latency_ms": 0.1960420049726963, "request_id": "3f80e55c1e3e4bbd89c8501588d0202b"}}
+data: {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"input_tokens": 63, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 16}, "nexus": {"routing_strategy": "rule-based", "rationale": "explicit compatible model request honored", "cost_usd": 7.9e-05, "latency_ms": 0.1960420049726963, "request_id": "3f80e55c1e3e4bbd89c8501588d0202b"}}
 
 event: message_stop
 data: {"type": "message_stop"}

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from time import time
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
 from pydantic import (
@@ -31,6 +31,7 @@ from router.schemas import (
     ToolConfig,
     ToolDefinition,
 )
+from safety.spend_ledger import SpendSummary
 
 DEFAULT_MAX_TOKENS = 512
 FEEDBACK_COMMENT_MAX_CHARS = 1000
@@ -112,12 +113,31 @@ class ChatCompletionRequest(UnicodeRequest):
         )
 
 
+class PromptTokensDetails(BaseModel):
+    """Prompt tokens the provider read from and wrote to its own prompt cache.
+
+    Both counts are part of the prompt tokens.
+    """
+
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+
+    @classmethod
+    def from_router_response(cls, router_response: RouterResponse) -> Self:
+        """Build the breakdown from a router response."""
+        return cls(
+            cached_tokens=router_response.prompt_cache.cached_tokens,
+            cache_write_tokens=router_response.prompt_cache.write_tokens,
+        )
+
+
 class Usage(BaseModel):
     """OpenAI-compatible token usage payload."""
 
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    prompt_tokens_details: PromptTokensDetails = Field(default_factory=PromptTokensDetails)
 
 
 class ChatCompletionMessage(BaseModel):
@@ -195,6 +215,7 @@ class ChatCompletionResponse(BaseModel):
                 prompt_tokens=router_response.input_tokens,
                 completion_tokens=router_response.output_tokens,
                 total_tokens=router_response.input_tokens + router_response.output_tokens,
+                prompt_tokens_details=PromptTokensDetails.from_router_response(router_response),
             ),
             router=router_response,
         )
@@ -212,6 +233,18 @@ class SpendRecordRequest(UnicodeRequest):
     output_tokens: int = Field(default=0, ge=0)
 
 
+class PromptCacheSpend(BaseModel):
+    """What the providers' prompt caches did to the spend in a summary.
+
+    ``savings_usd`` is already subtracted from ``total_cost_usd``. It is negative
+    when cache writes cost more than cache reads saved.
+    """
+
+    cached_tokens: int
+    cache_write_tokens: int
+    savings_usd: float
+
+
 class SpendSummaryResponse(BaseModel):
     """Aggregated spend summary payload."""
 
@@ -220,6 +253,23 @@ class SpendSummaryResponse(BaseModel):
     by_tenant: dict[str, float]
     by_provider: dict[str, float]
     by_model: dict[str, float]
+    prompt_cache: PromptCacheSpend
+
+    @classmethod
+    def from_summary(cls, summary: SpendSummary) -> Self:
+        """Build the payload from a ledger summary."""
+        return cls(
+            total_cost_usd=summary.total_cost_usd,
+            request_count=summary.request_count,
+            by_tenant=summary.by_tenant,
+            by_provider=summary.by_provider,
+            by_model=summary.by_model,
+            prompt_cache=PromptCacheSpend(
+                cached_tokens=summary.cached_tokens,
+                cache_write_tokens=summary.cache_write_tokens,
+                savings_usd=summary.prompt_cache_savings_usd,
+            ),
+        )
 
 
 FeedbackValue = StrictBool | Annotated[float, Field(ge=0.0, le=1.0, strict=True)]
@@ -362,10 +412,8 @@ class ResponseOutputMessage(BaseModel):
     content: list[ResponseOutputText] = Field(default_factory=list)
 
 
-class ResponseInputTokensDetails(BaseModel):
+class ResponseInputTokensDetails(PromptTokensDetails):
     """Input token breakdown."""
-
-    cached_tokens: int = 0
 
 
 class ResponseOutputTokensDetails(BaseModel):
@@ -620,10 +668,27 @@ class AnthropicToolUseBlock(BaseModel):
 
 
 class AnthropicUsage(BaseModel):
-    """Anthropic token usage (provider-reported counts)."""
+    """Anthropic token usage (provider-reported counts).
+
+    As in Anthropic's own API, ``input_tokens`` leaves out the prompt tokens the
+    provider read from or wrote to its prompt cache; the three add up to the prompt.
+    """
 
     input_tokens: int
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
     output_tokens: int
+
+    @classmethod
+    def from_router_response(cls, router_response: RouterResponse) -> Self:
+        """Build the usage block from a router response."""
+        cache = router_response.prompt_cache
+        return cls(
+            input_tokens=router_response.input_tokens - cache.cached_tokens - cache.write_tokens,
+            cache_creation_input_tokens=cache.write_tokens,
+            cache_read_input_tokens=cache.cached_tokens,
+            output_tokens=router_response.output_tokens,
+        )
 
 
 AnthropicStopReason = Literal["end_turn", "max_tokens", "stop_sequence", "tool_use"]

@@ -92,7 +92,8 @@ picks GPT-6 Luna, the cheapest model in the default catalog:
   "usage": {
     "input_tokens": 17,
     "input_tokens_details": {
-      "cached_tokens": 0
+      "cached_tokens": 0,
+      "cache_write_tokens": 0
     },
     "output_tokens": 16,
     "output_tokens_details": {
@@ -324,9 +325,11 @@ keep as an extra field (`response.model_extra["nexus"]` in Python):
 | `latency_ms` | End-to-end routing + provider latency. |
 | `request_id` | Router request id, also used in the audit log and spend ledger. |
 
-`usage.input_tokens_details.cached_tokens` and
-`usage.output_tokens_details.reasoning_tokens` are reported as `0` because
-adapters do not surface provider cache/reasoning counters yet.
+`usage.input_tokens_details` has the prompt tokens the provider read from
+(`cached_tokens`) and wrote to (`cache_write_tokens`) its own prompt cache; see the
+[prompt-cache billing guide](PROMPT_CACHE_BILLING_GUIDE.md).
+`usage.output_tokens_details.reasoning_tokens` is reported as `0` because adapters
+do not surface provider reasoning counters yet.
 
 ## Known limitations
 
@@ -339,8 +342,7 @@ adapters do not surface provider cache/reasoning counters yet.
   [`response_format` on chat completions](STRUCTURED_OUTPUTS_GUIDE.md).
 - **Sampling parameters are not forwarded** to providers (`temperature` is
   validated, echoed, and cached on; `top_p` is ignored).
-- **Token details are zero.** `cached_tokens` and `reasoning_tokens` are not
-  reported by adapters yet.
+- **`reasoning_tokens` is always zero.** Adapters do not report it yet.
 - **Custom stream-only adapters fall back to estimates.** The built-in
   adapters end `stream()` with their final `ProviderResponse`, so streamed
   usage, cost, and stop reasons are provider-reported. A custom adapter whose

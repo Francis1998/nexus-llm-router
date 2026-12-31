@@ -24,17 +24,37 @@ class SpendRecord:
     output_tokens: int
     recorded_at: float
     api_key_id: str | None = None
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    prompt_cache_savings_usd: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
 class SpendSummary:
-    """Aggregated spend view across ledger rows."""
+    """Aggregated spend view across ledger rows.
+
+    The prompt-cache fields cover the providers' prompt caches. ``total_cost_usd``
+    is already net of ``prompt_cache_savings_usd``.
+    """
 
     total_cost_usd: float
     request_count: int
     by_tenant: dict[str, float]
     by_provider: dict[str, float]
     by_model: dict[str, float]
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    prompt_cache_savings_usd: float = 0.0
+
+
+# Columns newer than the first ledger format. Opening an older file adds them; its
+# rows keep NULL or the default.
+_ADDED_COLUMNS = {
+    "api_key_id": "TEXT",
+    "cached_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "cache_write_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "prompt_cache_savings_usd": "REAL NOT NULL DEFAULT 0",
+}
 
 
 class SpendLedger:
@@ -94,10 +114,13 @@ class SpendLedger:
                 "CREATE INDEX IF NOT EXISTS idx_spend_provider ON spend_events(provider)"
             )
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(spend_events)")}
-            if "api_key_id" not in columns:
-                # Ledgers created before per-key attribution: their rows keep NULL.
+            for column, column_type in _ADDED_COLUMNS.items():
+                if column in columns:
+                    continue
                 try:
-                    connection.execute("ALTER TABLE spend_events ADD COLUMN api_key_id TEXT")
+                    connection.execute(
+                        f"ALTER TABLE spend_events ADD COLUMN {column} {column_type}"
+                    )
                 except sqlite3.OperationalError as error:
                     # Another process added the column first.
                     if "duplicate column" not in str(error):
@@ -123,6 +146,9 @@ class SpendLedger:
         output_tokens: int = 0,
         recorded_at: float | None = None,
         api_key_id: str | None = None,
+        cached_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        prompt_cache_savings_usd: float = 0.0,
         retain_on_failure: bool = False,
     ) -> SpendRecord:
         """Persist a spend event and return the stored record.
@@ -138,6 +164,10 @@ class SpendLedger:
             recorded_at: Optional unix timestamp; defaults to now.
             api_key_id: Gateway API key the request was made with (a virtual
                 key id or a key fingerprint, never the secret).
+            cached_tokens: Prompt tokens read from the provider's prompt cache.
+            cache_write_tokens: Prompt tokens written to the provider's prompt cache.
+            prompt_cache_savings_usd: How much less ``cost_usd`` is than without
+                the provider's prompt cache; negative when writes cost more.
             retain_on_failure: Keep the record in memory when the write fails,
                 so :meth:`has_unsettled` reports it and :meth:`settle` retries it.
 
@@ -159,6 +189,9 @@ class SpendLedger:
             output_tokens=int(output_tokens),
             recorded_at=stamp,
             api_key_id=api_key_id,
+            cached_tokens=int(cached_tokens),
+            cache_write_tokens=int(cache_write_tokens),
+            prompt_cache_savings_usd=float(prompt_cache_savings_usd),
         )
         try:
             self._insert(record)
@@ -211,8 +244,9 @@ class SpendLedger:
                 """
                 INSERT INTO spend_events (
                     request_id, tenant, provider, model, cost_usd,
-                    input_tokens, output_tokens, recorded_at, api_key_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, output_tokens, recorded_at, api_key_id,
+                    cached_tokens, cache_write_tokens, prompt_cache_savings_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.request_id,
@@ -224,6 +258,9 @@ class SpendLedger:
                     record.output_tokens,
                     record.recorded_at,
                     record.api_key_id,
+                    record.cached_tokens,
+                    record.cache_write_tokens,
+                    record.prompt_cache_savings_usd,
                 ),
             )
             connection.commit()
@@ -280,7 +317,9 @@ class SpendLedger:
         with self._lock, self._connect() as connection:
             # nosec B608 - allowlisted WHERE fragments; values bound in params
             total_sql = (
-                "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) FROM spend_events"  # noqa: S608
+                "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*), "  # noqa: S608
+                "COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cache_write_tokens), 0), "
+                "COALESCE(SUM(prompt_cache_savings_usd), 0) FROM spend_events"
                 + ((" " + where) if where else "")  # nosec B608
             )
             total_row = connection.execute(total_sql, params).fetchone()
@@ -316,6 +355,9 @@ class SpendLedger:
             by_tenant=by_tenant,
             by_provider=by_provider,
             by_model=by_model,
+            cached_tokens=int(total_row[2]),
+            cache_write_tokens=int(total_row[3]),
+            prompt_cache_savings_usd=float(total_row[4]),
         )
 
     def key_spend(

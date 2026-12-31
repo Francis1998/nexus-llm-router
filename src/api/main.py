@@ -1862,13 +1862,7 @@ def get_spend(
     summary = get_spend_ledger().summary(
         tenant=tenant, provider=provider, model=model, api_key_id=api_key_id
     )
-    return SpendSummaryResponse(
-        total_cost_usd=summary.total_cost_usd,
-        request_count=summary.request_count,
-        by_tenant=summary.by_tenant,
-        by_provider=summary.by_provider,
-        by_model=summary.by_model,
-    )
+    return SpendSummaryResponse.from_summary(summary)
 
 
 def _require_master_key(request: Request) -> None:
@@ -1911,13 +1905,7 @@ def post_spend(payload: SpendRecordRequest) -> SpendSummaryResponse:
         output_tokens=payload.output_tokens,
     )
     summary = ledger.summary(tenant=payload.tenant)
-    return SpendSummaryResponse(
-        total_cost_usd=summary.total_cost_usd,
-        request_count=summary.request_count,
-        by_tenant=summary.by_tenant,
-        by_provider=summary.by_provider,
-        by_model=summary.by_model,
-    )
+    return SpendSummaryResponse.from_summary(summary)
 
 
 def _openai_error(error: GatewayError) -> JSONResponse:

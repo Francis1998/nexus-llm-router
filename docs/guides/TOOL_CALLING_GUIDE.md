@@ -139,7 +139,12 @@ Real output (mock providers; `router.latency_ms` trimmed):
       "finish_reason": "tool_calls"
     }
   ],
-  "usage": {"prompt_tokens": 9, "completion_tokens": 16, "total_tokens": 25},
+  "usage": {
+    "prompt_tokens": 9,
+    "completion_tokens": 16,
+    "total_tokens": 25,
+    "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}
+  },
   "router": {
     "content": "",
     "model_used": "gemini-3.8-flash",

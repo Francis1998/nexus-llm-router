@@ -3,7 +3,7 @@
 import json
 from bisect import bisect_right
 from collections.abc import AsyncIterator, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
@@ -15,7 +15,7 @@ from adapters.embeddings import (
     parse_google,
     post_embeddings,
 )
-from adapters.http_utils import JsonObject, json_object, nested_int
+from adapters.http_utils import JsonObject, json_object, token_count, unreported
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
     arguments_object,
@@ -26,7 +26,8 @@ from adapters.tool_calls import (
     stable_call_id,
     tool_finish_reason,
 )
-from router.config import list_rates
+from router.config import list_cached_rate, list_rates, utc_now
+from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
@@ -35,6 +36,21 @@ from router.schemas import (
     ToolCall,
     ToolCallFunction,
     ToolConfig,
+    UsageSide,
+)
+
+# From this date Google stores Gemini 4 prompts at 1.25x the input price. The answer's
+# ``usageMetadata`` does not say how many tokens were stored, so only the estimate
+# before a request can account for it.
+_GEMINI_4_PAID_WRITES_FROM = datetime(2027, 1, 12, tzinfo=UTC)
+_GEMINI_4_MODELS = frozenset(
+    {
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    }
 )
 
 
@@ -86,11 +102,11 @@ def _output_tokens(body: JsonObject) -> int:
     the candidates count already includes the thoughts, so they are not added
     twice.
     """
-    prompt = nested_int(body, ["usageMetadata", "promptTokenCount"])
-    tool_prompt = nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
-    candidates = nested_int(body, ["usageMetadata", "candidatesTokenCount"])
-    thoughts = nested_int(body, ["usageMetadata", "thoughtsTokenCount"])
-    total = nested_int(body, ["usageMetadata", "totalTokenCount"])
+    prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) or 0
+    tool_prompt = token_count(body, ["usageMetadata", "toolUsePromptTokenCount"]) or 0
+    candidates = token_count(body, ["usageMetadata", "candidatesTokenCount"]) or 0
+    thoughts = token_count(body, ["usageMetadata", "thoughtsTokenCount"]) or 0
+    total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
     if thoughts and total and total in (prompt + tool_prompt + candidates, prompt + candidates):
         return candidates
     return candidates + thoughts
@@ -106,12 +122,41 @@ def _input_tokens(body: JsonObject, output_tokens: int) -> int:
     ``promptTokenCount + output_tokens`` (without adding ``toolUsePromptTokenCount``),
     the prompt count already includes them, so they are not added twice.
     """
-    prompt = nested_int(body, ["usageMetadata", "promptTokenCount"])
-    tool_prompt = nested_int(body, ["usageMetadata", "toolUsePromptTokenCount"])
-    total = nested_int(body, ["usageMetadata", "totalTokenCount"])
+    prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) or 0
+    tool_prompt = token_count(body, ["usageMetadata", "toolUsePromptTokenCount"]) or 0
+    total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
     if tool_prompt and total and total == prompt + output_tokens:
         return prompt
     return prompt + tool_prompt
+
+
+def _usage(body: JsonObject, *, answered: bool) -> tuple[int, int, frozenset[UsageSide]]:
+    """Return billed input and output tokens, and which of them Gemini did not fully report.
+
+    A missing side is worked out from ``totalTokenCount`` when the other is known.
+    Gemini leaves out counts that are zero, so an empty answer without
+    ``candidatesTokenCount`` has no answer tokens. Thinking tokens stay in the
+    output when only the answer count is missing; the router adds its estimate.
+
+    Args:
+        body: Provider response body.
+        answered: Whether the answer has text or tool calls.
+    """
+    output_tokens = _output_tokens(body)
+    input_tokens = _input_tokens(body, output_tokens)
+    has_prompt = token_count(body, ["usageMetadata", "promptTokenCount"]) is not None
+    has_answer = token_count(body, ["usageMetadata", "candidatesTokenCount"]) is not None
+    total = token_count(body, ["usageMetadata", "totalTokenCount"]) or 0
+    if has_prompt and not has_answer and total > input_tokens + output_tokens:
+        return input_tokens, total - input_tokens, frozenset()
+    output_known = has_answer or not answered
+    if not has_prompt and output_known and total > output_tokens:
+        return total - output_tokens, output_tokens, frozenset()
+    return (
+        input_tokens,
+        output_tokens,
+        unreported(input_tokens if has_prompt else None, output_tokens if output_known else None),
+    )
 
 
 class GoogleGeminiAdapter(BaseProviderAdapter):
@@ -147,6 +192,17 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             "gemini-3.1-pro-preview": (0.0035, 0.0105),
             "gemini-3.5-flash": (0.0015, 0.009),
         }
+        # USD per 1K prompt tokens read from Gemini's cache, from Google's pricing
+        # page on 2026-12-31. The page has no Gemini 3.5 Flash, and Carbon's rate
+        # belongs to its PRICE_SCHEDULE entry.
+        self._cached_costs: dict[str, float] = {
+            "gemini-4-neon": 0.00015,
+            "gemini-helium": 0.000075,
+            "gemini-4-hydrogen": 0.000075,
+            "gemini-3.8-flash": 0.000075,
+            "gemini-3.5-flash-lite": 0.00003,
+            "gemini-3.1-pro-preview": 0.0002,
+        }
 
     async def complete(
         self,
@@ -181,17 +237,23 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         stop_reason: object = None
         if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
             stop_reason = candidates[0].get("finishReason")
-        output_tokens = _output_tokens(body)
-        input_tokens = _input_tokens(body, output_tokens)
-        return ProviderResponse(
+        input_tokens, output_tokens, missing = _usage(
+            body, answered=bool(content or tool_calls)
+        )
+        completion = ProviderResponse(
             content=content,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
+            cost_usd=0.0,
             finish_reason=tool_finish_reason(stop_reason, {"MAX_TOKENS"}, tool_calls),
             tool_calls=tool_calls,
+            prompt_cache=PromptCacheUsage(
+                cached_tokens=token_count(body, ["usageMetadata", "cachedContentTokenCount"]) or 0
+            ),
+            unreported_usage=missing,
         )
+        return self.bill(model, completion)
 
     async def embed(
         self, model: str, texts: Sequence[str], dimensions: int | None = None
@@ -217,12 +279,12 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         tool_config: ToolConfig | None = None,
         response_format: ResponseFormat | None = None,
     ) -> AsyncIterator[str | ProviderResponse]:
-        """Stream normalized Gemini text chunks, then the final response."""
+        """Yield the finished Gemini response, so it is billed first, then its text."""
         response = await self._complete_once(
             model, messages, max_tokens, tool_config, response_format
         )
-        yield response.content
         yield response
+        yield response.content
 
     def supports_response_format(self, model: str, format_type: str) -> bool:
         """Return whether Gemini offers the format: both JSON modes, on every model."""
@@ -239,6 +301,24 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         """Estimate Gemini completion cost at the list prices in effect at ``at``."""
         input_cost, output_cost = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
         return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+
+    def prompt_cache_rates(
+        self, model: str, input_tokens: int, *, at: datetime | None = None
+    ) -> PromptCacheRates | None:
+        """Return Gemini's cached-input rate at the list prices in effect at ``at``."""
+        if model not in self._costs:
+            return None
+        cached = list_cached_rate(model, self._cached_costs.get(model), at)
+        if cached is not None and model == "gemini-3.1-pro-preview" and input_tokens > 200_000:
+            cached *= 2
+        input_cost = list_rates(model, self._costs[model], at)[0]
+        paid_writes = model in _GEMINI_4_MODELS and (at or utc_now()) >= _GEMINI_4_PAID_WRITES_FROM
+        return PromptCacheRates(
+            input=input_cost,
+            cached=cached,
+            write=input_cost * 1.25 if paid_writes else None,
+            writes_by_default=paid_writes,
+        )
 
     async def health_check(self) -> bool:
         """Return whether Google credentials are configured."""

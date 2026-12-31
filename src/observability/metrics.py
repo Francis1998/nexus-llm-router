@@ -15,6 +15,11 @@ router_cost_usd_total = Counter(
     "Total routed completion and embedding cost in USD.",
     ["provider", "model"],
 )
+provider_cached_tokens_total = Counter(
+    "provider_cached_tokens_total",
+    "Prompt tokens providers served from their own prompt cache.",
+    ["provider", "model"],
+)
 router_latency_seconds = Histogram(
     "router_latency_seconds",
     "End-to-end router latency in seconds.",
