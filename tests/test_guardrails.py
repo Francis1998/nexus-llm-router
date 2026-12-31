@@ -132,13 +132,49 @@ def test_json_escapes_do_not_hide_text_in_tool_arguments_or_results() -> None:
 
 
 def test_separate_json_strings_are_not_read_as_one_text() -> None:
-    rule = deny(literals=["project falcon"], patterns=[r"project\W{1,3}falcon"])
-    assert detail(rule, '["project", "falcon"]', role="tool") == ()
+    rule = deny(literals=["project falcon"], patterns=[r"project\W{1,9}falcon"])
+    for separate in (
+        '["project","falcon"]',
+        '["project", "falcon"]',
+        '{"project":"falcon"}',
+        'Error: {"project": 1, "falcon": 2}',
+    ):
+        assert detail(rule, separate, role="tool") == (), separate
     assert detail(rule, r'["project", "x", "project\t\u0066alcon"]') == (
         "literals[0]",
         "patterns[0]",
     )
     assert detail({"check": "pii"}, '["415", "555", "1234"]', role="tool") == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"note":"project - falcon"}',
+        '{"project - falcon":1}',
+        '{"note":"project - falcon","note":"other"}',
+        r'[{"note":["\u0070roject\n\u200bfalcon"]}]',
+        r'{"nested":"{\"note\":\"project - falcon\"}"}',
+        'Error: ["project - falcon"]',
+        'See {"a":1}: project - falcon',
+        '{"a":1} project - falcon',
+        '{"a":1, project - falcon',
+        '["project","falcon"] and more',  # not JSON as a whole, so it is read as plain text
+    ],
+)
+def test_json_does_not_hide_a_pattern_match(text: str) -> None:
+    assert detail(deny(patterns=[r"project\W{1,9}falcon"]), text) == ("patterns[0]",)
+
+
+def test_patterns_see_json_numbers_and_the_error_prefix() -> None:
+    assert detail(deny(patterns=[r"\b\d{16}\b"]), '{"card":4111111111111111}') == ("patterns[0]",)
+    assert detail(deny(patterns=[r"^-?1\.5e3$"]), '{"n":[true,null,-1.5e3]}') == ("patterns[0]",)
+    assert detail(deny(patterns=["^9{100}"]), '{"n":%s}' % ("9" * 5_000)) == ("patterns[0]",)
+    assert detail(deny(patterns=["^error"]), 'Error: {"a":1}', role="tool") == ("patterns[0]",)
+
+
+def test_a_literal_can_name_a_json_key_with_its_value() -> None:
+    assert detail(deny(literals=['"delete_all": true']), '{"delete_all": true}') == ("literals[0]",)
 
 
 def test_anchors_apply_to_each_decoded_json_string() -> None:

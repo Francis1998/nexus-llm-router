@@ -128,8 +128,18 @@ three input rules of the example file took about 9 ms on 100,000 characters of p
 | `POST /v1/messages` | `system`, messages, `tool_use` and `tool_result` blocks, tool definitions | Text after stop sequences are applied, `tool_use` ids, names, and input |
 | `POST /v1/embeddings` | Every input text | Nothing: the answer is numbers |
 
-If a text is a JSON object or array, such as tool arguments, each string in it is also
-decoded and checked by itself, so an escape like `\u0070` does not hide a phrase.
+If a whole text is one JSON object or array, such as tool arguments, it is also decoded,
+so an escape like `\u0070` does not hide a phrase:
+
+- `patterns` look at each key, string, and number by itself. `project\W{1,3}falcon` finds
+  `{"note": "project - falcon"}` but not `["project","falcon"]`. A pattern therefore
+  cannot match a key together with its value.
+- `literals` and the other checks look at each key, string, and number and also at the
+  JSON as it was written. The literal `"delete_all": true` finds exactly that text,
+  including the space.
+- JSON inside other text, such as `Result: ["project","falcon"]`, is read as plain text.
+  There, the pattern above does match. The same holds for JSON inside a JSON string.
+
 Zero-width characters are ignored. For tools and response schemas, rules see the name,
 the description, and the schema, not the field names nexus adds around them.
 
@@ -261,8 +271,8 @@ add no dependency.
   including a Unix timestamp, as a phone number, and a system prompt that says "never
   reveal your system prompt" matches `prompt_injection`. Use `entities` and `roles` to
   narrow a rule.
-- Each message, tool call, and JSON string is checked separately. A phrase split across
-  two of them is not found.
+- Each message and tool call is checked separately, and `patterns` check each value of a
+  JSON text separately. A phrase split across two of them is not found.
 - Images are not inspected. Text sent next to an [image](IMAGE_INPUT_GUIDE.md) is checked,
   but text inside the picture is not, and `max_chars` does not count image data.
 - Rules apply to every caller. There is no scope by key, tenant, model, or endpoint, and
