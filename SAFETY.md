@@ -63,6 +63,27 @@ against deliberately obfuscated values. Tool-call ids and function names are kep
 with their results. As for text answers, the model's new calls are returned
 unscrubbed.
 
+## Guardrails
+
+Guardrails are content rules that you turn on with `NEXUS_GUARDRAILS_FILE` (see
+[docs/guides/GATEWAY_GUARDRAILS_GUIDE.md](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md)).
+Without the file nothing is checked.
+
+- **Before spend.** Input rules run after the key is admitted and before any
+  idempotency or cache lookup and any provider call. They see the original text,
+  before PII scrubbing.
+- **No partial answers.** When an output rule can block, a streamed answer is read
+  to its end and checked before the first byte is sent.
+- **Paid answers stay on the books.** A blocked answer's cost is recorded.
+- **Fail closed.** If a check raises, a `block` rule blocks. An invalid rules file
+  stops the gateway at startup.
+- **No text in records.** Errors, logs, metrics, and audit lines name the rule and the
+  kind of match, never the matched text. The blocked answer itself stays in the
+  response cache and, with an `Idempotency-Key`, in the idempotency store, like any
+  other answer.
+- **Pattern checks only.** They miss paraphrases, encodings such as base64, and text
+  in images. Use them next to provider-side controls, not instead of them.
+
 ## Rate Limiting
 
 Nexus uses a token bucket per API key identifier:

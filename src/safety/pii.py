@@ -25,6 +25,34 @@ _AT_DOMAIN = re.compile(r"(?:@|\\u0040)[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 # digit, a ``(``, or a ``+`` so the whole number is replaced.
 PHONE_PATTERN = re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\w)")
 
+_AT_SIGN = re.compile(r"@|\\u0040")
+# Longest local part and domain of an address (RFC 5321).
+_EMAIL_LOCAL_CHARS = 64
+_EMAIL_DOMAIN_CHARS = 255
+
+
+def find_pii(text: str) -> tuple[str, ...]:
+    """Return which kinds of PII the scrubber's patterns find in ``text``.
+
+    ``EMAIL_PATTERN`` needs quadratic time on a long text with many dots, so only the
+    characters around each ``@`` are searched.
+
+    Args:
+        text: Text to inspect.
+
+    Returns:
+        ``email`` and/or ``phone``; never the matched text.
+    """
+    kinds: list[str] = []
+    for sign in _AT_SIGN.finditer(text):
+        start = max(0, sign.start() - _EMAIL_LOCAL_CHARS)
+        if EMAIL_PATTERN.search(text[start : sign.end() + _EMAIL_DOMAIN_CHARS]):
+            kinds.append("email")
+            break
+    if PHONE_PATTERN.search(text):
+        kinds.append("phone")
+    return tuple(kinds)
+
 
 def redact_emails(text: str, replacement: str = "[REDACTED_EMAIL]") -> str:
     """Return ``EMAIL_PATTERN.sub(replacement, text)``, computed in linear time."""

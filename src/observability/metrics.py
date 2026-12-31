@@ -54,6 +54,12 @@ budget_alert_deliveries_total = Counter(
     ["outcome"],
 )
 
+guardrail_hits_total = Counter(
+    "guardrail_hits_total",
+    "Guardrail rules that matched or could not be checked, by rule, stage, and action.",
+    ["rule", "stage", "action"],
+)
+
 
 class BoundedLabelValues:
     """Admit at most ``limit`` distinct label values; later ones share one label.

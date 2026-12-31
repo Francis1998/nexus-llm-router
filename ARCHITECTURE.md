@@ -234,10 +234,29 @@ change a request's outcome. `GET /v1/keys/{key_id}/alerts` and
 `POST /v1/alerts/test` (`src/api/alerts.py`) are master-key only. See
 [docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md).
 
+## Guardrails
+
+With `NEXUS_GUARDRAILS_FILE` set, the operator's rules run at two points:
+
+```text
+_admit_caller (key, budget, rate limits)
+  -> RequestGuard.check_input: every text for the provider       -> 400 guardrail_blocked
+  -> Idempotency-Key lookup -> response cache -> router -> provider -> spend settled
+  -> answer stored (Idempotency-Key, cache)
+  -> RequestGuard.check_output: the body the client would get    -> 400 guardrail_blocked
+```
+
+`src/safety/guardrails.py` loads and evaluates the rules; `src/api/guardrails.py`
+collects texts and records hits. Replayed and cached answers pass the same output
+check. When an output rule can block, a streamed answer is read to its end first, so
+nothing is sent before the check. See the
+[guardrails guide](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md).
+
 ## Audit Log
 
 The JSONL is a completion ledger, not a transcript of every transition. A
-cache hit, idempotency replay, or refused request doesn't append a row.
+cache hit, idempotency replay, or refused request doesn't append a row, except that
+each guardrail hit appends one (`record_type: "guardrail"`).
 Correlate a completed HTTP response's `router.request_id` (Chat Completions)
 with `request_id` here; look in structured gateway logs for
 `provider_attempt_skipped` when a budget check refused a candidate.
@@ -412,7 +431,7 @@ next request with X-Router-Strategy: feedback-aware -> Decide reads the totals
 Nexus emits:
 
 - Structured JSON logs through `structlog`
-- Prometheus metrics from `/metrics`, including `router_feedback_total{metric, model}` for feedback writes and `budget_alerts_total{type}` / `budget_alert_deliveries_total{outcome}` for budget alerts
+- Prometheus metrics from `/metrics`, including `router_feedback_total{metric, model}` for feedback writes and `budget_alerts_total{type}` / `budget_alert_deliveries_total{outcome}` for budget alerts, and `guardrail_hits_total{rule, stage, action}` for guardrail hits
 - OpenTelemetry traces via FastAPI instrumentation
 - Grafana dashboard from `dashboards/grafana.json`
 

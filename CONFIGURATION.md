@@ -2182,9 +2182,24 @@ contain the secret. Per key, `soft_budget_usd` must stay below
 [docs/guides/BUDGET_ALERTS_GUIDE.md](docs/guides/BUDGET_ALERTS_GUIDE.md).
 
 
+## Gateway guardrails
+
+```dotenv
+NEXUS_GUARDRAILS_FILE=docs/examples/guardrails.json
+```
+
+`NEXUS_GUARDRAILS_FILE` names a JSON file of content rules for live requests and
+answers. It is unset by default, and then no rule runs. The file is read once, when
+the gateway starts: a missing or invalid file, or a blank value, stops the start, so
+restart after a change. Fields, limits, and behaviour are in the
+[guardrails guide](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md). Test a file with
+`python -m api.guardrails_check --file FILE --text TEXT`.
+
 ## Prompt injection gateway
 
-Optional pre-route gateway thresholds for allow/redact/block. See `docs/guides/PROMPT_INJECTION_GATEWAY_GUIDE.md`.
+A library component with allow/redact/block thresholds. Live traffic uses its
+patterns through the `prompt_injection` [guardrail](#gateway-guardrails). See
+`docs/guides/PROMPT_INJECTION_GATEWAY_GUIDE.md`.
 
 ## Gateway Guards
 

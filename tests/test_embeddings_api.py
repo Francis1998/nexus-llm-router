@@ -33,6 +33,7 @@ from router.embeddings import EMBEDDING_MODELS, texts_digest
 from router.engine import NexusRouter
 from router.schemas import ChatMessage, RouterRequest, RoutingStrategyName
 from safety.gateway_guards import GatewayGuardService
+from safety.guardrails import parse_guardrails
 from safety.idempotency import IdempotencyStore
 from safety.spend_ledger import SpendLedger
 from safety.tenant_rate_limiter import TenantRateLimiter
@@ -645,6 +646,20 @@ def test_idempotency_key_needs_a_batch_small_enough_to_store(
     assert _error(refused) == (400, "invalid_value", "Idempotency-Key")
     assert len(gw.adapters["openai"].calls) == 1
     assert gw.embed(**largest | {"input": ["text"] * 66}).status_code == 200
+
+
+def test_blocked_request_with_an_idempotency_key_counts_toward_the_rpm_limit(
+    gateway: Callable[..., Gateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rule = {"name": "short", "stage": "input", "check": "max_chars", "action": "block"}
+    rules = parse_guardrails(json.dumps({"guardrails": [rule | {"max_chars": 20}]}).encode())
+    monkeypatch.setattr(main, "get_guardrails", lambda: rules)
+    gw = gateway(auth_mode="virtual_keys", master_key=MASTER_KEY)
+    headers = gw.create_key(rpm_limit=2) | {"Idempotency-Key": "batch-1"}
+    assert gw.embed(headers).status_code == 200
+    assert gw.embed(headers, input="x" * 21).status_code == 400
+    assert gw.embed(headers, input="x" * 21).status_code == 429
+    assert gw.embed(headers).status_code == 200  # a replay stays exempt
 
 
 def test_replay_works_after_the_budget_is_spent(gateway: Callable[..., Gateway]) -> None:
