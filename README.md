@@ -1,6 +1,6 @@
 # nexus-llm-router
 
-![Test functions](https://img.shields.io/badge/tests-2586%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
+![Test functions](https://img.shields.io/badge/tests-2630%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) [![CI](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Francis1998/nexus-llm-router/actions/workflows/ci.yml)
 
 > Intelligent multi-LLM routing middleware with task-aware model selection, cost optimization, fallback safety, and a drop-in OpenAI-compatible API.
 
@@ -110,7 +110,8 @@ Nexus is designed for AI infrastructure engineers running multi-model production
 | Reliability | per-provider circuit breakers, health-ranked fallback chains, and no fallback splicing once a stream has started | [Failover-priority guide](docs/guides/FAILOVER_PRIORITY_GUIDE.md), [Fallback scoreboard guide](docs/guides/FALLBACK_SCOREBOARD_GUIDE.md) |
 | Cost control | provider list prices (including long-prompt tiers and announced price changes, applied on their date), pre-dispatch budget caps, a durable spend ledger, and Prometheus cost metrics | [Built-in model catalog](CONFIGURATION.md#built-in-model-catalog) |
 | Gateway guards | API keys reduced to non-reversible fingerprints (or admitted only as issued virtual keys), per-key and per-tenant (`X-Tenant-Id`) rate limits, `Idempotency-Key` replay, and an exact-match response cache | [Gateway guards guide](docs/guides/GATEWAY_GUARDS_GUIDE.md), [Response cache guide](docs/guides/RESPONSE_CACHE_GUIDE.md) |
-| Safety | domain-aware routing (`rule-based` tries Claude Opus 5.5 first for medical and legal prompts), optional PII scrubbing, and a durable audit log of successful completions. The prompt-injection and model-deprecation checks are library components, not default API gates. | [SAFETY.md](SAFETY.md), [SECURITY.md](SECURITY.md) |
+| Guardrails | Rules in a JSON file (`NEXUS_GUARDRAILS_FILE`, off by default) block or only record requests and answers that contain denied phrases, credentials, contact data, prompt-injection phrases, or too much text. They apply to Chat, Responses, and Messages, to streams, tool calls, cached and replayed answers, and to embedding inputs. | [Guide, example file, and demo](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md) |
+| Safety | domain-aware routing (`rule-based` tries Claude Opus 5.5 first for medical and legal prompts), optional PII scrubbing, and a durable audit log of successful completions. Content checks on live traffic, including prompt injection, are off until you set a [guardrails file](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md). The model-deprecation check only logs a warning. | [SAFETY.md](SAFETY.md), [SECURITY.md](SECURITY.md) |
 | Observability | Prometheus metrics, Grafana via Docker Compose, OpenTelemetry spans, and structured logs | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Advisors | offline, human-in-the-loop advisors for serving-stack signals such as KV cache, speculative decoding, batching, and MoE routing | [Advisor catalog](docs/ADVISOR_CATALOG.md) |
 
@@ -164,6 +165,7 @@ A freshly routed completion moves `RECEIVED → CLASSIFIED → ROUTED → DISPAT
 | rate answers and route by user feedback | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) |
 | give each team its own API key, budget, and model list | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) |
 | get a signed webhook before a key runs out of budget | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) |
+| stop credentials or confidential names in prompts and answers | [Gateway guardrails guide](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md) |
 | manage versioned prompt templates with labels & rollback | [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) |
 | configure strategies, budgets, limits, and models | [CONFIGURATION.md](CONFIGURATION.md) |
 | understand the request lifecycle | [ARCHITECTURE.md](ARCHITECTURE.md) |
@@ -389,6 +391,10 @@ Prompt-cache billing: three models are asked about the same long handbook twice,
 
 ![Nexus prompt-cache billing demo](assets/demo/prompt-cache-billing.gif)
 
+Guardrails (`NEXUS_GUARDRAILS_FILE`): a rules file is tested offline, then the gateway blocks a token in a prompt and a codename in a streamed answer, and records an injection attempt (mock providers; [guide](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md)):
+
+![Nexus gateway guardrails demo](assets/demo/gateway-guardrails.gif)
+
 Tool calling (`tools` → `tool_calls` → the client's `role: "tool"` result → the final answer, then the streamed `delta.tool_calls` chunks and a rejected orphan result) against the mock-provider server:
 
 ![Nexus tool calling demo](assets/demo/tool-calling.gif)
@@ -580,7 +586,7 @@ Soft rate-limit avoidance demo:
 - **GatewayGuardService**: composed Idempotency-Key replay + hard X-Tenant-Id rate limits on chat completions — see `docs/guides/GATEWAY_GUARDS_GUIDE.md`
 - **ModelCapabilityCatalog**: refreshable capability map — see `docs/guides/CAPABILITY_CATALOG_GUIDE.md`
 - **IdempotencyStore**: durable Idempotency-Key response replay — see `docs/guides/IDEMPOTENCY_STORE_GUIDE.md`
-- **PromptInjectionGateway**: pre-route allow/redact/block injection control — see `docs/guides/PROMPT_INJECTION_GATEWAY_GUIDE.md`
+- **PromptInjectionGateway**: allow/redact/block injection detector, used by the `prompt_injection` [guardrail](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md) — see `docs/guides/PROMPT_INJECTION_GATEWAY_GUIDE.md`
 - **Virtual keys** (`NEXUS_AUTH_MODE=virtual_keys`, `/v1/keys`, `GET /v1/key/info`): admin-issued gateway keys with per-key budgets per UTC window (`1h`, `1d`, `1mo`, ...), model allowlists enforced in routing and fallbacks, RPM limits, expiry, tenant binding, blocking, rotation, and revocation; spend and audit records carry the key id, never the secret — see `docs/guides/VIRTUAL_KEYS_GUIDE.md`
 - **Budget alerts** (`NEXUS_BUDGET_ALERTS_ENABLED`, `GET /v1/keys/{key_id}/alerts`, `POST /v1/alerts/test`): per-key `soft_budget_usd` and `alert_thresholds`; `budget.threshold_crossed`, `budget.soft_limit_crossed`, and `budget.exhausted` (first 402 per window) recorded exactly once per key and budget window in SQLite, audit-logged, counted in Prometheus, and delivered from an outbox to Standard Webhooks signed endpoints (`webhook-id`, `webhook-timestamp`, `webhook-signature`) with exponential-backoff retries; https-only, public-address targets — see `docs/guides/BUDGET_ALERTS_GUIDE.md`
 - **Versioned Prompt Registry** (`NEXUS_PROMPTS_PATH`, `/v1/prompts`, `prompt_id` on `/v1/chat/completions`): immutable prompt versions with SHA-256 digests, single-pass `{{variable}}` rendering, environment label promotion/rollback (`production`, `staging`), dry-run `/render`, virtual-key allowlist enforcement, `X-Nexus-Prompt-*` response headers, and durable audit provenance — see `docs/guides/PROMPT_REGISTRY_GUIDE.md`
@@ -833,6 +839,7 @@ Select a strategy with `X-Router-Strategy`:
 | [Feedback loop guide](docs/guides/FEEDBACK_LOOP_GUIDE.md) | Request feedback API, Wilson/normal summaries, and `feedback-aware` Thompson-sampling routing |
 | [Virtual keys guide](docs/guides/VIRTUAL_KEYS_GUIDE.md) | Admin-issued gateway keys with per-key budgets and windows, model allowlists, RPM limits, expiry, rotation, and revocation, enforced on every model endpoint |
 | [Budget alerts guide](docs/guides/BUDGET_ALERTS_GUIDE.md) | Soft budgets and threshold alerts for virtual keys, delivered once per window as signed Standard Webhooks with retries, history, a test event, and an SSRF guard |
+| [Gateway guardrails guide](docs/guides/GATEWAY_GUARDRAILS_GUIDE.md) | Block or record requests and answers by content: rules file, checks, streaming, audit events, offline test command, limits |
 | [Prompt registry guide](docs/guides/PROMPT_REGISTRY_GUIDE.md) | Durable SQLite versioned prompt templates (`/v1/prompts`), environment labels & instant rollback, dry-run rendering, and first-class `prompt_id` execution on `/v1/chat/completions` with SHA-256 audit provenance |
 | [Use cases](docs/guides/USE_CASES.md) | Three end-to-end scenarios (cost control, OpenAI SDK migration with tenant guards, regulated domains) with real output |
 | [Advisor catalog](docs/ADVISOR_CATALOG.md) | Every advisor entry with its guide and module |

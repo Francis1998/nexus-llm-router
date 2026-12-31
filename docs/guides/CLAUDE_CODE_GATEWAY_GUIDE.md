@@ -455,7 +455,7 @@ names, never tool inputs or results.
 | 403 `permission_error` | The virtual key may not use the requested (or mapped) model. |
 | 429 `rate_limit_error` | Per-key router rate limit, virtual-key RPM, or `X-Tenant-Id` bucket. |
 | 500 `api_error` | Gateway errors, including a `NEXUS_MESSAGES_MODEL_MAP` target outside the catalog. |
-| 502 `api_error` | The model finished a tool call whose arguments are not a JSON object, `NaN` and `Infinity` included (`the routed model returned tool call '<id>' (<name>) whose arguments are not a JSON object ...`); nexus never turns it into a `tool_use` with other input, does not cache it, ignores such an entry that `/v1/chat/completions` cached under the same key, and a retry routes again. |
+| 502 `api_error` | The model finished a tool call whose arguments are not a JSON object, `NaN` and `Infinity` included (`the routed model returned a tool call (number 1 of 2) whose arguments are not a JSON object ...`); nexus never turns it into a `tool_use` with other input, does not cache it, ignores such an entry that `/v1/chat/completions` cached under the same key, and a retry routes again. |
 | 503 `overloaded_error` | Every provider attempt failed. |
 
 Real error bodies (mock providers):

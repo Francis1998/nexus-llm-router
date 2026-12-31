@@ -5,6 +5,9 @@ Gemini 4 Carbon / Kimi K3.1 Pro traffic. Classic pattern matching with
 `allow` / `redact` / `block` actions — distinct from the
 `prompt-injection-risk-shed` *routing* strategy.
 
+> To run these patterns on live API traffic, add a `prompt_injection` rule to a
+> [guardrails file](GATEWAY_GUARDRAILS_GUIDE.md). This page describes the Python class.
+
 ## Why
 
 Routing-only shedding still forwards malicious prompts to a (cheaper) model.

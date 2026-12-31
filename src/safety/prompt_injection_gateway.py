@@ -82,6 +82,8 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str], float], ...] = (
         0.7,
     ),
 )
+MAX_RISK = max(weight for _, _, weight in _PATTERNS)
+"""Highest risk any pattern scores; a higher threshold would never match."""
 
 
 class PromptInjectionGateway:

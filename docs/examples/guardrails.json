@@ -1,0 +1,38 @@
+{
+  "guardrails": [
+    {
+      "name": "no-credentials-in",
+      "stage": "input",
+      "check": "secrets",
+      "action": "block"
+    },
+    {
+      "name": "injection-watch",
+      "stage": "input",
+      "check": "prompt_injection",
+      "action": "observe",
+      "roles": ["user", "tool"]
+    },
+    {
+      "name": "long-input",
+      "stage": "input",
+      "check": "max_chars",
+      "action": "block",
+      "max_chars": 200000
+    },
+    {
+      "name": "codenames-out",
+      "stage": "output",
+      "check": "deny_patterns",
+      "action": "block",
+      "literals": ["project falcon"],
+      "patterns": ["\\bEMP-\\d{6}\\b"]
+    },
+    {
+      "name": "contact-data-out",
+      "stage": "output",
+      "check": "pii",
+      "action": "observe"
+    }
+  ]
+}
