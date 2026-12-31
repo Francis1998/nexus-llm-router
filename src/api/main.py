@@ -1438,7 +1438,12 @@ async def _create_embeddings(
         embeddings=True,
     )
     guard = _request_guard(caller, EMBEDDINGS_PATH)
-    guard.check_input(lambda: [TextSegment("user", text) for text in texts])
+    try:
+        guard.check_input(lambda: [TextSegment("user", text) for text in texts])
+    except GatewayError:
+        if idempotency_key:  # Not metered yet, because a replay is exempt from the limits.
+            _meter_embeddings(request, caller, model.model, x_tenant_id)
+        raise
     # The provider charges for a call that has started, so a cancelled request must not
     # stop it: its spend is recorded and its answer stored for a repeat of the key.
     call = asyncio.create_task(

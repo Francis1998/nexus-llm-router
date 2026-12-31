@@ -462,6 +462,17 @@ def test_tool_call_id_in_an_answer_is_checked(
     assert "no-keys" in error_message(api, gateway.ask(api, stream=stream, **build()))
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_error_about_a_broken_tool_call_does_not_quote_the_model(
+    gateway: Gateway, stream: bool
+) -> None:
+    gateway.use(INPUT_BLOCK | {"stage": "output"})
+    gateway.provider.arguments, gateway.provider.call_id = "not json", SECRET
+    response = gateway.ask(MESSAGES, stream=stream, **anthropic_tools())
+    assert response.status_code == 502
+    assert SECRET not in response.text
+
+
 def test_refusal_text_is_checked(gateway: Gateway) -> None:
     gateway.use(OUTPUT_BLOCK)
     gateway.provider.refusal = "I cannot discuss Project Falcon."

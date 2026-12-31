@@ -255,6 +255,18 @@ def test_json_nested_too_deeply_is_a_failed_check() -> None:
     assert [(hit.rule, hit.error) for hit in hits] == [("a", "RecursionError")]
 
 
+def test_command_does_not_call_a_skipped_check_passed(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "rules.json"
+    limit = RULE | {"name": "limit", "check": "max_chars", "max_chars": 5}
+    path.write_text(json.dumps({"guardrails": [RULE | {"name": "keys"}, limit]}))
+    assert check_command(["--file", str(path), "--text", "ghp_" + "a" * 36]) == 1
+    keys, over = capsys.readouterr().out.splitlines()[1:3]
+    assert "skipped" in keys and "pass" not in keys
+    assert "over_limit" in over
+
+
 def test_command_reports_each_rule_without_the_text(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

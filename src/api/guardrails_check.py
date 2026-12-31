@@ -53,11 +53,16 @@ def report(rules: Guardrails, stage: Stage, role: Role, text: str) -> int:
     segment = TextSegment("assistant" if stage == "output" else role, text)
     hits = {hit.rule: hit for hit in rules.check(stage, lambda: [segment])}
     width = max(len(rule.name) for rule in rules.rules)
+    too_long = any(hit.check == "max_chars" and hit.action == "block" for hit in hits.values())
     for rule in rules.rules:
-        if rule.stage == stage:
-            skipped = not rule.covers(segment)
-            verdict = f"skipped (role {role})" if skipped else _verdict(hits.get(rule.name))
-            print(f"  {rule.name:<{width}}  {rule.action:<7}  {verdict}")
+        if rule.stage != stage:
+            continue
+        verdict = _verdict(hits.get(rule.name))
+        if not rule.covers(segment):
+            verdict = f"skipped (role {role})"
+        elif too_long and rule.check != "max_chars":
+            verdict = "skipped (a max_chars rule blocks the text)"
+        print(f"  {rule.name:<{width}}  {rule.action:<7}  {verdict}")
     blocking = next((hit for hit in hits.values() if hit.action == "block"), None)
     if blocking is None:
         print("result: allowed")

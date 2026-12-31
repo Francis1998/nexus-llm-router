@@ -687,10 +687,11 @@ def complete_message(
     text, matched = apply_stop_sequences(router_response.content, stop_sequences)
     calls = [] if matched is not None else router_response.tool_calls
     if not decodable_tool_calls(router_response.model_copy(update={"tool_calls": calls})):
-        broken = next(call for call in calls if json_object(call.function.arguments) is None)
+        # Named by position: ids and names come from the model, and a guardrail may block them.
+        broken = [json_object(call.function.arguments) is None for call in calls].index(True)
         raise GatewayError(
             502,
-            f"the routed model returned tool call '{broken.id}' ({broken.function.name}) whose "
+            f"the routed model returned a tool call (number {broken + 1} of {len(calls)}) whose "
             "arguments are not a JSON object; nexus does not turn it into a tool_use block. "
             "Retry the request.",
             error_type="server_error",
