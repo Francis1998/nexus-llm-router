@@ -10589,7 +10589,7 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
             "webhook",
         }
     ),
-    ANTHROPIC_FAST_MODEL: frozenset({"tools", "streaming", "long_context"}),
+    ANTHROPIC_FAST_MODEL: frozenset({"tools", "streaming", "long_context", "vision"}),
     GEMINI_PRO_MODEL: frozenset({"vision", "tools", "long_context", "json", "streaming", "audio"}),
     # Gemini 4 Argon: deprecated (Google serves it with Carbon from 2026-12-15), so
     # operators who still pin it in a custom catalog keep the capabilities it had.

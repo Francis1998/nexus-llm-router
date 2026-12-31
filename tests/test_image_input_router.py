@@ -273,6 +273,16 @@ async def test_models_without_vision_and_older_adapters_are_never_sent_images(
         await router.complete(_request(image_part(PNG), key_limits=only_blind))
 
 
+async def test_every_default_model_can_serve_an_image(tmp_path: Path) -> None:
+    router = _router(
+        tmp_path, {name: RecordingAdapter(name) for name in PROVIDERS}, rate_limit_capacity=10_000
+    )
+    for model in default_model_catalog():
+        limits = KeyLimits(allowed_models=frozenset({model}))
+        response = await router.complete(_request(image_part(PNG), key_limits=limits))
+        assert response.model_used == model
+
+
 async def test_multimodal_prefer_sees_real_images(tmp_path: Path) -> None:
     adapters = {name: RecordingAdapter(name) for name in PROVIDERS}
     router = _router(tmp_path, adapters)

@@ -180,7 +180,7 @@ Anthropic refuses blank text blocks.
 The strategy ranks models as usual. Nexus then keeps the models that satisfy both rules:
 
 1. The capability data lists `vision` for the model (`nexus.capabilities` in
-   [`GET /v1/models`](MODELS_API_GUIDE.md)).
+   [`GET /v1/models`](MODELS_API_GUIDE.md)). Every model of the default catalog has it.
 2. The provider takes every image type in the request. A GIF therefore skips Gemini.
 
 Skipped models are named in `router.rationale`
@@ -272,9 +272,6 @@ that nexus passes on with code `provider_rejected_request`, without trying a fal
 - **Chat Completions only.** `/v1/messages` and `/v1/responses` still refuse images with a
   400, so images pasted into Claude Code are not routed.
 - **No images in `system`, `assistant`, or `tool` messages.**
-- **Claude Haiku 5.5 is skipped.** Anthropic lists it as able to read images, but nexus's
-  capability data does not list `vision` for it yet. Declare it as shown
-  [above](#routing-and-fallbacks) to use it.
 - **Older OpenAI models are skipped.** Images go to GPT-6.x and to the few earlier models
   with the same token rule (`_IMAGE_MODELS` in `src/adapters/openai.py`), because the
   estimate does not cover the others.
