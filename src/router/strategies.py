@@ -5,7 +5,7 @@ import re
 import sqlite3
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -10589,7 +10589,7 @@ _KNOWN_MODEL_CAPABILITIES: dict[str, frozenset[str]] = {
             "webhook",
         }
     ),
-    ANTHROPIC_FAST_MODEL: frozenset({"tools", "streaming", "long_context"}),
+    ANTHROPIC_FAST_MODEL: frozenset({"tools", "streaming", "long_context", "vision"}),
     GEMINI_PRO_MODEL: frozenset({"vision", "tools", "long_context", "json", "streaming", "audio"}),
     # Gemini 4 Argon: deprecated (Google serves it with Carbon from 2026-12-15), so
     # operators who still pin it in a custom catalog keep the capabilities it had.
@@ -11822,10 +11822,18 @@ class ToolCallingPreferStrategy(RoutingStrategy):
         )
 
 
+class ImageGuard(Protocol):
+    """Read-only view of the engine's image check (live capabilities and adapters)."""
+
+    def supports_image_input(self, model: str, mime_types: Collection[str]) -> bool:
+        """Return whether ``model`` can serve a request with images of ``mime_types``."""
+
+
 class MultimodalInputPreferStrategy(RoutingStrategy):
     """Prefer vision/multimodal-capable models when media inputs are present.
 
-    When ``metadata.has_images`` or ``metadata.has_audio`` is truthy, rank
+    When the messages carry images, or ``metadata.has_images`` or
+    ``metadata.has_audio`` is truthy, rank
     healthy domain-eligible candidates by whether they support vision /
     multimodal inputs, then by quality (descending) and cost (ascending).
     Capability is resolved from ``metadata.multimodal_models``,
@@ -11847,9 +11855,15 @@ class MultimodalInputPreferStrategy(RoutingStrategy):
         model_catalog: Mapping[str, ModelCandidate],
         provider_health: ProviderHealth,
         capability_map: Mapping[str, frozenset[str]] | None = None,
+        image_guard: ImageGuard | None = None,
     ) -> None:
-        """Initialize multimodal-input-prefer routing."""
+        """Initialize multimodal-input-prefer routing.
+
+        ``image_guard`` keeps the ranking in step with the models the engine will
+        try for a request that carries images.
+        """
         super().__init__(model_catalog)
+        self._image_guard = image_guard
         self._provider_health = provider_health
         self._capability_map: Mapping[str, frozenset[str]] = (
             _KNOWN_MODEL_CAPABILITIES if capability_map is None else capability_map
@@ -11873,9 +11887,11 @@ class MultimodalInputPreferStrategy(RoutingStrategy):
 
     @classmethod
     def _wants_multimodal(cls, request: RouterRequest) -> bool:
-        """Return whether the request declares image or audio inputs."""
-        return cls._is_truthy(request.metadata.get("has_images")) or cls._is_truthy(
-            request.metadata.get("has_audio")
+        """Return whether the request carries images or declares image or audio inputs."""
+        return (
+            bool(request.images)
+            or cls._is_truthy(request.metadata.get("has_images"))
+            or cls._is_truthy(request.metadata.get("has_audio"))
         )
 
     @staticmethod
@@ -11910,6 +11926,13 @@ class MultimodalInputPreferStrategy(RoutingStrategy):
 
     def _supports_multimodal(self, model: str, request: RouterRequest) -> bool:
         """Return whether a model is treated as vision/multimodal capable."""
+        mime_types = {image.mime_type for image in request.images}
+        if (
+            mime_types
+            and self._image_guard is not None
+            and not self._image_guard.supports_image_input(model, mime_types)
+        ):
+            return False
         allowlist = self._multimodal_allowlist(request)
         if allowlist is not None:
             return model.lower() in allowlist
@@ -17796,6 +17819,7 @@ def build_strategies(
     thinking_complexity_threshold: float = 0.7,
     feedback_stats: FeedbackStats | None = None,
     dispatch_guard: DispatchGuard | None = None,
+    image_guard: ImageGuard | None = None,
     feedback_metric: str = "quality",
     feedback_min_samples: int = 20,
 ) -> dict[RoutingStrategyName, RoutingStrategy]:
@@ -17964,6 +17988,8 @@ def build_strategies(
             when omitted every feedback-aware request is a cold start.
         dispatch_guard: Optional view of the engine's pre-dispatch price and
             budget checks; feedback-aware routing skips candidates it refuses.
+        image_guard: Optional view of the engine's image check;
+            multimodal-input-prefer ranks models it accepts first.
         feedback_metric: Feedback metric that feedback-aware routing optimizes.
         feedback_min_samples: Feedback values needed across the candidates
             before feedback-aware routing departs from rule-based.
@@ -18503,6 +18529,7 @@ def build_strategies(
             model_catalog=model_catalog,
             provider_health=provider_health,
             capability_map=model_capability_map,
+            image_guard=image_guard,
         ),
         RoutingStrategyName.STREAMING_PREFER: StreamingPreferStrategy(
             model_catalog=model_catalog,

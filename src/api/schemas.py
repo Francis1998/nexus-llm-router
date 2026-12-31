@@ -23,7 +23,7 @@ from router.feedback import METRIC_PATTERN
 from router.response_format import StructuredFormat
 from router.schemas import (
     MAX_TOOLS,
-    ChatMessage,
+    IncomingMessages,
     RouterResponse,
     RoutingStrategyName,
     ToolCall,
@@ -51,7 +51,7 @@ class ChatCompletionRequest(UnicodeRequest):
     """
 
     model: str | None = None
-    messages: list[ChatMessage] = Field(default_factory=list)
+    messages: IncomingMessages = Field(default_factory=list)
     prompt_id: str | None = Field(
         default=None,
         description="Registered prompt template id to render via /v1/prompts.",

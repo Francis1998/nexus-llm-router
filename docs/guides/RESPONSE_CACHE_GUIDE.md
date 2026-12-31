@@ -47,6 +47,9 @@ A `response_format` other than `text` is part of the key, so a text answer is ne
 replayed for a JSON request, or one schema's answer for another (see the
 [structured outputs guide](STRUCTURED_OUTPUTS_GUIDE.md)).
 
+Requests with images also key on the SHA-256, type, `detail`, and position of each image
+(see the [image input guide](IMAGE_INPUT_GUIDE.md)).
+
 ## Configuration
 
 ```bash

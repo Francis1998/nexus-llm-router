@@ -23,10 +23,12 @@ from adapters.tool_calls import (
     decode_thought_signature,
     encode_thought_signature,
     request_seed,
+    sent_parts,
     stable_call_id,
     tool_finish_reason,
 )
 from router.config import list_cached_rate, list_rates, utc_now
+from router.images import MessagePart
 from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import ResponseFormat
 from router.schemas import (
@@ -302,6 +304,11 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         del model
         return format_type in {"json_object", "json_schema"}
 
+    def supports_image_input(self, model: str, mime_type: str) -> bool:
+        """Return whether Gemini reads the image type: every model, but no GIF."""
+        del model
+        return mime_type in {"image/png", "image/jpeg", "image/webp"}
+
     def has_price(self, model: str) -> bool:
         """Return whether the Gemini price table lists ``model``."""
         return model in self._costs
@@ -432,10 +439,21 @@ def _gemini_contents(messages: list[ChatMessage]) -> list[JsonObject]:
         contents.append(
             {
                 "role": "model" if message.role == "assistant" else "user",
-                "parts": [{"text": message.content}],
+                "parts": (
+                    [_gemini_part(part) for part in sent_parts(message)]
+                    if message.parts
+                    else [{"text": message.content}]
+                ),
             }
         )
     return contents
+
+
+def _gemini_part(part: MessagePart) -> JsonObject:
+    """Return the ``text`` or ``inlineData`` part for a message part."""
+    if isinstance(part, str):
+        return {"text": part}
+    return {"inlineData": {"mimeType": part.mime_type, "data": part.data}}
 
 
 def _function_response(content: str) -> JsonObject:

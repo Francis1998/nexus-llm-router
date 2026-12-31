@@ -102,6 +102,23 @@ class BaseProviderAdapter(ABC):
         del model, format_type
         return False
 
+    def supports_image_input(self, model: str, mime_type: str) -> bool:
+        """Return whether the adapter sends images of this type to ``model``.
+
+        The router skips a model that cannot take every image of a request. The
+        default is ``False``, so an adapter that reads only ``ChatMessage.content``
+        never drops ``ChatMessage.parts`` silently.
+
+        Args:
+            model: Provider model name.
+            mime_type: ``image/png``, ``image/jpeg``, ``image/webp``, or ``image/gif``.
+
+        Returns:
+            ``True`` when ``complete`` and ``stream`` translate ``ChatMessage.parts``.
+        """
+        del model, mime_type
+        return False
+
     @abstractmethod
     async def complete(
         self,

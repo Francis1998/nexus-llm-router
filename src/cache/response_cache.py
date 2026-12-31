@@ -22,8 +22,8 @@ class _CacheEntry:
 class ResponseCache:
     """Exact-match response cache keyed by every generation-affecting input.
 
-    Keys cover model, messages (including assistant tool calls and tool
-    results), offered tools and ``tool_choice``, the response format,
+    Keys cover model, messages (including the SHA-256 and position of images,
+    assistant tool calls, and tool results), offered tools and ``tool_choice``, the response format,
     temperature, ``max_tokens``, and the routing strategy, and may be optionally
     namespaced by tenant so multi-tenant gateways do not share completions
     across customers. Entries expire after ``ttl_seconds``.
@@ -87,8 +87,8 @@ class ResponseCache:
                 for another.
 
         Returns:
-            Hex digest cache key. Requests without tools or a response format
-            keep the keys earlier builds produced.
+            Hex digest cache key. Requests without images, tools, or a response
+            format keep the keys earlier builds produced.
         """
         normalized_messages: list[dict[str, object]] = []
         for message in messages:
@@ -96,6 +96,11 @@ class ResponseCache:
             role = str(_field(message, fields, "role", "user"))
             content = str(_field(message, fields, "content", ""))
             normalized: dict[str, object] = {"role": role, "content": content}
+            parts = getattr(message, "parts", None)
+            if parts:
+                normalized["parts"] = [
+                    part if isinstance(part, str) else part.cache_fields() for part in parts
+                ]
             tool_calls = _field(message, fields, "tool_calls", None)
             if isinstance(tool_calls, Sequence) and tool_calls:
                 normalized["tool_calls"] = [_tool_call_fingerprint(call) for call in tool_calls]

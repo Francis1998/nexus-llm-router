@@ -73,7 +73,9 @@ results), the engine then keeps only the attempts whose capability data lists
 (HTTP 400 `tool_calling_unsupported`) before dispatch when none qualifies; see
 [Tool Calling](#tool-calling). A request with a JSON `response_format` is filtered the
 same way by `BaseProviderAdapter.supports_response_format()`; see
-[Structured Outputs](#structured-outputs).
+[Structured Outputs](#structured-outputs). A request with images keeps the attempts with
+the `vision` capability whose adapter takes the image types; see
+[Image Input](#image-input).
 
 ## Act
 
@@ -329,6 +331,22 @@ the provider's API, so it lives in the adapter rather than in the per-model capa
 data. Cache keys, the idempotency scope, and the token estimate use
 `ResponseFormat.canonical_json()`. Streams are answered like streamed tool requests.
 See [docs/guides/STRUCTURED_OUTPUTS_GUIDE.md](docs/guides/STRUCTURED_OUTPUTS_GUIDE.md).
+
+### Image Input
+
+`ChatMessage` accepts `content` as an array of `text` and `image_url` parts.
+`src/router/images.py` checks each image (strict base64, file signature, dimensions,
+size) and turns it into an `ImageInput`. `ChatMessage.content` always holds the text, so
+classifiers, strategies, and scrubbing read what they read before; `ChatMessage.parts`
+holds text and images in order for the adapters. Parts are a private attribute: they are
+absent from `repr` and dumps, so a log or record cannot contain image data by accident.
+If code replaces `content` (a redaction), `parts` follows the new text.
+
+The engine keeps attempts with the `vision` capability whose adapter returns `True` from
+`supports_image_input` (`False` by default). `RequestAnalyzer` adds
+`ImageInput.token_bound` per image to the prompt estimate. Cache keys use the image's
+SHA-256. Streams are answered like streamed tool requests.
+See [docs/guides/IMAGE_INPUT_GUIDE.md](docs/guides/IMAGE_INPUT_GUIDE.md).
 
 ### Anthropic tool use on `/v1/messages`
 

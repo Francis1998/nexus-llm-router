@@ -33,6 +33,7 @@ from api.anthropic_messages import COUNT_TOKENS_PATH, MESSAGES_PATH
 from api.embeddings import EMBEDDINGS_PATH
 from api.errors import (
     BILLED_ERRORS,
+    IMAGE_INPUT_UNSUPPORTED,
     RESPONSE_FORMAT_UNSUPPORTED,
     ROUTING_ERRORS,
     GatewayError,
@@ -41,6 +42,7 @@ from api.errors import (
     routing_error,
 )
 from api.feedback import FEEDBACK_PATH, FEEDBACK_SUMMARY_PATH
+from api.image_input import content_part_error, image_limit_error, without_media
 from api.keys import (
     KEY_INFO_PATH,
     KEY_PATH,
@@ -981,6 +983,11 @@ async def chat_completions(
         return JSONResponse(status_code=invalid.status_code, content=invalid.to_openai_body())
     if (invalid := json_mode_error(payload.response_format, effective_messages)) is not None:
         return _openai_error(invalid)
+    invalid = image_limit_error(
+        effective_messages, payload.tool_config(), payload.response_format
+    )
+    if invalid is not None:
+        return _openai_error(invalid)
     try:
         strategy = _parse_strategy(x_router_strategy)
         if strategy is None and rendered_prompt is not None:
@@ -1041,7 +1048,11 @@ async def chat_completions(
             prompt_digest=rendered_prompt.digest if rendered_prompt is not None else None,
         )
         if payload.stream:
-            if router_request.uses_tools or router_request.response_format is not None:
+            if (
+                router_request.uses_tools
+                or router_request.response_format is not None
+                or router_request.images
+            ):
                 stream_response = await _stream_buffered_completion(router_request)
             else:
                 stream_response = _stream_chat_completion(router_request)
@@ -1079,7 +1090,7 @@ async def request_validation_error_handler(
     ``/v1/messages*`` the Anthropic one, and ``/v1/feedback*`` an
     OpenAI-envelope 422. On ``/v1/chat/completions`` an invalid tool-calling
     field (``tools``, ``tool_choice``, ``parallel_tool_calls``, or a message's
-    ``tool_calls`` / ``tool_call_id``) or ``response_format`` gets an
+    ``tool_calls`` / ``tool_call_id``), content part, or ``response_format`` gets an
     OpenAI-envelope 400, and so does text that is not valid Unicode on any route
     but ``/v1/messages*``; every other error there, and on every other route, keeps
     FastAPI's 422s.
@@ -1124,11 +1135,14 @@ async def request_validation_error_handler(
     if (invalid := unicode_error(exception.errors())) is not None:
         return _openai_error(invalid)
     if path == _CHAT_COMPLETIONS_PATH:
-        field_error = tool_validation_error(
-            exception.errors()
-        ) or response_format_validation_error(exception.errors())
+        field_error = (
+            content_part_error(exception.errors())
+            or tool_validation_error(exception.errors())
+            or response_format_validation_error(exception.errors())
+        )
         if field_error is not None:
             return _openai_error(field_error)
+        exception = RequestValidationError(without_media(exception.errors()), body=exception.body)
     if path not in {RESPONSES_PATH, EMBEDDINGS_PATH}:
         return await request_validation_exception_handler(request, exception)
     error = validation_error(exception.errors())
@@ -1741,19 +1755,20 @@ async def count_message_tokens(
 def _chat_error(error: GatewayError) -> Exception:
     """Return the exception that answers a failed ``/v1/chat/completions`` request.
 
-    ``tool_calling_unsupported`` and ``response_format_unsupported`` get the
-    OpenAI ``{"error": {...}}`` envelope, like every other 400 about those fields;
+    ``tool_calling_unsupported``, ``response_format_unsupported``, and
+    ``image_input_unsupported`` get the OpenAI ``{"error": {...}}`` envelope, like
+    every other 400 about those fields;
     other routing errors keep the route's FastAPI ``{"detail": ...}`` body.
     """
     if error.code == TOOL_CALLING_UNSUPPORTED:
         return ToolCallingRequestError(error)
-    if error.code == RESPONSE_FORMAT_UNSUPPORTED:
+    if error.code in {RESPONSE_FORMAT_UNSUPPORTED, IMAGE_INPUT_UNSUPPORTED}:
         return error
     return HTTPException(error.status_code, detail=error.message)
 
 
 async def _stream_buffered_completion(router_request: RouterRequest) -> StreamingResponse:
-    """Answer a streamed tool or JSON-format request from one non-streaming provider call.
+    """Answer a streamed tool, JSON-format, or image request from one provider call.
 
     The routed completion is fetched in full (spend, audit, and fallbacks work
     exactly as for non-streaming requests), then sent as OpenAI

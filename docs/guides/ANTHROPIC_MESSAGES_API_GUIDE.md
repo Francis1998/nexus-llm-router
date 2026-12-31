@@ -413,7 +413,7 @@ fast. Real error bodies:
 
 ```text
 {"type":"error","error":{"type":"invalid_request_error","message":"tools.0.type: Input tag 'web_search_20250305' found using 'type' does not match any of the expected tags: 'custom'. 'web_search_20250305' is an Anthropic server tool (web search); nexus /v1/messages routes client tools only, so server tools (web search, web fetch, code execution, computer use, bash, text editor, memory, tool search, MCP toolsets) are not supported."}} HTTP 400
-{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.1.type: 'image' content blocks are not supported by nexus /v1/messages (nexus routes text only); send 'text' blocks."}} HTTP 400
+{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.1.type: 'image' content blocks are not supported by nexus /v1/messages (this endpoint routes text only); send 'text' blocks."}} HTTP 400
 {"type":"error","error":{"type":"invalid_request_error","message":"thinking: extended thinking is not supported by nexus /v1/messages; omit `thinking` or send {\"type\": \"disabled\"}."}} HTTP 400
 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.role: the final message must have role 'user'; nexus /v1/messages does not support assistant prefill (continuing a partial assistant turn)."}} HTTP 400
 {"type":"error","error":{"type":"authentication_error","message":"The x-api-key and Authorization headers carry different API keys; send the key in one of them (or the same key in both)."}} HTTP 401
@@ -451,6 +451,7 @@ provider cache counters, so `cache_creation_input_tokens` and
   images, documents, PDFs, or search results, no extended thinking, no
   structured outputs (`output_config.format`), no citations in responses, and
   no containers, skills, or MCP connector. All of these are rejected with a 400.
+  Images are accepted on [chat completions](IMAGE_INPUT_GUIDE.md).
 - **Claude Code works with two client switches.** Claude Code sends extended
   thinking and pre-release fields that nexus rejects; set
   `CLAUDE_CODE_DISABLE_THINKING=1` and `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`

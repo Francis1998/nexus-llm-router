@@ -46,6 +46,9 @@ class MockProviderAdapter(BaseProviderAdapter):
     ``json_object``. Its length sets the reported output tokens, and a smaller
     ``max_tokens`` cuts it short, as at a real provider. The mock named ``anthropic`` offers no
     ``json_object``, like the real one.
+
+    A text answer to a request with images names their types and sizes, and the reported
+    input tokens include ``ImageInput.token_bound``. The mock named ``google`` takes no GIF.
     """
 
     def __init__(self, provider_name: str, fail: bool = False, output_tokens: int = 16) -> None:
@@ -73,7 +76,9 @@ class MockProviderAdapter(BaseProviderAdapter):
         if self._fail:
             raise ProviderError(f"mock provider failed: {self.provider_name}")
         prompt = "\n".join(message.content for message in messages)
-        input_tokens = max(1, len(prompt) // 4)
+        input_tokens = max(1, len(prompt) // 4) + sum(
+            image.token_bound for message in messages for image in message.images
+        )
         output_tokens = min(max_tokens, self._output_tokens)
         truncated = max_tokens < self._output_tokens
         tool_calls = _emulated_tool_calls(model, messages, tool_config)
@@ -139,6 +144,11 @@ class MockProviderAdapter(BaseProviderAdapter):
         if format_type == "json_object":
             return self.provider_name != "anthropic"
         return format_type == "json_schema"
+
+    def supports_image_input(self, model: str, mime_type: str) -> bool:
+        """Return whether the provider this mock stands in for reads the image type."""
+        del model
+        return self.provider_name != "google" or mime_type != "image/gif"
 
     def estimate_cost(
         self, model: str, input_tokens: int, output_tokens: int, *, at: datetime | None = None
@@ -448,8 +458,12 @@ def _example_number(node: JsonObject, *, integer: bool) -> int | float:
 
 
 def _mock_answer(model: str, messages: list[ChatMessage]) -> str:
-    """Return the mock text answer, quoting the tool results the conversation ends with."""
+    """Return the mock text answer: tool results the conversation ends with, or its images."""
     results = _trailing_tool_results(messages)
+    images = [image for message in messages for image in message.images]
+    if images and not results:
+        seen = ", ".join(f"{image.mime_type} {image.width}x{image.height}" for image in images)
+        return f"[{model}] answer about {len(images)} image(s): {seen}"
     if not results:
         return f"[{model}] routed response"
     summary = "; ".join(f"{name} returned {preview}" for name, preview in results)

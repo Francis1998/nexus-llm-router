@@ -57,7 +57,9 @@ class RequestAnalyzer:
         complexity_score = self._complexity_classifier.predict_score(features)
         domain_tag = self._domain_classifier.classify(features)
         latency_requirement = self._latency_classifier.classify(features, complexity_score)
-        estimated_tokens = estimate_prompt_tokens(request.token_estimate_text)
+        estimated_tokens = estimate_prompt_tokens(request.token_estimate_text) + sum(
+            image.token_bound for image in request.images
+        )
         return TaskSignals(
             complexity_score=complexity_score,
             domain_tag=domain_tag,

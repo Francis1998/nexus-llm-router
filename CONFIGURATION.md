@@ -1956,8 +1956,8 @@ routing. See
 ## Multimodal-Input-Prefer Routing
 
 The `multimodal-input-prefer` strategy biases selection toward vision /
-multimodal-capable models when a request declares `metadata.has_images`
-or `metadata.has_audio`.
+multimodal-capable models when a request carries images or declares
+`metadata.has_images` or `metadata.has_audio`.
 
 ```dotenv
 NEXUS_DEFAULT_STRATEGY=multimodal-input-prefer

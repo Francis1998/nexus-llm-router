@@ -20,6 +20,7 @@ from adapters.tool_calls import (
     tool_finish_reason,
 )
 from router.config import list_cached_rate, list_rates
+from router.images import IMAGE_MIME_TYPES
 from router.prompt_cache import PromptCacheRates
 from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolCall, ToolConfig
@@ -79,7 +80,7 @@ class MoonshotAdapter(BaseProviderAdapter):
         # reject other values, so sampling parameters are never sent.
         payload: dict[str, object] = {
             "model": model,
-            "messages": openai_chat_messages(messages),
+            "messages": openai_chat_messages(messages, image_detail=False),
             "max_completion_tokens": max_tokens,
             **openai_chat_tool_fields(tool_config),
         }
@@ -145,6 +146,10 @@ class MoonshotAdapter(BaseProviderAdapter):
         """Return whether Kimi offers the format: both JSON modes, on every model."""
         del model
         return format_type in {"json_object", "json_schema"}
+
+    def supports_image_input(self, model: str, mime_type: str) -> bool:
+        """Return whether Kimi reads the image type: all four, on the K3 series."""
+        return model.startswith("kimi-k3") and mime_type in IMAGE_MIME_TYPES
 
     def has_price(self, model: str) -> bool:
         """Return whether the Moonshot price table lists ``model``."""
