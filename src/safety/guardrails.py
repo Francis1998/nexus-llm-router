@@ -180,12 +180,17 @@ class PromptInjectionRule(_Rule):
 
     check: Literal["prompt_injection"]
     min_risk: Annotated[float, Field(gt=0.0, le=MAX_RISK)] = 0.85
+    _gateway: PromptInjectionGateway = PrivateAttr()
 
-    def _find(self, text: str) -> Iterable[str]:
-        gateway = PromptInjectionGateway(
+    @model_validator(mode="after")
+    def _prepare(self) -> PromptInjectionRule:
+        self._gateway = PromptInjectionGateway(
             block_threshold=self.min_risk, redact_threshold=self.min_risk
         )
-        verdict = gateway.inspect(text)
+        return self
+
+    def _find(self, text: str) -> Iterable[str]:
+        verdict = self._gateway.inspect(text)
         return verdict.matched_patterns if verdict.action == "block" else ()
 
 
@@ -380,33 +385,30 @@ def _fold(text: str) -> str:
 
 
 def _scan_texts(text: str) -> tuple[str, ...]:
-    """Return ``text`` without invisible characters and, for JSON, its decoded strings.
+    """Return ``text`` without invisible characters and, for JSON, each decoded string.
 
     Tool arguments and results are often JSON, where escapes such as ``\\n`` or
-    ``\\u0069`` would hide a phrase from a text search.
+    ``\\u0069`` would hide a phrase from a text search. The strings stay apart, so a
+    pattern cannot match across two of them.
     """
-    visible = _visible(text)
-    decoded = _json_strings(text.removeprefix(TOOL_ERROR_PREFIX))
-    return (visible, _visible(decoded)) if decoded else (visible,)
+    strings = _json_strings(text.removeprefix(TOOL_ERROR_PREFIX))
+    return tuple(dict.fromkeys(_visible(part) for part in (text, *strings)))
 
 
 def _visible(text: str) -> str:
     return text if text.isascii() else text.translate(_INVISIBLE)
 
 
-def _json_strings(text: str) -> str:
-    """Return every key and string of a JSON object or array (``""`` for other text).
-
-    The separator keeps a pattern from matching across two strings.
-    """
+def _json_strings(text: str) -> list[str]:
+    """Return every key and string of a JSON object or array (none for other text)."""
     if not text.lstrip().startswith(("{", "[")):
-        return ""
+        return []
     try:
         # Pairs keep the earlier value of a repeated key. Numbers are skipped because
         # ``json`` refuses integers of more than 4,300 digits; the raw text has them.
         pending: list[object] = [json.loads(text, object_pairs_hook=tuple, parse_int=_skip_number)]
     except ValueError:
-        return ""
+        return []
     strings: list[str] = []
     while pending:
         value = pending.pop()
@@ -414,7 +416,7 @@ def _json_strings(text: str) -> str:
             strings.append(value)
         elif isinstance(value, list | tuple):
             pending.extend(reversed(value))
-    return "\n\0\n".join(strings)
+    return strings
 
 
 def _skip_number(literal: str) -> None:
@@ -473,8 +475,9 @@ def _match_cost(items: Iterable[tuple[Any, Any]]) -> tuple[int, int]:
         ways *= item_ways
         if max(steps, ways) > MAX_PATTERN_STEPS:
             raise ValueError(
-                f"could need more than {MAX_PATTERN_STEPS} steps per character of text; "
-                "use fewer or shorter repeats"
+                f"could need more than {MAX_PATTERN_STEPS} steps per character of text: "
+                "repeats with a varying length, such as {1,4}, multiply each other; use exact "
+                "counts, or one repeat of one class, such as [A-Z-]{12,30}"
             )
     return steps, ways
 

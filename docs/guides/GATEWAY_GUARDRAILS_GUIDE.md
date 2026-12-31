@@ -75,8 +75,8 @@ in file order.
 
 The gateway reads the file once, at startup. A relative path starts at the gateway's
 working directory. An unknown field, a repeated name or
-key, a wrong type, a bad pattern, or an unreadable file stops the start. The last
-error line says what is wrong:
+key, a wrong type, a bad pattern, or an unreadable file stops the start with one line
+that says what is wrong:
 
 ```text
 guardrails file rules.json: guardrails[0] 'names': patterns[0] has an unbounded or very large repeat; write a limit, such as \s{1,20} instead of \s+
@@ -90,12 +90,28 @@ inside longer words. Use a pattern such as `\bfalcon\b` when that matters.
 
 Some regular expressions take exponential time on a hostile text, and Python cannot
 stop a search that is running. Nexus therefore accepts only patterns whose cost it can
-limit: characters, classes, `.`, `^`, `$`, `\b`, groups, `|`, and repeats with a
-maximum (`?`, `{6}`, `{1,20}`). It refuses `*`, `+`, look-around, and
-back-references, and any pattern that could need more than 2,000 steps per character of
-text. The worst accepted pattern we measured took 0.7 s on 100,000 characters.
-Ordinary patterns take far less: all three input rules of the example file took about 9 ms on
-100,000 characters of prose (Apple silicon laptop, Python 3.12).
+limit. A refused pattern stops the start.
+
+- Allowed: characters, classes, `.`, `^`, `$`, `\b`, groups, `|`, and repeats with a
+  maximum (`?`, `{6}`, `{1,20}`). Refused: `*`, `+`, `{2,}`, look-around, and
+  back-references.
+- One attempt at one position may need at most 2,000 steps. Each character or class is
+  one step. A repeat that allows several lengths multiplies the steps of everything
+  after it by the number of lengths, so `{1,4}` multiplies by 4 and `{6}` by nothing.
+  Nexus counts the worst case, so it also refuses some patterns that would be fast.
+
+| Refused | Why | Use instead |
+| --- | --- | --- |
+| `falcon\s+two` | No maximum | `falcon\s{1,20}two` |
+| `(?:[A-Z]{1,4}-){6}\d{4}` | 4 lengths, six times: 4,096 ways | `[A-Z-]{12,30}\d{4}` (one class, one repeat; slightly wider) or exact counts, `(?:[A-Z]{4}-){6}\d{4}` |
+| `a.{0,50}b.{0,50}c` | 51 × 51 ways | Shorter gaps, `a.{0,20}b.{0,20}c` |
+
+A rule only asks whether the pattern occurs, so the end of a pattern needs no varying
+length: `id-\d` finds the same texts as `id-\d{1,9}`.
+
+The slowest accepted pattern we measured took 0.7 s on 100,000 characters. Ordinary
+patterns take far less: all three input rules of the example file took about 9 ms on
+100,000 characters of prose (Apple M5 Pro, Python 3.12).
 
 ## What is checked
 
@@ -106,9 +122,10 @@ Ordinary patterns take far less: all three input rules of the example file took 
 | `POST /v1/messages` | `system`, messages, `tool_use` and `tool_result` blocks, tool definitions | Text after stop sequences are applied, `tool_use` names and input |
 | `POST /v1/embeddings` | Every input text | Nothing: the answer is numbers |
 
-Text that is a JSON object or array, such as tool arguments, is also checked with its
-strings decoded, so an escape like `\u0070` does not hide a phrase. Zero-width
-characters are ignored.
+If a text is a JSON object or array, such as tool arguments, each string in it is also
+decoded and checked by itself, so an escape like `\u0070` does not hide a phrase.
+Zero-width characters are ignored. For tools and response schemas, rules see the name,
+the description, and the schema, not the field names nexus adds around them.
 
 Order of events for one request:
 
@@ -142,9 +159,16 @@ Messages:
 OpenAI and Anthropic SDKs do not retry a 400 by themselves.
 
 **The provider was paid for a blocked answer.** Its cost is in the spend ledger and
-counts toward budgets. For a request without `stream`, nexus keeps the answer in the
-response cache and, if the client sent an `Idempotency-Key`, in the idempotency store.
-Repeating the request is then blocked again without a second payment.
+counts toward budgets. Whether a repeated request pays again depends on where the
+blocked answer was kept:
+
+| The client repeats | Paid again? |
+| --- | --- |
+| A request with the same `Idempotency-Key`, without `stream` | No, until the key expires (`NEXUS_IDEMPOTENCY_TTL_SECONDS`, 24 hours by default). This survives a restart. |
+| The same request without a key and without `stream` | Not while the answer is in the response cache of the same process (`NEXUS_RESPONSE_CACHE_TTL_SECONDS`, 5 minutes by default). Yes after that, after a restart, on another worker, or with the cache off. |
+| A streamed request | Yes. Streamed answers are not stored. |
+
+Send an `Idempotency-Key` with every request that a client may repeat.
 
 **An `observe` hit is not shown to the client.** Response headers and bodies reach the
 end user, so a hit appears only in the places listed below.
@@ -190,6 +214,10 @@ change it to `block`.
 If a check raises an error, a `block` rule blocks (the message ends with "the check
 could not be completed") and an `observe` rule lets the request pass. Both are recorded
 with the error type in `check_error`.
+
+Text that starts like JSON but is nested too deeply to decode counts as a failed check.
+For example, a message of 200,000 `[` characters is blocked by any `block` rule except
+`max_chars`, with `RecursionError` in `check_error`.
 
 ## Test command
 

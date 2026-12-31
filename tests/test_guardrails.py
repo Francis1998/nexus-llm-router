@@ -130,8 +130,12 @@ def test_json_escapes_do_not_hide_text_in_tool_arguments_or_results() -> None:
 
 
 def test_separate_json_strings_are_not_read_as_one_text() -> None:
-    rule = deny(literals=["project falcon"], patterns=[r"project\s{1,9}falcon"])
+    rule = deny(literals=["project falcon"], patterns=[r"project\W{1,3}falcon"])
     assert detail(rule, '["project", "falcon"]', role="tool") == ()
+    assert detail(rule, r'["project", "x", "project\t\u0066alcon"]') == (
+        "literals[0]",
+        "patterns[0]",
+    )
     assert detail({"check": "pii"}, '["415", "555", "1234"]', role="tool") == ()
 
 
@@ -195,6 +199,7 @@ def test_pii_finds_what_the_scrubber_redacts() -> None:
         (deny(patterns=["(?:a{0,9}){3}b"]), "a" * 50_000),
         ({"check": "prompt_injection"}, "ignore" + " " * 200_000),
         ({"check": "secrets"}, "-----BEGIN A A A " * 12_000 + "PRIVATE KEY"),
+        ({"check": "prompt_injection"}, json.dumps([str(number) for number in range(50_000)])),
     ],
 )
 def test_hostile_text_takes_time_proportional_to_its_length(
@@ -217,6 +222,12 @@ def test_a_check_that_raises_is_a_hit_with_an_error(monkeypatch: pytest.MonkeyPa
         ("a", "block", "RuntimeError", ()),
         ("b", "observe", "RuntimeError", ()),
     ]
+
+
+def test_json_nested_too_deeply_is_a_failed_check() -> None:
+    limit = {"name": "b", "check": "max_chars", "max_chars": 1_000_000}
+    hits = rules({"name": "a"}, limit).check("input", lambda: [TextSegment("user", "[" * 200_000)])
+    assert [(hit.rule, hit.error) for hit in hits] == [("a", "RecursionError")]
 
 
 def test_command_reports_each_rule_without_the_text(

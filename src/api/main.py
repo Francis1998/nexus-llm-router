@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from time import time
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -21,6 +21,7 @@ from fastapi.exception_handlers import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from adapters.registry import AdapterRegistry, build_adapter_registry
 from api import anthropic_messages, anthropic_tools
@@ -142,7 +143,7 @@ from safety.alert_webhooks import WebhookConfig, parse_webhook_secret
 from safety.budget import BudgetExceededError
 from safety.budget_alerts import BudgetAlertService, BudgetAlertStore, WebhookDispatcher
 from safety.gateway_guards import GatewayGuardService
-from safety.guardrails import Guardrails, TextSegment, load_guardrails
+from safety.guardrails import GuardrailConfigError, Guardrails, TextSegment, load_guardrails
 from safety.idempotency import (
     IdempotencyKeyInUseError,
     IdempotencyRecord,
@@ -169,7 +170,6 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     shutdown; undelivered alerts stay queued for the next start.
     """
     settings = get_settings()
-    get_guardrails()
     if settings.model_groups:
         get_router()  # Validate every group member against the active catalog before serving.
     if settings.auth_mode == "virtual_keys":
@@ -199,8 +199,29 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
             alerts.close()
 
 
+class _GuardrailsStartupCheck:
+    """Load the guardrails file at startup and report a bad one in a single line.
+
+    An error raised in the lifespan function itself would be logged as a traceback.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            try:
+                get_guardrails()
+            except GuardrailConfigError as error:
+                await receive()
+                await send({"type": "lifespan.startup.failed", "message": str(error)})
+                raise
+        await self._app(scope, receive, send)
+
+
 configure_logging()
 app = FastAPI(title="Nexus LLM Router", version="0.1.0", lifespan=_lifespan)
+app.add_middleware(_GuardrailsStartupCheck)
 configure_tracing(app, "nexus-llm-router")
 _logger = get_logger(__name__)
 # Feedback metric names are client-chosen; cap the Prometheus label values.
@@ -1104,12 +1125,12 @@ async def chat_completions(
         completion = ChatCompletionResponse.from_router_response(router_response)
         if reservation is not None:
             guards.complete_idempotency(reservation, completion.model_dump_json())
-        # Checked after it is stored: a retry of a blocked answer is not paid for again.
-        guard.check_output(lambda: completion)
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
         raise
+    # Checked once it is stored, so a retry of a blocked answer is not paid for again.
+    guard.check_output(lambda: completion)
     if prompt_headers:
         return JSONResponse(content=completion.model_dump(mode="json"), headers=prompt_headers)
     return completion
@@ -1296,13 +1317,27 @@ async def _create_response(
             return JSONResponse(content=stored, status_code=claim.status_code)
         reservation = claim
     try:
-        return await _route_response(
+        answer = await _route_response(
             payload, messages, caller, end_user, guard, guards, reservation
         )
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
         raise
+    return _checked_answer(answer, guard)
+
+
+def _checked_answer(
+    answer: dict[str, Any] | StreamingResponse, guard: RequestGuard
+) -> JSONResponse | StreamingResponse:
+    """Check and send an answer once it is stored; a stream was checked when it started.
+
+    A blocked answer stays stored, so a retry with the same key is not paid for again.
+    """
+    if isinstance(answer, StreamingResponse):
+        return answer
+    guard.check_output(lambda: answer)
+    return JSONResponse(content=answer)
 
 
 async def _route_response(
@@ -1313,7 +1348,7 @@ async def _route_response(
     guard: RequestGuard,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
-) -> JSONResponse | StreamingResponse:
+) -> dict[str, Any] | StreamingResponse:
     """Route an admitted ``/v1/responses`` request and store its idempotent result."""
     router_request = RouterRequest(
         request_id=guard.request_id,
@@ -1345,9 +1380,7 @@ async def _route_response(
     body = complete_response(draft, router_response, f"msg_{uuid4().hex}").model_dump(mode="json")
     if reservation is not None:
         guards.complete_idempotency(reservation, json.dumps(body))
-    # Checked after it is stored: a retry of a blocked answer is not paid for again.
-    guard.check_output(lambda: body)
-    return JSONResponse(content=body)
+    return body
 
 
 @app.post(EMBEDDINGS_PATH, response_model=None)
@@ -1404,13 +1437,14 @@ async def _create_embeddings(
         metered=not idempotency_key,
         embeddings=True,
     )
-    _request_guard(caller, EMBEDDINGS_PATH).check_input(
-        lambda: [TextSegment("user", text) for text in texts]
-    )
+    guard = _request_guard(caller, EMBEDDINGS_PATH)
+    guard.check_input(lambda: [TextSegment("user", text) for text in texts])
     # The provider charges for a call that has started, so a cancelled request must not
     # stop it: its spend is recorded and its answer stored for a repeat of the key.
     call = asyncio.create_task(
-        _call_embeddings(payload, request, caller, model, texts, x_tenant_id, idempotency_key)
+        _call_embeddings(
+            payload, request, caller, guard, model, texts, x_tenant_id, idempotency_key
+        )
     )
     _embedding_calls.add(call)
     call.add_done_callback(_embedding_calls.discard)
@@ -1425,6 +1459,7 @@ async def _call_embeddings(
     payload: EmbeddingCreateRequest,
     request: Request,
     caller: _Caller,
+    guard: RequestGuard,
     model: EmbeddingModel,
     texts: tuple[str, ...],
     x_tenant_id: str | None,
@@ -1454,7 +1489,7 @@ async def _call_embeddings(
             caller = _meter_embeddings(request, caller, model.model, x_tenant_id)
         outcome = await get_router().embed(
             EmbeddingRequest(
-                request_id=uuid4().hex,
+                request_id=guard.request_id,
                 api_key_id=caller.api_key_id,
                 key_limits=caller.key_limits,
                 tenant_id=caller.tenant_id,
@@ -1690,13 +1725,14 @@ async def _create_message(
             return JSONResponse(content=stored, status_code=claim.status_code)
         reservation = claim
     try:
-        return await _route_message(
+        answer = await _route_message(
             _RoutedMessage(payload, model, messages, tools), caller, guard, guards, reservation
         )
     except BaseException:
         if reservation is not None:
             guards.release_idempotency(reservation)
         raise
+    return _checked_answer(answer, guard)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1739,7 +1775,7 @@ async def _route_message(
     guard: RequestGuard,
     guards: GatewayGuardService,
     reservation: IdempotencyReservation | None,
-) -> JSONResponse | StreamingResponse:
+) -> dict[str, Any] | StreamingResponse:
     """Route an admitted ``/v1/messages`` request and store its idempotent result."""
     payload = routed.payload
     router_request = RouterRequest(
@@ -1791,9 +1827,7 @@ async def _route_message(
     body = message.model_dump(mode="json")
     if reservation is not None:
         guards.complete_idempotency(reservation, json.dumps(body))
-    # Checked after it is stored: a retry of a blocked answer is not paid for again.
-    guard.check_output(lambda: body)
-    return JSONResponse(content=body)
+    return body
 
 
 async def _stream_whole_message(

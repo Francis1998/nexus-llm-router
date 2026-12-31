@@ -36,7 +36,8 @@ def input_segments(
     """Return every text nexus would send to a provider for a chat request.
 
     Tool definitions and a response schema count as ``system`` text and the tool calls
-    of earlier turns as ``assistant`` text.
+    of earlier turns as ``assistant`` text. Only what the client wrote is included, not
+    the field names and defaults around it.
 
     Args:
         messages: Router messages, after a registered prompt was rendered.
@@ -47,17 +48,26 @@ def input_segments(
         The texts in request order.
     """
     segments: list[TextSegment] = []
-    if tool_config is not None:
-        definitions = json.dumps(tool_config.canonical(), ensure_ascii=False)
-        segments.append(TextSegment("system", definitions))
-    if response_format is not None and response_format.type == "json_schema":
-        segments.append(TextSegment("system", response_format.canonical_json()))
+    for tool in tool_config.tools if tool_config is not None else ():
+        function = tool.function
+        segments += _definition(function.name, function.description, function.parameters)
+    if response_format is not None and response_format.json_schema is not None:
+        schema = response_format.json_schema
+        segments += _definition(schema.name, schema.description, schema.definition)
     for message in messages:
         segments.append(TextSegment(message.role, message.content))
         for call in message.tool_calls or ():
             segments.append(TextSegment("assistant", call.function.name))
             segments.append(TextSegment("assistant", call.function.arguments))
     return segments
+
+
+def _definition(
+    name: str, description: str | None, schema: Mapping[str, Any] | None
+) -> list[TextSegment]:
+    """Return the texts of one tool or response schema."""
+    texts = [name, description, None if schema is None else json.dumps(schema, ensure_ascii=False)]
+    return [TextSegment("system", text) for text in texts if text]
 
 
 def output_segments(body: Mapping[str, Any]) -> list[TextSegment]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -424,6 +425,29 @@ def test_tool_call_the_model_writes_is_checked(
     assert gateway.spend > 0
 
 
+@pytest.mark.parametrize(("api", "build"), [(CHAT, chat_tools), (MESSAGES, anthropic_tools)])
+def test_words_nexus_adds_around_tools_are_not_checked(
+    gateway: Gateway, api: str, build: Callable[..., dict[str, Any]]
+) -> None:
+    words = ["null", "tool_choice", "parallel_tool_calls", "function"]
+    gateway.use(OUTPUT_BLOCK | {"stage": "input", "literals": words})
+    assert gateway.ask(api, **build()).status_code == 200
+
+
+def test_response_schema_is_checked_without_the_words_around_it(gateway: Gateway) -> None:
+    schema = {"type": "object", "properties": {"falcon": {"type": "string"}}}
+    fields = {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": schema},
+        }
+    }
+    gateway.use(OUTPUT_BLOCK | {"stage": "input", "literals": ["json_schema", "strict"]})
+    assert gateway.ask(CHAT, **fields).status_code == 200
+    gateway.use(OUTPUT_BLOCK | {"stage": "input", "literals": ["falcon"]})
+    assert "codenames" in error_message(CHAT, gateway.ask(CHAT, **fields))
+
+
 def test_refusal_text_is_checked(gateway: Gateway) -> None:
     gateway.use(OUTPUT_BLOCK)
     gateway.provider.refusal = "I cannot discuss Project Falcon."
@@ -437,6 +461,31 @@ def test_text_cut_by_a_stop_sequence_does_not_block(gateway: Gateway) -> None:
         response = gateway.ask(MESSAGES, stop_sequences=["END"], stream=stream)
         assert response.status_code == 200
         assert "Falcon" not in response.text
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_a_stored_answer_is_not_released(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    def locked(*_: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(main.get_gateway_guards(), "release_idempotency", locked)
+    gateway.use(OUTPUT_BLOCK)
+    gateway.provider.answer = LEAK
+    for _ in range(2):
+        response = gateway.ask(api, headers={"Idempotency-Key": "order-3"})
+        assert "codenames" in error_message(api, response)
+
+
+def test_embedding_hit_has_the_id_of_the_routed_request(gateway: Gateway) -> None:
+    gateway.use(INPUT_BLOCK | {"action": "observe"})
+    body = {"model": "text-embedding-3-small", "input": SECRET}
+    assert gateway.client.post("/v1/embeddings", json=body).status_code == 200
+    (event,) = gateway.audit()
+    records = [json.loads(line) for line in gateway.audit_path.read_text().splitlines()]
+    (routed,) = [record for record in records if record.get("record_type") == "embedding"]
+    assert event["request_id"] == routed["request_id"]
 
 
 def test_embedding_texts_are_checked(gateway: Gateway) -> None:
@@ -483,3 +532,27 @@ def test_startup_reads_the_file_and_stops_on_an_invalid_one(
         assert [rule.name for rule in loaded.rules] == ["no-keys"]
     finally:
         main.get_guardrails.cache_clear()
+
+
+async def test_invalid_file_ends_the_start_with_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "rules.json"
+    path.write_text('{"guardrails": [{"name": "x"}]}')
+    settings = RouterSettings(guardrails_file=str(path))
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    main.get_guardrails.cache_clear()
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, str]:
+        return {"type": "lifespan.startup"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    with pytest.raises(guardrails.GuardrailConfigError):
+        await main.app({"type": "lifespan", "app": main.app, "state": {}}, receive, send)
+    (failed,) = sent
+    assert failed["type"] == "lifespan.startup.failed"
+    assert failed["message"].startswith(f"guardrails file {path}: guardrails[0] 'x'")
+    assert "\n" not in failed["message"]
