@@ -1164,7 +1164,9 @@ Provider limits that affect routing and spend:
 - Long-prompt pricing (`ModelCandidate.long_prompt_pricing` and the adapter cost
   tables) bills the whole request at higher rates: GPT-6.x at 2x input / 1.5x
   output above 272,000 input tokens, and Claude Haiku 5.5 at $0.50 / $2.50 per 1M
-  above 100,000 prompt tokens. Budget guardrails and recorded spend use these
+  above 100,000 prompt tokens. Of the older models, `gpt-5.5` ($5 / $30 per 1M) has
+  the GPT-6 multipliers, and `gemini-3.1-pro-preview` ($2 / $12) costs $4 / $18 above
+  200,000 prompt tokens. Budget guardrails and recorded spend use these
   rates.
 - Estimates before a request use standard input and output rates, plus the
   cache-write price where the provider stores prompts on its own. The recorded cost

@@ -266,6 +266,7 @@ class AnthropicAdapter(BaseProviderAdapter):
         self._timeout_seconds = timeout_seconds
         # USD per 1K tokens (input, output); Opus and Sonnet 5.6 checked 2026-12-22.
         # Fable 5.2 supersedes Fable 5.1, which stays priced for existing callers.
+        # Haiku 4.5 corrected 2026-12-31.
         self._costs: dict[str, tuple[float, float]] = {
             "claude-fable-5-2": (0.008, 0.040),
             "claude-fable-5-1": (0.010, 0.050),
@@ -275,7 +276,7 @@ class AnthropicAdapter(BaseProviderAdapter):
             "claude-sonnet-5-5": (0.002, 0.010),
             "claude-haiku-5-5": (0.0001, 0.0005),
             "claude-sonnet-4-6": (0.003, 0.015),
-            "claude-haiku-4-5": (0.0008, 0.004),
+            "claude-haiku-4-5": (0.001, 0.005),
         }
         # Haiku 5.5 bills the whole request at $0.50 / $2.50 per 1M above 100K prompt tokens.
         self._long_prompt_pricing: dict[str, LongPromptPricing] = {

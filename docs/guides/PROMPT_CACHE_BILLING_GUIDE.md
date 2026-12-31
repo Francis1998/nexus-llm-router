@@ -141,6 +141,8 @@ USD per 1M tokens, read on 2026-12-31 from
   Cached tokens count toward that threshold and toward Haiku's.
 - "Longer-lived" is 12 hours at OpenAI and 1 hour at Anthropic. Nexus never requests
   it, but bills it if the provider reports it.
+- `gpt-5.5` input and cached prices double above 272,000 input tokens too, and
+  `gemini-3.1-pro-preview` has its own tier above 200,000.
 - The older models `gpt-5.5`, `gpt-4.1-mini`, `claude-sonnet-4-6`, `claude-haiku-4-5`,
   `gemini-3.5-flash-lite`, and `gemini-3.1-pro-preview` have cached rates too; see
   `_cache_costs` and `_cached_costs` in `src/adapters/`.
@@ -213,9 +215,6 @@ effect. The audit line of an estimated request has `"usage_estimated": true`.
   is not sent.
 - **Standard tier only.** Batch, Flex, Fast, and Priority prices, regional surcharges,
   and Google's hourly storage fee for explicit caches are not modeled.
-- **`savings_usd` is not reliable for four older models.** The input prices nexus has
-  for `gpt-5.5`, `gpt-4.1-mini`, `claude-haiku-4-5`, and `gemini-3.1-pro-preview` differ
-  from the vendor pages, and the saving is measured against them.
 - **`GET /v1/models` does not list cached prices.**
 - **Custom adapters that stream without a final usage report** are billed from
   estimates at the full rate.

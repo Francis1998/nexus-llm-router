@@ -74,7 +74,8 @@ class OpenAIAdapter(BaseProviderAdapter):
         self._timeout_seconds = timeout_seconds
         # USD per 1K tokens (input, output); GPT-6.x list prices verified 2026-12-13.
         # GPT-6.3 Astra supersedes GPT-6.2 Astra (and GPT-6 Astra), and GPT-6.2 Sol
-        # supersedes GPT-6.1 Sol; older SKUs stay priced for existing callers.
+        # supersedes GPT-6.1 Sol; older SKUs stay priced for existing callers
+        # (``gpt-5.5`` and ``gpt-4.1-mini`` corrected 2026-12-31).
         self._costs: dict[str, tuple[float, float]] = {
             "gpt-6.3-astra": (0.008, 0.040),
             "gpt-6.2-astra": (0.008, 0.040),
@@ -83,10 +84,11 @@ class OpenAIAdapter(BaseProviderAdapter):
             "gpt-6.1-sol": (0.002, 0.010),
             "gpt-6.1-terra": (0.001, 0.005),
             "gpt-6-luna": (0.0001, 0.0005),
-            "gpt-5.5": (0.006, 0.018),
-            "gpt-4.1-mini": (0.0002, 0.0008),
+            "gpt-5.5": (0.005, 0.030),
+            "gpt-4.1-mini": (0.0004, 0.0016),
         }
-        # GPT-6.x bills the whole request at 2x input / 1.5x output above 272K input tokens.
+        # GPT-6.x and ``gpt-5.5`` bill the whole request at 2x input / 1.5x output above
+        # 272K input tokens.
         self._long_prompt_pricing: dict[str, LongPromptPricing] = {
             model: LongPromptPricing(
                 threshold_tokens=GPT6_LONG_PROMPT_THRESHOLD_TOKENS,
@@ -94,7 +96,7 @@ class OpenAIAdapter(BaseProviderAdapter):
                 output_cost_per_1k=output_cost * 1.5,
             )
             for model, (input_cost, output_cost) in self._costs.items()
-            if model.startswith("gpt-6")
+            if model.startswith(("gpt-6", "gpt-5.5"))
         }
         # USD per 1K tokens for prompt-cache (reads, 30-minute writes, 12-hour
         # writes), read from OpenAI's pricing page on 2026-12-31. Models before
@@ -280,13 +282,12 @@ class OpenAIAdapter(BaseProviderAdapter):
     def prompt_cache_rates(
         self, model: str, input_tokens: int, *, at: datetime | None = None
     ) -> PromptCacheRates | None:
-        """Return OpenAI's prompt-cache rates, doubled above 272K input tokens."""
+        """Return OpenAI's prompt-cache rates, doubled in the long-prompt tier."""
         if model not in self._cache_costs:
             return None
         cached, write, long_write = self._cache_costs[model]
-        # GPT-4.1 mini is the one listed model without a long-prompt tier.
-        long_prompt = input_tokens > GPT6_LONG_PROMPT_THRESHOLD_TOKENS and model != "gpt-4.1-mini"
-        factor = 2 if long_prompt else 1
+        tier = self._long_prompt_pricing.get(model)
+        factor = 2 if tier is not None and input_tokens > tier.threshold_tokens else 1
         cached_rate = list_cached_rate(model, cached, at)
         return PromptCacheRates(
             input=self._rates(model, input_tokens, at)[0],

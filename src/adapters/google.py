@@ -31,6 +31,7 @@ from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
+    LongPromptPricing,
     NamedToolChoice,
     ProviderResponse,
     ToolCall,
@@ -180,7 +181,8 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         # (0.0015, 0.0075) on 2027-01-01. Gemini 4 Argon is deprecated (Google serves
         # it with Carbon from 2026-12-15) and stays priced for catalogs that still
         # list it. Gemini 4 Carbon and Neon are paid tier only. Gemini Helium succeeds
-        # Gemini 4 Hydrogen at the same price; Google still serves both.
+        # Gemini 4 Hydrogen at the same price; Google still serves both. Gemini 3.1 Pro
+        # corrected 2026-12-31.
         self._costs: dict[str, tuple[float, float]] = {
             "gemini-4-carbon": (0.002, 0.010),
             "gemini-4-argon": (0.002, 0.010),
@@ -189,8 +191,17 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             "gemini-4-hydrogen": (0.0015, 0.0075),
             "gemini-3.8-flash": (0.00075, 0.00375),
             "gemini-3.5-flash-lite": (0.0003, 0.0025),
-            "gemini-3.1-pro-preview": (0.0035, 0.0105),
+            "gemini-3.1-pro-preview": (0.002, 0.012),
             "gemini-3.5-flash": (0.0015, 0.009),
+        }
+        # Gemini 3.1 Pro bills the whole request at higher rates above 200K prompt tokens.
+        self._long_prompt_pricing: dict[str, LongPromptPricing] = {
+            "gemini-3.1-pro-preview": LongPromptPricing(
+                threshold_tokens=200_000,
+                input_cost_per_1k=0.004,
+                output_cost_per_1k=0.018,
+                cached_input_cost_per_1k=0.0004,
+            ),
         }
         # USD per 1K prompt tokens read from Gemini's cache, from Google's pricing
         # page on 2026-12-31. The page has no Gemini 3.5 Flash, and Carbon's rate
@@ -299,7 +310,7 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         self, model: str, input_tokens: int, output_tokens: int, *, at: datetime | None = None
     ) -> float:
         """Estimate Gemini completion cost at the list prices in effect at ``at``."""
-        input_cost, output_cost = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
+        input_cost, output_cost = self._rates(model, input_tokens, at)
         return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
 
     def prompt_cache_rates(
@@ -309,9 +320,10 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         if model not in self._costs:
             return None
         cached = list_cached_rate(model, self._cached_costs.get(model), at)
-        if cached is not None and model == "gemini-3.1-pro-preview" and input_tokens > 200_000:
-            cached *= 2
-        input_cost = list_rates(model, self._costs[model], at)[0]
+        tier = self._long_prompt_pricing.get(model)
+        if tier is not None and input_tokens > tier.threshold_tokens:
+            cached = tier.cached_input_cost_per_1k
+        input_cost = self._rates(model, input_tokens, at)[0]
         paid_writes = model in _GEMINI_4_MODELS and (at or utc_now()) >= _GEMINI_4_PAID_WRITES_FROM
         return PromptCacheRates(
             input=input_cost,
@@ -319,6 +331,12 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             write=input_cost * 1.25 if paid_writes else None,
             writes_by_default=paid_writes,
         )
+
+    def _rates(self, model: str, input_tokens: int, at: datetime | None) -> tuple[float, float]:
+        """Return the per-1K (input, output) rates for a prompt of ``input_tokens``."""
+        rates = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
+        tier = self._long_prompt_pricing.get(model)
+        return rates if tier is None else tier.rates_for(input_tokens, rates)
 
     async def health_check(self) -> bool:
         """Return whether Google credentials are configured."""

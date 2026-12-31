@@ -224,6 +224,46 @@ CLAUDE_FULL_USD = 0.4162
             id="kimi-flash",
         ),
         pytest.param(
+            "openai",
+            "gpt-5.5",
+            _chat(300_000, 1_000, cached_tokens=290_000),
+            None,
+            300_000,
+            # Above 272K: 10,000*$10 + 290,000*$1 + 1,000*$45
+            0.435,
+            id="gpt-5.5-long-prompt",
+        ),
+        pytest.param(
+            "openai",
+            "gpt-4.1-mini",
+            _chat(10_000, 1_000, cached_tokens=8_000),
+            None,
+            10_000,
+            # 2,000*$0.40 + 8,000*$0.10 + 1,000*$1.60
+            0.0032,
+            id="gpt-4.1-mini",
+        ),
+        pytest.param(
+            "anthropic",
+            "claude-haiku-4-5",
+            _claude(1_000, 100, cache_creation_input_tokens=2_000),
+            None,
+            3_000,
+            # 1,000*$1 + 2,000*$1.25 + 100*$5
+            0.004,
+            id="claude-haiku-4-5",
+        ),
+        pytest.param(
+            "google",
+            "gemini-3.1-pro-preview",
+            _gemini(250_000, 100, cachedContentTokenCount=200_000),
+            None,
+            250_000,
+            # Above 200K: 50,000*$4 + 200,000*$0.40 + 100*$18
+            0.2818,
+            id="gemini-3.1-pro-long-prompt",
+        ),
+        pytest.param(
             "google",
             "gemini-3.5-flash",
             _gemini(10_000, 0, cachedContentTokenCount=8_000),
