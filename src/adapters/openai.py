@@ -1,8 +1,9 @@
 """OpenAI provider adapter.
 
-Text-only requests use Chat Completions. Requests that offer tools or replay
+Requests without tools use Chat Completions. Requests that offer tools or replay
 tool calls use the Responses API, which every GPT-6.x model supports and
-GPT-6.2 / GPT-6.3 require for tool calling.
+GPT-6.2 / GPT-6.3 require for tool calling. Images go to either one, as
+``image_url`` or ``input_image`` parts.
 """
 
 import re
@@ -28,8 +29,14 @@ from adapters.http_utils import (
     refusal_text,
     reported_usage,
 )
-from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
+from adapters.tool_calls import (
+    openai_chat_messages,
+    provider_safe_id,
+    sent_parts,
+    tool_finish_reason,
+)
 from router.config import list_cached_rate, list_rates
+from router.images import IMAGE_MIME_TYPES, MessagePart
 from router.model_ids import GPT6_LONG_PROMPT_THRESHOLD_TOKENS
 from router.prompt_cache import PromptCacheRates
 from router.response_format import ResponseFormat
@@ -54,6 +61,12 @@ _JSON_SCHEMA_MODELS = re.compile(
     r"(-\d{4}-\d{2}-\d{2})?(:.*)?"
 )
 _JSON_MODE_ONLY_MODELS = re.compile(r"gpt-4o-2024-05-13|gpt-4-turbo(-.+)?|gpt-3\.5-turbo(-.+)?")
+# Families that bill images by 32-pixel patches at 1.2 tokens each, which is what
+# ``ImageInput.token_bound`` covers (checked 2026-12-31). Tile-billed ones are left out.
+_IMAGE_MODELS = re.compile(
+    r"(gpt-5\.5|gpt-5\.6-(sol|terra|luna)|gpt-6(\.\d+)?-(astra|sol|terra|luna))"
+    r"(-\d{4}-\d{2}-\d{2})?"
+)
 _CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 
@@ -266,6 +279,10 @@ class OpenAIAdapter(BaseProviderAdapter):
             )
         return False
 
+    def supports_image_input(self, model: str, mime_type: str) -> bool:
+        """Return whether nexus knows how OpenAI bills images on this model."""
+        return mime_type in IMAGE_MIME_TYPES and _IMAGE_MODELS.fullmatch(model) is not None
+
     def has_price(self, model: str) -> bool:
         """Return whether the OpenAI price table lists ``model``."""
         return model in self._costs
@@ -376,7 +393,10 @@ def _responses_input(messages: list[ChatMessage]) -> list[JsonObject]:
             )
             continue
         role = {"system": "developer", "tool": "user"}.get(message.role, message.role)
-        if message.content or not message.tool_calls:
+        if message.parts:
+            content = [_responses_part(part) for part in sent_parts(message)]
+            items.append({"type": "message", "role": role, "content": content})
+        elif message.content or not message.tool_calls:
             items.append({"type": "message", "role": role, "content": message.content})
         for call in message.tool_calls or ():
             items.append(
@@ -388,6 +408,16 @@ def _responses_input(messages: list[ChatMessage]) -> list[JsonObject]:
                 }
             )
     return items
+
+
+def _responses_part(part: MessagePart) -> JsonObject:
+    """Return the Responses API content part for a text run or an image."""
+    if isinstance(part, str):
+        return {"type": "input_text", "text": part}
+    image: JsonObject = {"type": "input_image", "image_url": part.data_url}
+    if part.detail is not None:
+        image["detail"] = part.detail
+    return image
 
 
 _TEXT_PARTS = {"output_text": "text", "refusal": "refusal"}

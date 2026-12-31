@@ -118,10 +118,17 @@ class SemanticFuzzyCache:
 
     @staticmethod
     def _namespace(
-        tenant: str | None, model: str | None, response_format: str | None = None
+        tenant: str | None,
+        model: str | None,
+        response_format: str | None = None,
+        messages: Sequence[object] = (),
     ) -> str:
+        # Similar text about another image is another question, so images must match exactly.
+        images = [
+            image.cache_fields() for message in messages for image in getattr(message, "images", ())
+        ]
         # JSON keeps the parts apart whatever characters the names contain.
-        return json.dumps([tenant or "", model or "", response_format])
+        return json.dumps([tenant or "", model or "", response_format, *images])
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [key for key, entry in self._entries.items() if entry.expires_at <= now]
@@ -158,7 +165,7 @@ class SemanticFuzzyCache:
             return None
         text = _normalize_messages(messages)
         trigrams = _char_trigrams(text)
-        namespace = self._namespace(tenant, model, response_format)
+        namespace = self._namespace(tenant, model, response_format, messages)
         now = time.monotonic()
         best: FuzzyCacheHit | None = None
         with self._lock:
@@ -203,7 +210,7 @@ class SemanticFuzzyCache:
             return ""
         text = _normalize_messages(messages)
         trigrams = _char_trigrams(text)
-        namespace = self._namespace(tenant, model, response_format)
+        namespace = self._namespace(tenant, model, response_format, messages)
         key = hashlib.sha256(f"{namespace}\n{text}\n{uuid.uuid4().hex}".encode()).hexdigest()
         expires_at = time.monotonic() + self._ttl_seconds
         entry = _FuzzyEntry(

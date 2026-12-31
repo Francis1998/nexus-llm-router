@@ -12,9 +12,11 @@ from adapters.tool_calls import (
     arguments_object,
     history_tool_names,
     provider_safe_id,
+    sent_parts,
     tool_finish_reason,
 )
 from router.config import list_cached_rate, list_rates
+from router.images import IMAGE_MIME_TYPES, MessagePart
 from router.model_ids import HAIKU_5_5_LONG_PROMPT_THRESHOLD_TOKENS
 from router.prompt_cache import PromptCacheRates, PromptCacheUsage, write_split
 from router.response_format import ResponseFormat
@@ -137,7 +139,11 @@ def _build_anthropic_payload(
         conversation_messages.append(
             {
                 "role": "user" if message.role == "tool" else message.role,
-                "content": message.content,
+                "content": (
+                    [_anthropic_block(part) for part in sent_parts(message)]
+                    if message.parts
+                    else message.content
+                ),
             }
         )
     payload: dict[str, object] = {
@@ -151,6 +157,14 @@ def _build_anthropic_payload(
     if response_format is not None:
         payload["output_config"] = {"format": _anthropic_format(response_format)}
     return payload
+
+
+def _anthropic_block(part: MessagePart) -> JsonObject:
+    """Return the ``text`` or ``image`` block for a message part. Claude has no ``detail``."""
+    if isinstance(part, str):
+        return {"type": "text", "text": part}
+    source = {"type": "base64", "media_type": part.mime_type, "data": part.data}
+    return {"type": "image", "source": source}
 
 
 def _anthropic_format(response_format: ResponseFormat) -> JsonObject:
@@ -375,6 +389,11 @@ class AnthropicAdapter(BaseProviderAdapter):
         """Return whether Claude offers the format: JSON schemas, but no free-form JSON mode."""
         del model
         return format_type == "json_schema"
+
+    def supports_image_input(self, model: str, mime_type: str) -> bool:
+        """Return whether Claude reads the image type: all four, on every current model."""
+        del model
+        return mime_type in IMAGE_MIME_TYPES
 
     def has_price(self, model: str) -> bool:
         """Return whether the Anthropic price table lists ``model``."""

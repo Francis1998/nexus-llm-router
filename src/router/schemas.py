@@ -1,19 +1,31 @@
 """Shared request, response, and decision schemas."""
 
 import json
+from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
     SerializerFunctionWrapHandler,
+    WithJsonSchema,
     field_validator,
     model_serializer,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 
+from router.images import (
+    ContentPartError,
+    ImageInput,
+    MessagePart,
+    join_text,
+    parse_content_parts,
+)
 from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import StructuredFormat
 
@@ -319,18 +331,116 @@ class ToolConfig(BaseModel):
         }
 
 
+CONTENT_PART_ERROR = "content_part"
+"""Pydantic error type of an invalid content part (``ctx``: ``path``, ``reason``, ``code``)."""
+
+_CONTENT_SCHEMA = {
+    "anyOf": [
+        {"type": "string"},
+        {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": {"const": "text"},
+                            "text": {"type": "string"},
+                        },
+                        "required": ["type", "text"],
+                    },
+                    {
+                        "type": "object",
+                        "description": "User messages only.",
+                        "properties": {
+                            "type": {"const": "image_url"},
+                            "image_url": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {
+                                        "type": "string",
+                                        "description": "data:image/png;base64,...",
+                                    },
+                                    "detail": {"enum": ["auto", "low", "high", "original"]},
+                                },
+                                "required": ["url"],
+                            },
+                        },
+                        "required": ["type", "image_url"],
+                    },
+                ]
+            },
+        },
+    ]
+}
+
+
 class ChatMessage(BaseModel):
     """OpenAI-compatible chat message.
 
     An assistant message may carry ``tool_calls``; its ``content`` may then be
     ``null`` (or omitted), which is stored as an empty string. A ``tool``
     message answers one of those calls through ``tool_call_id``.
+
+    ``content`` may be sent as an array of parts. It always holds the message's text
+    afterwards, so an array of text parts is the same message as the joined string.
+    Images are kept apart (``parts``, ``images``): they never appear in ``repr`` or in a
+    dump, so no log or record can write them by accident.
     """
 
     role: Literal["system", "user", "assistant", "tool"] = "user"
-    content: str
+    content: Annotated[str, WithJsonSchema(_CONTENT_SCHEMA, mode="validation")]
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = Field(default=None, min_length=1)
+    _parts: tuple[MessagePart, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _read_content_parts(
+        cls, data: object, handler: ModelWrapValidatorHandler["ChatMessage"]
+    ) -> "ChatMessage":
+        """Accept ``content`` as an array of ``text`` and (for users) ``image_url`` parts."""
+        if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+            return handler(data)
+        try:
+            parts = parse_content_parts(data["content"], data.get("role", "user"))
+        except ContentPartError as error:
+            raise PydanticCustomError(
+                CONTENT_PART_ERROR,
+                "{reason}",
+                {"path": error.path, "reason": error.reason, "code": error.code},
+            ) from None
+        message = handler({**data, "content": join_text(parts)})
+        if any(isinstance(part, ImageInput) for part in parts):
+            message._parts = parts
+        return message
+
+    @property
+    def images(self) -> tuple[ImageInput, ...]:
+        """Return the message's images in request order."""
+        return tuple(part for part in self._parts if isinstance(part, ImageInput))
+
+    @property
+    def parts(self) -> tuple[MessagePart, ...]:
+        """Return the text runs and images in order; empty for a message without images.
+
+        ``content`` is authoritative: if it was replaced (a redaction through
+        ``model_copy``), the new text comes first and the original runs are dropped.
+        """
+        if self._parts and join_text(self._parts) != self.content:
+            return (self.content, *self.images)
+        return self._parts
+
+    def map_text(self, transform: Callable[[str], str]) -> "ChatMessage":
+        """Return a copy with ``transform`` applied to each text run, images unchanged."""
+        parts = self.parts
+        if not parts:
+            return self.model_copy(update={"content": transform(self.content)})
+        parts = tuple(transform(part) if isinstance(part, str) else part for part in parts)
+        message = self.model_copy(update={"content": join_text(parts)})
+        message._parts = parts
+        return message
 
     @model_validator(mode="before")
     @classmethod
@@ -389,6 +499,11 @@ class RouterRequest(BaseModel):
     def prompt_text(self) -> str:
         """Return the concatenated prompt text used by classifiers."""
         return "\n".join(message.content for message in self.messages)
+
+    @property
+    def images(self) -> tuple[ImageInput, ...]:
+        """Return every image of the conversation in request order."""
+        return tuple(image for message in self.messages for image in message.images)
 
     @property
     def uses_tools(self) -> bool:
@@ -641,6 +756,7 @@ class AuditRecord(BaseModel):
     ``prompt_cache_savings_usd`` are present when the provider's prompt cache was used.
     ``usage_estimated`` is present, and true, when the provider reported no usable
     token count, so the tokens and cost are estimates.
+    ``images`` lists the type, size, and SHA-256 of each image sent, never its content.
     """
 
     request_id: str
@@ -658,6 +774,7 @@ class AuditRecord(BaseModel):
     domain: DomainTag | None = None
     tool_count: int | None = None
     tool_call_names: list[str] | None = None
+    images: list[dict[str, str | int]] | None = None
     prompt_id: str | None = None
     prompt_version: int | None = None
     prompt_digest: str | None = None
@@ -668,11 +785,12 @@ class AuditRecord(BaseModel):
 
     @model_serializer(mode="wrap")
     def _omit_absent_tool_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Keep audit lines unchanged by dropping unset tool, prompt and usage fields."""
+        """Keep audit lines unchanged by dropping unset tool, image, prompt and usage fields."""
         data: dict[str, Any] = handler(self)
         for key in (
             "tool_count",
             "tool_call_names",
+            "images",
             "prompt_id",
             "prompt_version",
             "prompt_digest",

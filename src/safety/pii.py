@@ -110,7 +110,8 @@ class PiiScrubber:
         through :meth:`scrub_json_text`, so JSON stays valid JSON; a result
         marked as failed keeps its ``TOOL_ERROR_PREFIX`` and the rest is
         scrubbed the same way. Tool-call ids and function names are kept, so
-        calls still pair with their results.
+        calls still pair with their results. Images are passed on unread: text or
+        faces they show, and their metadata, are not redacted.
 
         Args:
             messages: Original chat messages.
@@ -122,16 +123,13 @@ class PiiScrubber:
             return messages
         scrubbed: list[ChatMessage] = []
         for message in messages:
-            update: dict[str, object] = {
-                "content": (
-                    self._scrub_tool_result(message.content)
-                    if message.role == "tool"
-                    else self.scrub_text(message.content)
-                )
-            }
+            clean = message.map_text(
+                self._scrub_tool_result if message.role == "tool" else self.scrub_text
+            )
             if message.tool_calls:
-                update["tool_calls"] = [self._scrub_tool_call(call) for call in message.tool_calls]
-            scrubbed.append(message.model_copy(update=update))
+                calls = [self._scrub_tool_call(call) for call in message.tool_calls]
+                clean = clean.model_copy(update={"tool_calls": calls})
+            scrubbed.append(clean)
         return scrubbed
 
     def scrub_texts(self, texts: Sequence[str]) -> tuple[str, ...]:

@@ -5,7 +5,7 @@ import inspect
 import sqlite3
 import time
 from array import array
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Protocol
@@ -49,6 +49,7 @@ from router.embeddings import (
 )
 from router.fallback_scoreboard import ProviderFallbackScoreboard
 from router.feedback import FeedbackStore
+from router.images import VISION_CAPABILITY
 from router.model_ids import resolve_catalog_model
 from router.prompt_cache import PromptCacheUsage
 from router.schemas import (
@@ -152,6 +153,15 @@ class ToolCallingUnsupportedError(RoutingFailedError):
     to candidates whose capability data lists ``tools``. When the routing
     decision has none, no provider is called: the request itself needs a
     capability the routed models lack, so the API answers HTTP 400.
+    """
+
+
+class ImageInputUnsupportedError(RoutingFailedError):
+    """Raised when no model the strategy chose can read the request's images.
+
+    A model needs the ``vision`` capability and an adapter that sends every image
+    type of the request (Gemini takes no GIF). When none is left, no provider is
+    called and the API answers HTTP 400: the images are never dropped silently.
     """
 
 
@@ -585,9 +595,9 @@ class NexusRouter:
 
     @property
     def capability_catalog(self) -> ModelCapabilityCatalog:
-        """Return the capability catalog that gates tool-calling requests.
+        """Return the capability catalog that gates tool-calling and image requests.
 
-        Call ``upsert`` on it to declare tool support for a custom catalog model.
+        Call ``upsert`` on it to declare ``tools`` or ``vision`` for a custom catalog model.
         """
         return self._capability_catalog
 
@@ -689,6 +699,9 @@ class NexusRouter:
             request, attempts, decision, state_machine
         )
         attempts, base_rationale = self._format_capable_attempts(
+            request, attempts, base_rationale, decision, state_machine
+        )
+        attempts, base_rationale = self._image_capable_attempts(
             request, attempts, base_rationale, decision, state_machine
         )
         attempt_errors: list[Exception] = []
@@ -877,6 +890,9 @@ class NexusRouter:
             request, attempts, decision, state_machine
         )
         attempts, base_rationale = self._format_capable_attempts(
+            request, attempts, base_rationale, decision, state_machine
+        )
+        attempts, base_rationale = self._image_capable_attempts(
             request, attempts, base_rationale, decision, state_machine
         )
         attempt_errors: list[Exception] = []
@@ -1571,6 +1587,7 @@ class NexusRouter:
             domain=domain,
             tool_count=len(request.tool_config.tools) if request.tool_config else None,
             tool_call_names=tool_call_names,
+            images=[image.audit_fields() for image in request.images] or None,
             prompt_id=request.prompt_id,
             prompt_version=request.prompt_version,
             prompt_digest=request.prompt_digest,
@@ -1972,6 +1989,72 @@ class NexusRouter:
             )
         if skipped:
             rationale += f"; response_format {format_type} skipped {', '.join(skipped)}"
+        return capable, rationale
+
+    def supports_image_input(self, model: str, mime_types: Collection[str]) -> bool:
+        """Return whether ``model`` can serve a request with images of ``mime_types``.
+
+        Args:
+            model: Catalog model name.
+            mime_types: Media types such as ``image/png``.
+
+        Returns:
+            ``True`` when the capability catalog lists ``vision`` for the model and
+            its adapter sends every type.
+        """
+        if VISION_CAPABILITY not in (self._capability_catalog.get(model) or frozenset()):
+            return False
+        try:
+            adapter = self._adapter_registry.get(self._model_catalog[model].provider)
+        except KeyError:
+            return False
+        return all(adapter.supports_image_input(model, mime_type) for mime_type in mime_types)
+
+    def _image_capable_attempts(
+        self,
+        request: RouterRequest,
+        attempts: list[str],
+        rationale: str,
+        decision: RoutingDecision,
+        state_machine: RoutingStateMachine,
+    ) -> tuple[list[str], str]:
+        """Keep only attempts that can read the request's images.
+
+        Works like :meth:`_format_capable_attempts`.
+
+        Args:
+            request: Router request.
+            attempts: Ordered attempt list, already filtered for tools and format.
+            rationale: Rationale so far.
+            decision: Strategy decision the attempts came from.
+            state_machine: Request lifecycle state machine.
+
+        Returns:
+            The attempts to make and the rationale to report.
+
+        Raises:
+            ImageInputUnsupportedError: If no attempt can read the images.
+        """
+        mime_types = sorted({image.mime_type for image in request.images})
+        if not mime_types:
+            return attempts, rationale
+        capable = [model for model in attempts if self.supports_image_input(model, mime_types)]
+        skipped = [model for model in attempts if model not in capable]
+        if not capable:
+            state_machine.transition(RequestState.FAILED)
+            self._logger.warning(
+                "image_input_unsupported",
+                request_id=request.request_id,
+                strategy=decision.routing_strategy.value,
+                mime_types=mime_types,
+                models=attempts,
+            )
+            raise ImageInputUnsupportedError(
+                f"no model in the routing decision accepts {', '.join(mime_types)} input "
+                f"({decision.routing_strategy.value} chose {', '.join(attempts)})"
+            )
+        if skipped:
+            rationale += f"; image input skipped {', '.join(skipped)}"
         return capable, rationale
 
     @staticmethod

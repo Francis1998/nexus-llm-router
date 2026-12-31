@@ -11825,7 +11825,8 @@ class ToolCallingPreferStrategy(RoutingStrategy):
 class MultimodalInputPreferStrategy(RoutingStrategy):
     """Prefer vision/multimodal-capable models when media inputs are present.
 
-    When ``metadata.has_images`` or ``metadata.has_audio`` is truthy, rank
+    When the messages carry images, or ``metadata.has_images`` or
+    ``metadata.has_audio`` is truthy, rank
     healthy domain-eligible candidates by whether they support vision /
     multimodal inputs, then by quality (descending) and cost (ascending).
     Capability is resolved from ``metadata.multimodal_models``,
@@ -11873,9 +11874,11 @@ class MultimodalInputPreferStrategy(RoutingStrategy):
 
     @classmethod
     def _wants_multimodal(cls, request: RouterRequest) -> bool:
-        """Return whether the request declares image or audio inputs."""
-        return cls._is_truthy(request.metadata.get("has_images")) or cls._is_truthy(
-            request.metadata.get("has_audio")
+        """Return whether the request carries images or declares image or audio inputs."""
+        return (
+            bool(request.images)
+            or cls._is_truthy(request.metadata.get("has_images"))
+            or cls._is_truthy(request.metadata.get("has_audio"))
         )
 
     @staticmethod
