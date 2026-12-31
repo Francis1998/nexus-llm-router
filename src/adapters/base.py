@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from router.prompt_cache import PromptCacheRates
 from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolConfig
 
@@ -184,6 +185,41 @@ class BaseProviderAdapter(ABC):
         Returns:
             Estimated cost in USD.
         """
+
+    def prompt_cache_rates(
+        self, model: str, input_tokens: int, *, at: datetime | None = None
+    ) -> PromptCacheRates | None:
+        """Return the rates of prompt tokens read from or written to the provider's cache.
+
+        Args:
+            model: Provider model name.
+            input_tokens: All input tokens of the request (selects a long-prompt tier).
+            at: Instant whose list prices apply; defaults to now.
+
+        Returns:
+            The rates, or ``None`` when the provider documents none, so every
+            input token bills at the full rate. That is the default.
+        """
+        del model, input_tokens, at
+        return None
+
+    def bill(
+        self, model: str, response: ProviderResponse, *, at: datetime | None = None
+    ) -> ProviderResponse:
+        """Return ``response`` with its cost at the list prices in effect at ``at``.
+
+        Unlike ``estimate_cost``, which assumes no cache hit, this applies the
+        prompt-cache usage the provider reported.
+
+        Args:
+            model: Provider model name whose prices apply.
+            response: Normalized provider response with its token counts.
+            at: Instant whose list prices apply; defaults to now.
+        """
+        return response.billed(
+            self.estimate_cost(model, response.input_tokens, response.output_tokens, at=at),
+            self.prompt_cache_rates(model, response.input_tokens, at=at),
+        )
 
     def has_price(self, model: str) -> bool:
         """Return whether ``estimate_cost`` knows the price of ``model``.

@@ -15,6 +15,7 @@ from adapters.embeddings import is_transient
 from adapters.registry import AdapterRegistry
 from observability.logging import get_logger
 from observability.metrics import (
+    provider_cached_tokens_total,
     provider_error_rate,
     router_cost_usd_total,
     router_latency_seconds,
@@ -1345,17 +1346,18 @@ class NexusRouter:
             when the adapter has no price for ``model_name``; re-priced by the
             adapter at ``priced_at`` when the model has a scheduled price change,
             because the adapter priced the response when it arrived; otherwise
-            unchanged.
+            unchanged. Prompt tokens the provider served from its prompt cache
+            bill at the cached-input rate where one is known.
         """
         input_tokens = provider_response.input_tokens
-        output_tokens = provider_response.output_tokens
         if model_name in self._catalog_priced_models:
-            cost_usd = candidate.estimate_cost(input_tokens, output_tokens)
-        elif has_scheduled_price(model_name):
-            cost_usd = adapter.estimate_cost(model_name, input_tokens, output_tokens, at=priced_at)
-        else:
-            return provider_response
-        return provider_response.model_copy(update={"cost_usd": cost_usd})
+            return provider_response.billed(
+                candidate.estimate_cost(input_tokens, provider_response.output_tokens),
+                candidate.prompt_cache_rates(input_tokens),
+            )
+        if has_scheduled_price(model_name):
+            return adapter.bill(model_name, provider_response, at=priced_at)
+        return provider_response
 
     @staticmethod
     def _routing_failure(attempt_errors: Sequence[Exception]) -> RoutingFailedError:
@@ -1451,7 +1453,10 @@ class NexusRouter:
         self._region_failover_hysteresis_stats.record_success(region_label)
         total_tokens = provider_response.input_tokens + provider_response.output_tokens
         if total_tokens > 0:
-            self._cost_anomaly_stats.observe((provider_response.cost_usd / total_tokens) * 1000.0)
+            # Strategies compare this mean with estimates that assume no prompt-cache
+            # hit, so discounts must not make the next ordinary request look like a spike.
+            full_cost_usd = provider_response.cost_usd + provider_response.prompt_cache_savings_usd
+            self._cost_anomaly_stats.observe((full_cost_usd / total_tokens) * 1000.0)
         router_latency_seconds.labels(strategy.strategy_name.value, provider).observe(
             latency_seconds
         )
@@ -1471,7 +1476,10 @@ class NexusRouter:
             finish_reason=provider_response.finish_reason,
             tool_calls=provider_response.tool_calls,
             refusal=provider_response.refusal,
+            prompt_cache=provider_response.prompt_cache,
         )
+        cache = provider_response.prompt_cache
+        used_cache = cache.cached_tokens > 0 or cache.write_tokens > 0
         tool_call_names = (
             [call.function.name for call in provider_response.tool_calls]
             if request.uses_tools
@@ -1496,6 +1504,11 @@ class NexusRouter:
             prompt_id=request.prompt_id,
             prompt_version=request.prompt_version,
             prompt_digest=request.prompt_digest,
+            cached_tokens=cache.cached_tokens if used_cache else None,
+            cache_write_tokens=cache.write_tokens if used_cache else None,
+            prompt_cache_savings_usd=(
+                provider_response.prompt_cache_savings_usd if used_cache else None
+            ),
         )
         self._append_audit(audit_record)
         self._register_for_feedback(audit_record)
@@ -1529,6 +1542,10 @@ class NexusRouter:
         self._family_spend_window.record(provider, cost_usd)
         self._provider_hourly_spend_window.record(provider, cost_usd)
         router_cost_usd_total.labels(provider, provider_response.model).inc(cost_usd)
+        if cached_tokens := provider_response.prompt_cache.cached_tokens:
+            provider_cached_tokens_total.labels(provider, provider_response.model).inc(
+                cached_tokens
+            )
 
     def _record_ledger_spend(
         self, request: RouterRequest, provider: str, provider_response: ProviderResponse
@@ -1554,6 +1571,9 @@ class NexusRouter:
                 input_tokens=provider_response.input_tokens,
                 output_tokens=provider_response.output_tokens,
                 api_key_id=request.api_key_id,
+                cached_tokens=provider_response.prompt_cache.cached_tokens,
+                cache_write_tokens=provider_response.prompt_cache.write_tokens,
+                prompt_cache_savings_usd=provider_response.prompt_cache_savings_usd,
                 # A virtual key's budget reads the ledger: keep a failed row for retry.
                 retain_on_failure=request.key_limits is not None,
             )
@@ -1568,6 +1588,9 @@ class NexusRouter:
                 cost_usd=provider_response.cost_usd,
                 input_tokens=provider_response.input_tokens,
                 output_tokens=provider_response.output_tokens,
+                cached_tokens=provider_response.prompt_cache.cached_tokens,
+                cache_write_tokens=provider_response.prompt_cache.write_tokens,
+                prompt_cache_savings_usd=provider_response.prompt_cache_savings_usd,
                 error=str(error),
             )
             return None

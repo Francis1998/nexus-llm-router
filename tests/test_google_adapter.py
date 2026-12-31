@@ -337,6 +337,7 @@ def test_chat_completion_usage_and_spend_include_gemini_thinking(
             "prompt_tokens": 1000,
             "completion_tokens": 3100,
             "total_tokens": 4100,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
         }
         assert body["router"]["cost_usd"] == pytest.approx(billed)
     spend = router.spend_ledger.summary()
@@ -465,6 +466,7 @@ def test_chat_completion_usage_and_spend_include_gemini_tool_use_prompt(
             "prompt_tokens": 1400,
             "completion_tokens": 600,
             "total_tokens": 2000,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
         }
         assert body["router"]["cost_usd"] == pytest.approx(billed)
     spend = router.spend_ledger.summary()

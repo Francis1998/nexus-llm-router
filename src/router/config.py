@@ -477,7 +477,9 @@ class ScheduledPrice(BaseModel):
     From ``effective_from`` on, the rates replace the model's standard
     (input, output) rates in the adapter price tables and in every catalog the
     router serves. Long-prompt tiers are not scheduled. Rates are USD per 1K
-    tokens, like ``ModelCandidate``.
+    tokens, like ``ModelCandidate``. ``cached_input_cost_per_1k`` is the rate for
+    prompt tokens read from the provider's prompt cache from that instant on;
+    ``None`` bills them as normal input.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -486,6 +488,7 @@ class ScheduledPrice(BaseModel):
     effective_from: AwareDatetime
     input_cost_per_1k: float = Field(gt=0.0)
     output_cost_per_1k: float = Field(gt=0.0)
+    cached_input_cost_per_1k: float | None = Field(default=None, gt=0.0)
 
     @field_validator("effective_from")
     @classmethod
@@ -498,25 +501,29 @@ class ScheduledPrice(BaseModel):
 # pricing page (verified 2026-11-27, re-checked 2026-12-06) gives dates only, so
 # each change applies from 00:00 UTC on its date. Gemini 4 Argon keeps its entry
 # for custom catalogs that still list it: Google bills its requests at Carbon's
-# rates, and serves them with Carbon from 2026-12-15.
+# rates, and serves them with Carbon from 2026-12-15. Cached-input rates were read
+# from the same page on 2026-12-31.
 PRICE_SCHEDULE: tuple[ScheduledPrice, ...] = (
     ScheduledPrice(
         model="gemini-4-carbon",
         effective_from=datetime(2026, 12, 1, tzinfo=UTC),
         input_cost_per_1k=0.004,
         output_cost_per_1k=0.020,
+        cached_input_cost_per_1k=0.0002,
     ),
     ScheduledPrice(
         model="gemini-4-argon",
         effective_from=datetime(2026, 12, 1, tzinfo=UTC),
         input_cost_per_1k=0.004,
         output_cost_per_1k=0.020,
+        cached_input_cost_per_1k=0.0002,
     ),
     ScheduledPrice(
         model="gemini-3.8-flash",
         effective_from=datetime(2027, 1, 1, tzinfo=UTC),
         input_cost_per_1k=0.0015,
         output_cost_per_1k=0.0075,
+        cached_input_cost_per_1k=0.00015,
     ),
 )
 
@@ -526,16 +533,16 @@ def has_scheduled_price(model: str) -> bool:
     return any(change.model == model for change in PRICE_SCHEDULE)
 
 
-def scheduled_rates(model: str, at: datetime) -> tuple[float, float] | None:
-    """Return the per-1K (input, output) rates scheduled for ``model`` at ``at``.
+def scheduled_price(model: str, at: datetime) -> ScheduledPrice | None:
+    """Return the price change of ``model`` in effect at ``at``.
 
     Args:
         model: Provider model id.
         at: Timezone-aware instant.
 
     Returns:
-        The rates of the latest change in effect at ``at`` (``effective_from``
-        at or before it), or ``None`` when none is, so the static price applies.
+        The latest change in effect at ``at`` (``effective_from`` at or before
+        it), or ``None`` when none is, so the static price applies.
 
     Raises:
         ValueError: If ``at`` is naive.
@@ -549,8 +556,21 @@ def scheduled_rates(model: str, at: datetime) -> tuple[float, float] | None:
     ]
     if not in_effect:
         return None
-    latest = max(in_effect, key=lambda change: change.effective_from)
-    return latest.input_cost_per_1k, latest.output_cost_per_1k
+    return max(in_effect, key=lambda change: change.effective_from)
+
+
+def scheduled_rates(model: str, at: datetime) -> tuple[float, float] | None:
+    """Return the per-1K (input, output) rates scheduled for ``model`` at ``at``.
+
+    Args:
+        model: Provider model id.
+        at: Timezone-aware instant.
+
+    Returns:
+        The rates of :func:`scheduled_price`, or ``None`` when the static price applies.
+    """
+    change = scheduled_price(model, at)
+    return None if change is None else (change.input_cost_per_1k, change.output_cost_per_1k)
 
 
 def list_rates(
@@ -568,6 +588,24 @@ def list_rates(
     """
     rates = scheduled_rates(model, utc_now() if at is None else at)
     return static_rates if rates is None else rates
+
+
+def list_cached_rate(
+    model: str, static_rate: float | None, at: datetime | None = None
+) -> float | None:
+    """Return ``model``'s per-1K rate for cached input at ``at``.
+
+    Args:
+        model: Provider model id.
+        static_rate: The rate from an adapter's static price table, if documented.
+        at: Instant to price; defaults to now (``utc_now``).
+
+    Returns:
+        The rate of the scheduled change in effect at ``at``, otherwise
+        ``static_rate``; ``None`` when the vendor documents no such rate.
+    """
+    change = scheduled_price(model, utc_now() if at is None else at)
+    return static_rate if change is None else change.cached_input_cost_per_1k
 
 
 def catalog_at(catalog: Mapping[str, ModelCandidate], at: datetime) -> dict[str, ModelCandidate]:

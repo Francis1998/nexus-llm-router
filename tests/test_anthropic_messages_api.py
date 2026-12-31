@@ -248,7 +248,12 @@ def test_text_request_returns_anthropic_message_with_usage_and_routing_metadata(
     assert (body["type"], body["role"]) == ("message", "assistant")
     assert body["content"] == [{"type": "text", "text": f"[{body['model']}] routed response"}]
     assert (body["stop_reason"], body["stop_sequence"]) == ("end_turn", None)
-    assert set(body["usage"]) == {"input_tokens", "output_tokens"}
+    assert set(body["usage"]) == {
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    }
     assert body["usage"]["input_tokens"] > 0
     assert body["usage"]["output_tokens"] == 16
     (dispatched,) = gw.dispatched

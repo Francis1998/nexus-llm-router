@@ -25,11 +25,13 @@ from adapters.http_utils import (
     json_object,
     message_text,
     nested_int,
+    openai_prompt_cache,
     refusal_text,
 )
 from adapters.tool_calls import openai_chat_messages, provider_safe_id, tool_finish_reason
-from router.config import list_rates
+from router.config import list_cached_rate, list_rates
 from router.model_ids import GPT6_LONG_PROMPT_THRESHOLD_TOKENS
+from router.prompt_cache import PromptCacheRates
 from router.response_format import ResponseFormat
 from router.schemas import (
     MIN_TOOL_OUTPUT_TOKENS,
@@ -94,6 +96,20 @@ class OpenAIAdapter(BaseProviderAdapter):
             for model, (input_cost, output_cost) in self._costs.items()
             if model.startswith("gpt-6")
         }
+        # USD per 1K tokens for prompt-cache (reads, 30-minute writes, 12-hour
+        # writes), read from OpenAI's pricing page on 2026-12-31. Models before
+        # GPT-5.6 have no write price.
+        self._cache_costs: dict[str, tuple[float, float | None, float | None]] = {
+            "gpt-6.3-astra": (0.0004, 0.010, 0.020),
+            "gpt-6.2-astra": (0.0004, 0.010, 0.020),
+            "gpt-6.2-sol": (0.0001, 0.0025, 0.005),
+            "gpt-6-astra": (0.001, 0.0125, 0.025),
+            "gpt-6.1-sol": (0.0001, 0.0025, 0.005),
+            "gpt-6.1-terra": (0.00005, 0.00125, 0.0025),
+            "gpt-6-luna": (0.00001, 0.000125, 0.00025),
+            "gpt-5.5": (0.0005, None, None),
+            "gpt-4.1-mini": (0.0001, None, None),
+        }
 
     async def complete(
         self,
@@ -142,15 +158,17 @@ class OpenAIAdapter(BaseProviderAdapter):
             stop_reason = choices[0].get("finish_reason")
         input_tokens = nested_int(body, ["usage", "prompt_tokens"])
         output_tokens = nested_int(body, ["usage", "completion_tokens"])
-        return ProviderResponse(
+        completion = ProviderResponse(
             content="" if refusal else content,
             refusal=refusal,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
+            cost_usd=0.0,
             finish_reason=finish_reason(stop_reason, {"length"}),
+            prompt_cache=openai_prompt_cache(body, "prompt_tokens_details"),
         )
+        return self.bill(model, completion)
 
     async def embed(
         self, model: str, texts: Sequence[str], dimensions: int | None = None
@@ -202,16 +220,18 @@ class OpenAIAdapter(BaseProviderAdapter):
         reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
         input_tokens = nested_int(body, ["usage", "input_tokens"])
         output_tokens = nested_int(body, ["usage", "output_tokens"])
-        return ProviderResponse(
+        completion = ProviderResponse(
             content="" if refusals else "".join(text_parts),
             refusal="".join(refusals) or None,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
+            cost_usd=0.0,
             finish_reason=tool_finish_reason(reason, {"max_output_tokens"}, tool_calls),
             tool_calls=tool_calls,
+            prompt_cache=openai_prompt_cache(body, "input_tokens_details"),
         )
+        return self.bill(model, completion)
 
     async def stream(
         self,
@@ -250,13 +270,34 @@ class OpenAIAdapter(BaseProviderAdapter):
         self, model: str, input_tokens: int, output_tokens: int, *, at: datetime | None = None
     ) -> float:
         """Estimate OpenAI completion cost, including GPT-6 long-prompt pricing."""
+        input_cost, output_cost = self._rates(model, input_tokens, at)
+        return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+
+    def prompt_cache_rates(
+        self, model: str, input_tokens: int, *, at: datetime | None = None
+    ) -> PromptCacheRates | None:
+        """Return OpenAI's prompt-cache rates, doubled above 272K input tokens."""
+        if model not in self._cache_costs:
+            return None
+        cached, write, long_write = self._cache_costs[model]
+        # GPT-4.1 mini is the one listed model without a long-prompt tier.
+        long_prompt = input_tokens > GPT6_LONG_PROMPT_THRESHOLD_TOKENS and model != "gpt-4.1-mini"
+        factor = 2 if long_prompt else 1
+        cached_rate = list_cached_rate(model, cached, at)
+        return PromptCacheRates(
+            input=self._rates(model, input_tokens, at)[0],
+            cached=None if cached_rate is None else cached_rate * factor,
+            write=None if write is None else write * factor,
+            long_write=None if long_write is None else long_write * factor,
+        )
+
+    def _rates(self, model: str, input_tokens: int, at: datetime | None) -> tuple[float, float]:
+        """Return the per-1K (input, output) rates for a prompt of ``input_tokens``."""
         input_cost, output_cost = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
         long_prompt_pricing = self._long_prompt_pricing.get(model)
         if long_prompt_pricing is not None:
-            input_cost, output_cost = long_prompt_pricing.rates_for(
-                input_tokens, (input_cost, output_cost)
-            )
-        return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+            return long_prompt_pricing.rates_for(input_tokens, (input_cost, output_cost))
+        return input_cost, output_cost
 
     async def health_check(self) -> bool:
         """Return whether OpenAI credentials are configured."""

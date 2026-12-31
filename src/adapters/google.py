@@ -15,7 +15,7 @@ from adapters.embeddings import (
     parse_google,
     post_embeddings,
 )
-from adapters.http_utils import JsonObject, json_object, nested_int
+from adapters.http_utils import JsonObject, cache_token_count, json_object, nested_int
 from adapters.tool_calls import (
     DUMMY_THOUGHT_SIGNATURE,
     arguments_object,
@@ -26,7 +26,8 @@ from adapters.tool_calls import (
     stable_call_id,
     tool_finish_reason,
 )
-from router.config import list_rates
+from router.config import list_cached_rate, list_rates
+from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
@@ -147,6 +148,18 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             "gemini-3.1-pro-preview": (0.0035, 0.0105),
             "gemini-3.5-flash": (0.0015, 0.009),
         }
+        # USD per 1K prompt tokens read from Gemini's cache, from Google's pricing
+        # page on 2026-12-31. The page has no Gemini 3.5 Flash, and Carbon's rate
+        # belongs to its PRICE_SCHEDULE entry. Gemini 4 cache writes cost 1.25x input
+        # from 2027-01-12, but ``usageMetadata`` does not report them.
+        self._cached_costs: dict[str, float] = {
+            "gemini-4-neon": 0.00015,
+            "gemini-helium": 0.000075,
+            "gemini-4-hydrogen": 0.000075,
+            "gemini-3.8-flash": 0.000075,
+            "gemini-3.5-flash-lite": 0.00003,
+            "gemini-3.1-pro-preview": 0.0002,
+        }
 
     async def complete(
         self,
@@ -183,15 +196,19 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
             stop_reason = candidates[0].get("finishReason")
         output_tokens = _output_tokens(body)
         input_tokens = _input_tokens(body, output_tokens)
-        return ProviderResponse(
+        completion = ProviderResponse(
             content=content,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
+            cost_usd=0.0,
             finish_reason=tool_finish_reason(stop_reason, {"MAX_TOKENS"}, tool_calls),
             tool_calls=tool_calls,
+            prompt_cache=PromptCacheUsage(
+                cached_tokens=cache_token_count(body, ["usageMetadata", "cachedContentTokenCount"])
+            ),
         )
+        return self.bill(model, completion)
 
     async def embed(
         self, model: str, texts: Sequence[str], dimensions: int | None = None
@@ -239,6 +256,17 @@ class GoogleGeminiAdapter(BaseProviderAdapter):
         """Estimate Gemini completion cost at the list prices in effect at ``at``."""
         input_cost, output_cost = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
         return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+
+    def prompt_cache_rates(
+        self, model: str, input_tokens: int, *, at: datetime | None = None
+    ) -> PromptCacheRates | None:
+        """Return Gemini's cached-input rate at the list prices in effect at ``at``."""
+        if model not in self._costs:
+            return None
+        cached = list_cached_rate(model, self._cached_costs.get(model), at)
+        if cached is not None and model == "gemini-3.1-pro-preview" and input_tokens > 200_000:
+            cached *= 2
+        return PromptCacheRates(input=list_rates(model, self._costs[model], at)[0], cached=cached)
 
     async def health_check(self) -> bool:
         """Return whether Google credentials are configured."""

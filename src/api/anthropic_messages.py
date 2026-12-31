@@ -706,10 +706,7 @@ def complete_message(
         content=content,
         stop_reason=stop_reason(router_response.finish_reason, matched, bool(calls)),
         stop_sequence=matched,
-        usage=AnthropicUsage(
-            input_tokens=router_response.input_tokens,
-            output_tokens=router_response.output_tokens,
-        ),
+        usage=AnthropicUsage.from_router_response(router_response),
         nexus=NexusRoutingMetadata.from_router_response(router_response),
     )
 
@@ -782,7 +779,7 @@ def tool_message_events(
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,
-            "usage": AnthropicUsage(input_tokens=message.usage.input_tokens, output_tokens=0),
+            "usage": message.usage.model_copy(update={"output_tokens": 0}),
         }
     )
     frames = [
@@ -913,7 +910,7 @@ async def stream_message_events(
                     "stop_reason": stop_reason(final.finish_reason, stopper.matched),
                     "stop_sequence": stopper.matched,
                 },
-                "usage": {"input_tokens": final.input_tokens, "output_tokens": final.output_tokens},
+                "usage": AnthropicUsage.from_router_response(final).model_dump(mode="json"),
                 "nexus": NexusRoutingMetadata.from_router_response(final).model_dump(mode="json"),
             },
         )

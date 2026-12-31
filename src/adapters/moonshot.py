@@ -6,14 +6,21 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderError
-from adapters.http_utils import json_object, message_text, nested_int, refusal_text
+from adapters.http_utils import (
+    json_object,
+    message_text,
+    nested_int,
+    openai_prompt_cache,
+    refusal_text,
+)
 from adapters.tool_calls import (
     openai_chat_messages,
     openai_chat_tool_fields,
     parse_openai_tool_calls,
     tool_finish_reason,
 )
-from router.config import list_rates
+from router.config import list_cached_rate, list_rates
+from router.prompt_cache import PromptCacheRates
 from router.response_format import ResponseFormat
 from router.schemas import ChatMessage, ProviderResponse, ToolCall, ToolConfig
 
@@ -41,6 +48,15 @@ class MoonshotAdapter(BaseProviderAdapter):
             "kimi-k3.1-pro-highspeed": (0.004, 0.020),
             "kimi-k3": (0.003, 0.015),
             "kimi-k2": (0.0005, 0.002),
+        }
+        # USD per 1K prompt tokens read from Kimi's cache, from its pricing page on
+        # 2026-12-31, which has no kimi-k2. Kimi's default 5-minute writes cost the
+        # input rate, and nexus never asks for the dearer 1-hour ones.
+        self._cached_costs: dict[str, float] = {
+            "kimi-k3.2-flash": 0.000006,
+            "kimi-k3.1-pro": 0.0002,
+            "kimi-k3.1-pro-highspeed": 0.0002,
+            "kimi-k3": 0.0003,
         }
 
     async def complete(
@@ -95,16 +111,18 @@ class MoonshotAdapter(BaseProviderAdapter):
             tool_calls = parse_openai_tool_calls(choices[0].get("message"))
         input_tokens = nested_int(body, ["usage", "prompt_tokens"])
         output_tokens = nested_int(body, ["usage", "completion_tokens"])
-        return ProviderResponse(
+        completion = ProviderResponse(
             content="" if refusal else content,
             refusal=refusal,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
+            cost_usd=0.0,
             finish_reason=tool_finish_reason(stop_reason, {"length"}, tool_calls),
             tool_calls=tool_calls,
+            prompt_cache=openai_prompt_cache(body, "prompt_tokens_details"),
         )
+        return self.bill(model, completion)
 
     async def stream(
         self,
@@ -136,6 +154,18 @@ class MoonshotAdapter(BaseProviderAdapter):
         """Estimate Moonshot completion cost at the list prices in effect at ``at``."""
         input_cost, output_cost = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
         return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+
+    def prompt_cache_rates(
+        self, model: str, input_tokens: int, *, at: datetime | None = None
+    ) -> PromptCacheRates | None:
+        """Return Kimi's cached-input rate at the list prices in effect at ``at``."""
+        del input_tokens  # Kimi has no long-prompt tier.
+        if model not in self._costs:
+            return None
+        return PromptCacheRates(
+            input=list_rates(model, self._costs[model], at)[0],
+            cached=list_cached_rate(model, self._cached_costs.get(model), at),
+        )
 
     async def health_check(self) -> bool:
         """Return whether Moonshot credentials are configured."""

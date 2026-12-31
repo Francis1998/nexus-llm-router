@@ -5,6 +5,7 @@ from typing import cast
 
 import httpx
 
+from router.prompt_cache import MAX_TOKEN_COUNT, PromptCacheUsage
 from router.schemas import FinishReason
 
 JsonObject = dict[str, object]
@@ -140,6 +141,38 @@ def nested_int(payload: JsonObject, path: list[str], default: int = 0) -> int:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return default
+
+
+def cache_token_count(payload: JsonObject, path: list[str]) -> int:
+    """Read a prompt-cache token count, or 0 when it is missing or cannot be a count.
+
+    Args:
+        payload: Source JSON object.
+        path: Nested object path.
+
+    Returns:
+        The count; 0 for null, boolean, fractional, negative, and absurdly large values.
+    """
+    value = nested_int(payload, path)
+    return value if 0 < value <= MAX_TOKEN_COUNT else 0
+
+
+def openai_prompt_cache(body: JsonObject, details: str) -> PromptCacheUsage:
+    """Read prompt-cache usage from an OpenAI-shaped ``usage`` object (OpenAI, Kimi).
+
+    Args:
+        body: Provider response body.
+        details: ``prompt_tokens_details`` (Chat Completions) or
+            ``input_tokens_details`` (Responses API).
+    """
+    path = ["usage", details]
+    return PromptCacheUsage(
+        cached_tokens=cache_token_count(body, [*path, "cached_tokens"]),
+        write_tokens=cache_token_count(body, [*path, "cache_write_tokens"]),
+        long_write_tokens=cache_token_count(
+            body, [*path, "cache_write_tokens_details", "ttl_12h_tokens"]
+        ),
+    )
 
 
 def finish_reason(stop_reason: object, length_values: Collection[str]) -> FinishReason:

@@ -2,7 +2,7 @@
 
 import json
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -14,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import StructuredFormat
 
 
@@ -430,13 +431,20 @@ class TaskSignals(BaseModel):
     prompt_tokens_estimate: int = Field(ge=0)
 
 
+def _assert_discount(cached_rate: float | None, input_rate: float) -> None:
+    """Refuse a cached-input rate above the input rate, most likely a typing error."""
+    if cached_rate is not None and cached_rate > input_rate:
+        raise ValueError("cached_input_cost_per_1k must not exceed input_cost_per_1k")
+
+
 class LongPromptPricing(BaseModel):
     """Whole-request rates a provider bills once a prompt exceeds a token threshold.
 
     GPT-6 models bill 2x input and 1.5x output above 272K input tokens, and Claude
     Haiku 5.5 bills $0.50/$2.50 per 1M above 100K prompt tokens. In both cases the
     higher rates apply to the entire request, not only to the tokens past the
-    threshold.
+    threshold. ``cached_input_cost_per_1k`` is the tier's rate for prompt tokens
+    the provider read from its prompt cache; without it they bill as normal input.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -444,6 +452,12 @@ class LongPromptPricing(BaseModel):
     threshold_tokens: int = Field(ge=1)
     input_cost_per_1k: float = Field(ge=0.0)
     output_cost_per_1k: float = Field(ge=0.0)
+    cached_input_cost_per_1k: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _cached_input_is_a_discount(self) -> Self:
+        _assert_discount(self.cached_input_cost_per_1k, self.input_cost_per_1k)
+        return self
 
     def rates_for(self, input_tokens: int, base_rates: tuple[float, float]) -> tuple[float, float]:
         """Return the per-1K ``(input, output)`` rates billed for ``input_tokens``.
@@ -461,7 +475,13 @@ class LongPromptPricing(BaseModel):
 
 
 class ModelCandidate(BaseModel):
-    """A routable model and its operating characteristics."""
+    """A routable model and its operating characteristics.
+
+    ``cached_input_cost_per_1k`` is the rate for prompt tokens the provider read
+    from its prompt cache. It applies to models billed at their catalog prices
+    (those missing from their adapter's price table); without it cached tokens
+    bill as normal input.
+    """
 
     model: str
     provider: str
@@ -473,7 +493,13 @@ class ModelCandidate(BaseModel):
     context_window: int = Field(default=128_000, ge=1)
     max_input_tokens: int | None = Field(default=None, ge=1)
     long_prompt_pricing: LongPromptPricing | None = None
+    cached_input_cost_per_1k: float | None = Field(default=None, ge=0.0)
     supported_regions: set[str] = Field(default_factory=lambda: {"global"})
+
+    @model_validator(mode="after")
+    def _cached_input_is_a_discount(self) -> Self:
+        _assert_discount(self.cached_input_cost_per_1k, self.input_cost_per_1k)
+        return self
 
     @property
     def input_token_limit(self) -> int:
@@ -509,6 +535,14 @@ class ModelCandidate(BaseModel):
         output_cost = (output_tokens / 1000.0) * output_rate
         return input_cost + output_cost
 
+    def prompt_cache_rates(self, input_tokens: int) -> PromptCacheRates:
+        """Return the catalog's input and cached-input rates for a prompt of this size."""
+        tier = self.long_prompt_pricing
+        priced = tier if tier is not None and input_tokens > tier.threshold_tokens else self
+        return PromptCacheRates(
+            input=priced.input_cost_per_1k, cached=priced.cached_input_cost_per_1k
+        )
+
 
 class RoutingDecision(BaseModel):
     """Output of the decide phase."""
@@ -530,24 +564,48 @@ class ProviderResponse(BaseModel):
 
     ``refusal`` is set only for requests with a ``response_format``: the model
     declined, and ``content`` is empty. Other requests get the refusal as text.
+
+    ``input_tokens`` counts the whole prompt for every provider, including the
+    tokens in ``prompt_cache`` (Anthropic reports those separately).
+    ``prompt_cache_savings_usd`` is how much less ``cost_usd`` is than the same
+    request without the provider's prompt cache; negative after a cache write.
     """
 
     content: str
     model: str
-    input_tokens: int
-    output_tokens: int
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
     cost_usd: float = Field(ge=0.0)
     finish_reason: FinishReason = "stop"
     tool_calls: list[ToolCall] = Field(default_factory=list)
     refusal: str | None = None
+    prompt_cache: PromptCacheUsage = Field(default_factory=PromptCacheUsage)
+    prompt_cache_savings_usd: float = 0.0
+
+    def billed(self, full_cost_usd: float, rates: PromptCacheRates | None) -> "ProviderResponse":
+        """Return the response priced at ``full_cost_usd`` less the prompt-cache savings.
+
+        Args:
+            full_cost_usd: Cost with every input token at the full input rate.
+            rates: The model's prompt-cache rates; ``None`` bills the full rate.
+        """
+        usage = self.prompt_cache.within(self.input_tokens)
+        savings = 0.0 if rates is None else rates.savings(usage)
+        return self.model_copy(
+            update={
+                "prompt_cache": usage,
+                "cost_usd": max(0.0, full_cost_usd - savings),
+                "prompt_cache_savings_usd": savings,
+            }
+        )
 
 
 class RouterResponse(BaseModel):
     """Unified completion response returned by Nexus LLM Router.
 
-    ``tool_calls`` and ``refusal`` are excluded from serialization: the API
-    renders them in ``choices[0].message`` and the ``router`` block does not
-    repeat them.
+    ``tool_calls``, ``refusal`` and ``prompt_cache`` are excluded from
+    serialization: the API renders them in ``choices[0].message`` and ``usage``,
+    and the ``router`` block does not repeat them.
     """
 
     content: str
@@ -562,6 +620,7 @@ class RouterResponse(BaseModel):
     finish_reason: FinishReason = "stop"
     tool_calls: list[ToolCall] = Field(default_factory=list, exclude=True)
     refusal: str | None = Field(default=None, exclude=True)
+    prompt_cache: PromptCacheUsage = Field(default_factory=PromptCacheUsage, exclude=True)
 
 
 class AuditRecord(BaseModel):
@@ -572,7 +631,8 @@ class AuditRecord(BaseModel):
     the request. ``domain`` is the analyzer's domain tag. For tool-calling
     requests, ``tool_count`` is the number of tools offered and
     ``tool_call_names`` the functions the model called; tool arguments and
-    tool results are never recorded.
+    tool results are never recorded. ``cached_tokens``, ``cache_write_tokens`` and
+    ``prompt_cache_savings_usd`` are present when the provider's prompt cache was used.
     """
 
     request_id: str
@@ -593,10 +653,13 @@ class AuditRecord(BaseModel):
     prompt_id: str | None = None
     prompt_version: int | None = None
     prompt_digest: str | None = None
+    cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    prompt_cache_savings_usd: float | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_tool_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Keep audit lines unchanged by dropping unset tool and prompt fields."""
+        """Keep audit lines unchanged by dropping unset tool, prompt and prompt-cache fields."""
         data: dict[str, Any] = handler(self)
         for key in (
             "tool_count",
@@ -604,6 +667,9 @@ class AuditRecord(BaseModel):
             "prompt_id",
             "prompt_version",
             "prompt_digest",
+            "cached_tokens",
+            "cache_write_tokens",
+            "prompt_cache_savings_usd",
         ):
             if data.get(key) is None:
                 data.pop(key, None)

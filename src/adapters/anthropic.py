@@ -7,15 +7,16 @@ from datetime import datetime
 import httpx
 
 from adapters.base import BaseProviderAdapter, ProviderError
-from adapters.http_utils import JsonObject, json_object, nested_int
+from adapters.http_utils import JsonObject, cache_token_count, json_object, nested_int
 from adapters.tool_calls import (
     arguments_object,
     history_tool_names,
     provider_safe_id,
     tool_finish_reason,
 )
-from router.config import list_rates
+from router.config import list_cached_rate, list_rates
 from router.model_ids import HAIKU_5_5_LONG_PROMPT_THRESHOLD_TOKENS
+from router.prompt_cache import PromptCacheRates, PromptCacheUsage
 from router.response_format import ResponseFormat
 from router.schemas import (
     ChatMessage,
@@ -204,6 +205,24 @@ def _anthropic_tool_fields(
     return fields
 
 
+def _prompt_cache_usage(body: JsonObject) -> PromptCacheUsage:
+    """Read the tokens Claude read from and wrote to its prompt cache.
+
+    ``cache_creation`` splits the writes by lifetime and adds up to
+    ``cache_creation_input_tokens``. Writes without a split bill as 5-minute
+    writes, Claude's default.
+    """
+    split = ["usage", "cache_creation"]
+    short = cache_token_count(body, [*split, "ephemeral_5m_input_tokens"])
+    long = cache_token_count(body, [*split, "ephemeral_1h_input_tokens"])
+    writes = cache_token_count(body, ["usage", "cache_creation_input_tokens"]) or short + long
+    return PromptCacheUsage(
+        cached_tokens=cache_token_count(body, ["usage", "cache_read_input_tokens"]),
+        write_tokens=writes,
+        long_write_tokens=min(long, writes),
+    )
+
+
 class AnthropicAdapter(BaseProviderAdapter):
     """Adapter for Anthropic Claude messages."""
 
@@ -238,6 +257,23 @@ class AnthropicAdapter(BaseProviderAdapter):
                 input_cost_per_1k=0.0005,
                 output_cost_per_1k=0.0025,
             ),
+        }
+        # USD per 1K tokens for prompt-cache (reads, 5-minute writes, 1-hour writes),
+        # read from Anthropic's prompt caching page on 2026-12-31.
+        self._cache_costs: dict[str, tuple[float, float, float]] = {
+            "claude-fable-5-2": (0.0002, 0.010, 0.016),
+            "claude-fable-5-1": (0.00025, 0.0125, 0.020),
+            "claude-opus-5-6": (0.0002, 0.005, 0.008),
+            "claude-sonnet-5-6": (0.0001, 0.0025, 0.004),
+            "claude-opus-5-5": (0.0002, 0.005, 0.008),
+            "claude-sonnet-5-5": (0.0001, 0.0025, 0.004),
+            "claude-haiku-5-5": (0.00001, 0.000125, 0.0002),
+            "claude-sonnet-4-6": (0.0003, 0.00375, 0.006),
+            "claude-haiku-4-5": (0.0001, 0.00125, 0.002),
+        }
+        # Cached tokens count toward the 100K threshold like any other prompt token.
+        self._long_prompt_cache_costs: dict[str, tuple[float, float, float]] = {
+            "claude-haiku-5-5": (0.00005, 0.000625, 0.001),
         }
 
     async def complete(
@@ -277,18 +313,27 @@ class AnthropicAdapter(BaseProviderAdapter):
             refusal = content or "Claude refused the request without giving a reason."
             content = ""
         tool_calls = _extract_anthropic_tool_calls(body.get("content", []))
-        input_tokens = nested_int(body, ["usage", "input_tokens"])
+        prompt_cache = _prompt_cache_usage(body)
+        # Claude's ``input_tokens`` leaves out the tokens read from and written to
+        # the prompt cache; every other provider's count includes them.
+        input_tokens = (
+            nested_int(body, ["usage", "input_tokens"])
+            + prompt_cache.cached_tokens
+            + prompt_cache.write_tokens
+        )
         output_tokens = nested_int(body, ["usage", "output_tokens"])
-        return ProviderResponse(
+        completion = ProviderResponse(
             content=content,
             refusal=refusal,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=self.estimate_cost(model, input_tokens, output_tokens),
+            cost_usd=0.0,
             finish_reason=tool_finish_reason(body.get("stop_reason"), {"max_tokens"}, tool_calls),
             tool_calls=tool_calls,
+            prompt_cache=prompt_cache,
         )
+        return self.bill(model, completion)
 
     async def stream(
         self,
@@ -318,13 +363,34 @@ class AnthropicAdapter(BaseProviderAdapter):
         self, model: str, input_tokens: int, output_tokens: int, *, at: datetime | None = None
     ) -> float:
         """Estimate Anthropic completion cost, including Haiku 5.5 long-prompt pricing."""
+        input_cost, output_cost = self._rates(model, input_tokens, at)
+        return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+
+    def prompt_cache_rates(
+        self, model: str, input_tokens: int, *, at: datetime | None = None
+    ) -> PromptCacheRates | None:
+        """Return Anthropic's prompt-cache rates, including Haiku 5.5's long-prompt tier."""
+        costs = self._cache_costs.get(model)
+        tier = self._long_prompt_pricing.get(model)
+        if tier is not None and input_tokens > tier.threshold_tokens:
+            costs = self._long_prompt_cache_costs.get(model)
+        if costs is None:
+            return None
+        cached, write, long_write = costs
+        return PromptCacheRates(
+            input=self._rates(model, input_tokens, at)[0],
+            cached=list_cached_rate(model, cached, at),
+            write=write,
+            long_write=long_write,
+        )
+
+    def _rates(self, model: str, input_tokens: int, at: datetime | None) -> tuple[float, float]:
+        """Return the per-1K (input, output) rates for a prompt of ``input_tokens``."""
         input_cost, output_cost = list_rates(model, self._costs.get(model, (0.0, 0.0)), at)
         long_prompt_pricing = self._long_prompt_pricing.get(model)
         if long_prompt_pricing is not None:
-            input_cost, output_cost = long_prompt_pricing.rates_for(
-                input_tokens, (input_cost, output_cost)
-            )
-        return (input_tokens / 1000.0) * input_cost + (output_tokens / 1000.0) * output_cost
+            return long_prompt_pricing.rates_for(input_tokens, (input_cost, output_cost))
+        return input_cost, output_cost
 
     async def health_check(self) -> bool:
         """Return whether Anthropic credentials are configured."""
